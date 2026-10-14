@@ -146,6 +146,12 @@ export function displayRects(model: FlowModel): Rect[] {
   ].filter((rect): rect is Rect => rect != null);
 }
 
+// A graph with no nodes can still hold drawings and regions, so it is blank only when nothing at
+// all occupies it.
+export function graphIsBlank(model: FlowModel): boolean {
+  return displayRects(model).length === 0;
+}
+
 // Where a region draws: the shared derivation of a block's drawn area with its members' padded
 // bounds. Shared with the linter, which must flag against exactly what the canvas paints.
 export function regionRectOf(model: FlowModel, context: ModelContext): Rect | null {
