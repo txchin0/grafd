@@ -67,6 +67,7 @@ function createSurface() {
     createArrow: vi.fn(),
     moveArrowEnd: vi.fn(),
     editNodeTitle: vi.fn(),
+    editNodeDescription: vi.fn(),
     editRegionTitle: vi.fn(),
     openExpand: vi.fn(),
     toggleExpand: vi.fn(),

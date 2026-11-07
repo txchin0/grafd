@@ -1,9 +1,9 @@
 // How a node's text is laid out: where the title and description wrap inside its rect, and
-// the band the title occupies. Measurement only — nothing here paints.
+// the bands the title and the description occupy. Measurement only — nothing here paints.
 //
-// The inline title editor overlays the band computed here while the painter fills the same
-// band with text, so the two must agree exactly or the overlay drifts off the ink. Keeping
-// the font strings and the wrapping in one place is what stops them from diverging.
+// The inline title and description editors overlay the bands computed here while the painter
+// fills the same bands with text, so the two must agree exactly or an overlay drifts off the ink.
+// Keeping the font strings and the wrapping in one place is what stops them from diverging.
 
 import type { NodeTextSize } from '../../shared/canvas-layer.js';
 import type { FlowNode, Rect } from '../../shared/flow-format.js';
@@ -134,6 +134,21 @@ export function titleBandOf(rect: Rect, layout: NodeTextLayout): Rect {
     y: layout.firstLineMiddleY - layout.typography.titleLineHeight / 2,
     w: layout.maxWidth,
     h: Math.max(1, layout.titleLines.length) * layout.typography.titleLineHeight,
+  };
+}
+
+// The band the description lines are drawn in — one line tall when there are none, which is where
+// a description being written starts.
+export function descriptionBandOf(rect: Rect, layout: NodeTextLayout): Rect {
+  const { typography } = layout;
+  const firstLineMiddleY = layout.firstLineMiddleY
+    + layout.titleLines.length * typography.titleLineHeight
+    + typography.descriptionFirstLineNudge;
+  return {
+    x: rect.x + NODE_TEXT_SIDE_PADDING,
+    y: firstLineMiddleY - typography.descriptionLineHeight / 2,
+    w: layout.maxWidth,
+    h: Math.max(1, layout.descriptionLines.length) * typography.descriptionLineHeight,
   };
 }
 

@@ -7,12 +7,12 @@
 // Block-valued properties (an edge's `data:`, a node's `references:`) are indented one level
 // under the line that owns them. Comments are preserved
 // at the position they appeared between nodes; blank lines carry no meaning and are
-// normalized. The format has no escape sequences, so double quotes are not allowed inside
-// labels and quoted values (see quoteValue).
+// normalized. Double quotes are not allowed inside labels and quoted values (see quoteValue);
+// the one escape the format has is a line break inside a `description` (see quoteDescription).
 
 // The version of the .flow format this code implements (FLOW-SPEC.md revision history). A
 // workspace declares which version applies to it in grafd.manifest.json's `flowVersion`.
-export const FLOW_FORMAT_VERSION = 'flow/1.7';
+export const FLOW_FORMAT_VERSION = 'flow/1.8';
 
 export interface Rect {
   x: number;
@@ -513,6 +513,28 @@ export function quoteValue(text: string): string {
   return `"${text.replace(/"/g, '’')}"`;
 }
 
+// A description is the one value that may span lines (FLOW-SPEC §2, flow/1.8). Every property
+// stays on one line of the file, so a line break is written `\n` and a backslash `\\`. Any other
+// backslash reads back verbatim: a parser that predates the escape round-trips it unchanged.
+const DESCRIPTION_ESCAPE = /\\(n|\\)/g;
+
+export function quoteDescription(text: string): string {
+  return quoteValue(text.replace(/\\/g, '\\\\').replace(/\n/g, '\\n'));
+}
+
+export function readDescription(value: string | null | undefined): string {
+  return unquote(value).replace(DESCRIPTION_ESCAPE, (_escape, code: string) => (code === 'n' ? '\n' : '\\'));
+}
+
+// What a description editor stores: each line's whitespace collapsed as a one-line value's is,
+// line breaks kept, and the blank lines around the text dropped.
+export function tidyDescription(text: string): string {
+  const lines = text.split(/\r?\n/).map(collapseToSingleLine);
+  while (lines.length > 0 && lines[0] === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines.join('\n');
+}
+
 export function parseListValue(value: string | null | undefined): string[] {
   if (!value) return [];
   return value
@@ -559,9 +581,9 @@ export function resolvedExpandPath(
 export function descriptionForNode(node: FlowNode, expandDoc: FlowDocument | null): string {
   if (expandDoc) {
     const fromPreamble = getPreambleField(expandDoc, 'description');
-    if (fromPreamble != null && fromPreamble !== '') return unquote(fromPreamble);
+    if (fromPreamble != null && fromPreamble !== '') return readDescription(fromPreamble);
   }
-  return unquote(getProp(node, 'description'));
+  return readDescription(getProp(node, 'description'));
 }
 
 // Writes description to the expand target's preamble when one is supplied, clearing any

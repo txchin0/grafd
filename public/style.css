@@ -448,6 +448,22 @@ html, body {
   line-height: 1;
 }
 
+/* Edits a node's description in place, over the lines the canvas draws; it grows downward with
+   what is typed and takes its font, size, colour and line height from the canvas. */
+#description-editor {
+  position: absolute;
+  z-index: 11;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  outline: 1px dashed var(--canvas-select, currentColor);
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
 /* Writes free text in place, over the text the canvas draws; it grows with what is typed and
    takes its font, size and colour from the canvas at the current zoom. */
 #text-drawing-editor {

@@ -8,7 +8,7 @@
 // as `unknown` and stays quiet about them; the workspace pass answers them for real.
 
 import { error, warning, type Diagnostic } from './flow-diagnostics.js';
-import { isLegalNodeName, parseEdgeExpression, parseExpandLink, parseListValue, parsePos, unquote, type EdgeSpec, type Rect } from './flow-format.js';
+import { isLegalNodeName, parseEdgeExpression, parseExpandLink, parseListValue, parsePos, readDescription, type EdgeSpec, type Rect } from './flow-format.js';
 import { parseReferenceLineRange } from './reference-target.js';
 import { placeNodes, type LayoutScope } from './auto-layout.js';
 import { countCrossingPairs, type CrossingSegment } from './edge-crossings.js';
@@ -407,7 +407,7 @@ export function layoutScopeOfScanned(scope: ScannedScope): LayoutScope {
     nodes: scope.nodes.map((node) => ({
       name: node.name,
       pos: posOf(node),
-      description: unquote(findProperty(node, 'description')?.value) || null,
+      description: readDescription(findProperty(node, 'description')?.value) || null,
       entrypoint: findProperty(node, 'entrypoint')?.value === 'true',
     })),
     edges: scope.nodes.flatMap((node, index) => [

@@ -86,7 +86,9 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   root-confined), portable path conversion, recursive `.flow` and canvas-layer discovery,
   content hashing.
 - `src/shared/flow-format.ts` — parse/serialize `.flow` text, format helpers. No DOM, no
-  Node APIs.
+  Node APIs. A `description` is the one value that may span lines (`\n` escaped, flow/1.8):
+  every read goes through `readDescription` and every write through `quoteDescription`, and the
+  editors store what `tidyDescription` gives them. Wrapping (`wrapTextLines`) breaks at each one.
 - `src/client/workspace.ts` — the `Workspace` interface the app shell talks to; backends:
   `workspace-server.ts` (WebSocket/REST against the Grafd server, plus the boot-time server
   probe), `workspace-browser.ts` (IndexedDB + BroadcastChannel), `workspace-folder.ts`
@@ -226,7 +228,10 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     `pressTargetKindAt` what a press would land on, for tests to aim with. The tool only decides
     what bare canvas (and an unfolded frame's empty interior) does — what is already drawn answers
     the select, node and region tools the same way, double-click excepted, which ranks edges first
-    on purpose; the pen draws over everything. Nodes and regions share one selection:
+    on purpose. A double-click on a node's title renames it in place, and anywhere else on the
+    node edits its description in place — except on a node that dives on double-click, whose
+    body still dives and only its description band edits. The pen draws over everything. Nodes
+    and regions share one selection:
     shift-click and marquee multi-select both kinds, a mixed selection moves as one gesture,
     and resize handles appear only for a lone node or lone region. Every gesture that drags
     starts as a press and becomes a drag only past one threshold (`hasBecomeDrag`); until then
@@ -265,9 +270,10 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     shared by the painter and the picker icons), where a ray leaves it, and the box its text fits
     in. The rectangle stays the node's layout and hit area; an unfolded frame is always a
     rectangle.
-  - `node-metrics.ts` — text measurement: title/description wrapping and the title band. The
-    inline title editor overlays the band this computes while the painter fills it, so both go
-    through here — both laying out in the shape's text box — or the overlay drifts off the ink.
+  - `node-metrics.ts` — text measurement: title/description wrapping and the title and
+    description bands. The inline title and description editors (`title-editor.ts`,
+    `description-editor.ts`) overlay the bands this computes while the painter fills them, so both
+    go through here — both laying out in the shape's text box — or an overlay drifts off the ink.
   - `node-badges.ts` — where the expand/collapse affordances sit and what they show. The
     contract between painting and hit-testing, so neither owns it.
   - `region-hit-test.ts` / `region-gestures.ts` / `resize-handles.ts` — what a press lands on in

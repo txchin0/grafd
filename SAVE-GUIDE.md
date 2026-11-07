@@ -1,4 +1,4 @@
-# .flow Format Guide (flow/1.7)
+# .flow Format Guide (flow/1.8)
 
 You are reading a `.flow` workspace. This guide defines how to parse, interpret, and edit `.flow` files. Read once, then apply to every `.flow` file in the workspace.
 
@@ -445,7 +445,8 @@ When you create or edit `.flow` files, follow the editor's canonical style so fi
 - Per-node line order: `id`, `pos`, other single-line properties, the `references:` block, then edges. Block-valued properties come last so the single-line ones stay in one column.
 - An empty `references:` block is omitted entirely — write the key only when it has entries.
 - A `context:` block you write is `description`, then the `references:` block, then `nodes:` — never a `pos`. If you are editing a block that already has one, it stays first, above `description`. Unlike `references:`, `nodes:` is required and always written, as the bare key when the list is empty.
-- Quoted values use double quotes. The format has **no escape sequences** — a `"` character can never appear inside a label or quoted value.
+- Quoted values use double quotes. A `"` character can never appear inside a label or quoted value — there is no way to escape one.
+- A `description` is the one value that may hold line breaks: write each as `\n` (and a backslash as `\\`), keeping the whole property on one line — `description: "Charges the card\nRetries twice on timeout"`. Read `\n` in a description the same way.
 - Node names are unique within their graph and never contain `: ` (colon-space) or curly braces `{` `}`. An optional `-> Subgraph {Inner}` edge target enters the subgraph at that inner node; an optional `{Inner Source} -> Target` prefix leaves the subgraph from that inner node.
 
 ## Parsing Procedure

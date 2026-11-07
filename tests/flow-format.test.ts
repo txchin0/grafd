@@ -11,6 +11,9 @@ import {
   setPreambleField,
   unquote,
   quoteValue,
+  quoteDescription,
+  readDescription,
+  tidyDescription,
   parseListValue,
   formatListValue,
   parseExpandLink,
@@ -534,6 +537,36 @@ describe('value helpers', () => {
     expect(parseExpandLink('[Login](auth/login.flow)')).toEqual({ label: 'Login', path: 'auth/login.flow' });
     expect(parseExpandLink('PlainGraphName')).toBeNull();
     expect(parseExpandLink(null)).toBeNull();
+  });
+});
+
+describe('multi-line descriptions', () => {
+  const BACKSLASH = '\\';
+
+  it('writes a line break as \\n and a backslash as \\\\, keeping the property on one line', () => {
+    const description = `Charges the card\nRetries in C:${BACKSLASH}new`;
+    const quoted = quoteDescription(description);
+    expect(quoted).toBe(`"Charges the card${BACKSLASH}nRetries in C:${BACKSLASH}${BACKSLASH}new"`);
+    expect(quoted).not.toContain('\n');
+    expect(readDescription(quoted)).toBe(description);
+  });
+
+  it('round-trips through a file', () => {
+    const description = 'First line\n\nThird line';
+    const doc = parseFlow('Charge\n');
+    const node = doc.items.find((item) => item.kind === 'node')!.node;
+    setProp(node, 'description', quoteDescription(description));
+    const reparsed = parseFlow(serializeFlow(doc)).items.find((item) => item.kind === 'node')!.node;
+    expect(descriptionForNode(reparsed, null)).toBe(description);
+  });
+
+  it('reads any other backslash as itself, as a file written before the escape existed means it', () => {
+    expect(readDescription(`"a ${BACKSLASH}t tab and a lone ${BACKSLASH}"`)).toBe(`a ${BACKSLASH}t tab and a lone ${BACKSLASH}`);
+  });
+
+  it('tidies each line and the blank lines around the text, but keeps the breaks inside it', () => {
+    expect(tidyDescription('\r\n  Charges   the card \r\n\r\nRetries\n \n')).toBe('Charges the card\n\nRetries');
+    expect(tidyDescription(' \n \n')).toBe('');
   });
 });
 

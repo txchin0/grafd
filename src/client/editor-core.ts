@@ -22,7 +22,7 @@ import {
   setPreambleField,
   getProp,
   setProp,
-  quoteValue,
+  quoteDescription,
   collapseToSingleLine,
   parseExpandLink,
   resolvedExpandPath,
@@ -94,6 +94,7 @@ export type EditorOverlays = Pick<
   | 'openEdgeEditor'
   | 'openRegionEditor'
   | 'openTitleEditor'
+  | 'openDescriptionEditor'
   | 'openRegionNameEditor'
   | 'openTextEditor'
   | 'closeAll'
@@ -1117,7 +1118,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   }
 
   function applyDescriptionEdit(node: FlowNode, text: string): void {
-    const quoted = text ? quoteValue(text) : null;
+    const quoted = text ? quoteDescription(text) : null;
     writeToNodeOrExpandTarget(node, {
       onNode: () => applyEdit(node, () => setProp(node, 'description', quoted)),
       onExpandTarget: (target) => writeExpandDescription(node, target, quoted),
@@ -1602,6 +1603,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     },
     moveArrowEnd: (drawing, end, point) => drawingOps.moveArrowEnd(drawing, end, point),
     editNodeTitle: (node) => editors.openTitleEditor(node),
+    editNodeDescription: (node) => editors.openDescriptionEditor(node),
     placeText: (point, frameHost) => {
       if (!openFlow) return;
       editors.openTextEditor({ kind: 'new', frameHost, topLeft: point, fontPx: DEFAULT_TEXT_FONT_SIZE, color: view.drawStyle.color });

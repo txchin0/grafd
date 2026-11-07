@@ -7,11 +7,12 @@
 // the name box stays live, and it renames the block.
 
 import {
-  collapseToSingleLine,
   getPreambleField,
-  quoteValue,
+  quoteDescription,
+  readDescription,
   setPreambleField,
   setPreambleReferences,
+  tidyDescription,
   unquote,
   type FlowDocument,
   type GraphItem,
@@ -76,10 +77,10 @@ export function createGraphPanel(options: GraphPanelOptions): GraphPanel {
       element: elements.description,
       key: 'description',
       commitOn: 'input',
-      display: (doc) => unquote(getPreambleField(doc, 'description') ?? ''),
+      display: (doc) => readDescription(getPreambleField(doc, 'description')),
       store: (text) => {
-        const line = collapseToSingleLine(text);
-        return line ? quoteValue(line) : null;
+        const description = tidyDescription(text);
+        return description ? quoteDescription(description) : null;
       },
     },
     {

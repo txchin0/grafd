@@ -10,7 +10,7 @@
 // entrypoint, active flow, per-flow cameras — persists to the workspace's
 // grafd.manifest.json.
 
-import { quoteValue, unquote } from '../shared/flow-format.js';
+import { quoteDescription, readDescription } from '../shared/flow-format.js';
 import * as FlowDoc from './flow-doc.js';
 import type { DrawStyle, Tool } from './canvas/canvas-view.js';
 import type { Point } from './geometry.js';
@@ -99,6 +99,7 @@ const core = createEditorCore({
       openEdgeEditor: (edge) => editors.openEdgeEditor(edge),
       openRegionEditor: (region) => editors.openRegionEditor(region),
       openTitleEditor: (node) => editors.openTitleEditor(node),
+      openDescriptionEditor: (node) => editors.openDescriptionEditor(node),
       openRegionNameEditor: (region, rename) => editors.openRegionNameEditor(region, rename),
       openTextEditor: (request) => editors.openTextEditor(request),
       closeAll: () => editors.closeAll(),
@@ -176,10 +177,10 @@ const sidebarFiles = createSidebarFiles({
 
 const editors: Editors = createEditors({
   view,
-  regionDescriptionOf: (region) => unquote(getBlockProp(region.block, 'description')),
+  regionDescriptionOf: (region) => readDescription(getBlockProp(region.block, 'description')),
   applyRegionDescriptionEdit: (region, text) => {
     const owner = core.contextOps.ownerOfRegion(region);
-    core.applyToDoc(owner, () => setBlockProp(region.block, 'description', text ? quoteValue(text) : null));
+    core.applyToDoc(owner, () => setBlockProp(region.block, 'description', text ? quoteDescription(text) : null));
   },
   regionReferencesOf: (region) => region.block.references,
   applyRegionReferencesEdit: (region, references) => {

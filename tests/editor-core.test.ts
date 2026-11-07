@@ -336,3 +336,31 @@ A
     expect(nodeOnDisk(editor, 'Missing')).toBeUndefined();
   });
 });
+
+describe('a description with line breaks', () => {
+  it('is written to the .flow on one line, and one undo step takes it back', async () => {
+    const editor = await openRegionedFlow();
+    const before = editor.workspace.file(FLOW_PATH);
+    editor.core.applyDescriptionEdit(editor.core.findNode('a-1')!, 'Charges the card\nRetries twice');
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toContain('  description: "Charges the card\\nRetries twice"\n');
+    expect(editor.core.descriptionOf(editor.core.findNode('a-1')!)).toBe('Charges the card\nRetries twice');
+
+    editor.core.undo();
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+  });
+
+  it('lands in the preamble of the file a node expands into', async () => {
+    const editor = await createHeadlessEditor({
+      [FLOW_PATH]: 'Checkout\n  id: checkout-1\n  pos: 200, 200, 200, 88\n  expand: [Checkout](checkout.flow)\n',
+      'checkout.flow': '---\nname: Checkout\n---\n\nPay\n  id: pay-1\n  pos: 0, 0, 200, 88\n',
+    }, { open: FLOW_PATH });
+    const checkout = editor.core.findNode('checkout-1')!;
+    await editor.core.ensureExpandTarget(checkout);
+    editor.core.applyDescriptionEdit(checkout, 'Cart\nPayment');
+    await editor.settle();
+    expect(editor.workspace.file('checkout.flow')).toContain('description: "Cart\\nPayment"');
+    expect(editor.workspace.file(FLOW_PATH)).not.toContain('description');
+  });
+});

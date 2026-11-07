@@ -10,7 +10,7 @@ import {
   getProp,
   setProp,
   quoteValue,
-  collapseToSingleLine,
+  tidyDescription,
   parseListValue,
   formatListValue,
   type EdgeDataField,
@@ -23,6 +23,7 @@ import * as FlowDoc from './flow-doc.js';
 import type { ModelEdge } from './flow-doc.js';
 import type { CanvasView, RegionTarget } from './canvas/canvas-view.js';
 import { createTitleEditor } from './title-editor.js';
+import { createDescriptionEditor } from './description-editor.js';
 import { createTextDrawingEditor, type TextEditRequest } from './text-drawing-editor.js';
 import { createRegionNameEditor, type RenameRegion } from './region-name-editor.js';
 import { createReferenceRows } from './reference-rows.js';
@@ -92,6 +93,7 @@ export interface Editors {
   openEdgeEditor(edge: ModelEdge): void;
   openRegionEditor(region: RegionTarget): void;
   openTitleEditor(node: FlowNode): void;
+  openDescriptionEditor(node: FlowNode): void;
   openRegionNameEditor(region: RegionTarget, rename?: RenameRegion): void;
   openTextEditor(request: TextEditRequest): void;
   closeAll(): void;
@@ -155,6 +157,7 @@ export function createEditors(context: EditorContext): Editors {
 
   refuseReservedNameCharacters(elements.title);
   const titleEditor = createTitleEditor(context);
+  const descriptionEditor = createDescriptionEditor(context);
   const regionNameEditor = createRegionNameEditor(context);
   const textEditor = createTextDrawingEditor(context);
 
@@ -255,10 +258,21 @@ export function createEditors(context: EditorContext): Editors {
   function openTitleEditor(node: FlowNode): void {
     regionNameEditor.close();
     textEditor.close();
+    descriptionEditor.close();
     closeNodeEditor();
     closeEdgeEditor();
     closeRegionEditor();
     titleEditor.open(node);
+  }
+
+  function openDescriptionEditor(node: FlowNode): void {
+    regionNameEditor.close();
+    textEditor.close();
+    titleEditor.close();
+    closeNodeEditor();
+    closeEdgeEditor();
+    closeRegionEditor();
+    descriptionEditor.open(node);
   }
 
   function openRegionNameEditor(region: RegionTarget, rename?: RenameRegion): void {
@@ -266,12 +280,14 @@ export function createEditors(context: EditorContext): Editors {
     closeEdgeEditor();
     closeRegionEditor();
     titleEditor.close();
+    descriptionEditor.close();
     textEditor.close();
     regionNameEditor.open(region, rename);
   }
 
   function openNodeEditor(node: FlowNode, { focusTitle = false }: { focusTitle?: boolean } = {}): void {
     titleEditor.close();
+    descriptionEditor.close();
     regionNameEditor.close();
     closeEdgeEditor();
     closeRegionEditor();
@@ -358,6 +374,7 @@ export function createEditors(context: EditorContext): Editors {
   // is not a field at all — an area is what the user drew, not a number to type (R36).
   function openRegionEditor(region: RegionTarget): void {
     titleEditor.close();
+    descriptionEditor.close();
     regionNameEditor.close();
     closeNodeEditor();
     closeEdgeEditor();
@@ -408,6 +425,7 @@ export function createEditors(context: EditorContext): Editors {
 
   function openEdgeEditor(edge: ModelEdge): void {
     titleEditor.close();
+    descriptionEditor.close();
     regionNameEditor.close();
     closeNodeEditor();
     closeRegionEditor();
@@ -586,6 +604,7 @@ export function createEditors(context: EditorContext): Editors {
   // inline editors must commit here or the blur that would have committed never runs.
   function closeAll(): void {
     titleEditor.close();
+    descriptionEditor.close();
     textEditor.close();
     regionNameEditor.close();
     closeNodeEditor();
@@ -595,6 +614,7 @@ export function createEditors(context: EditorContext): Editors {
 
   function reposition(): void {
     titleEditor.reposition();
+    descriptionEditor.reposition();
     textEditor.reposition();
     regionNameEditor.reposition();
     if (editingRegion) {
@@ -628,6 +648,7 @@ export function createEditors(context: EditorContext): Editors {
 
   function refreshFromDoc(): void {
     titleEditor.refreshFromDoc();
+    descriptionEditor.refreshFromDoc();
     regionNameEditor.refreshFromDoc();
     textEditor.refreshFromDoc();
     if (editingRegion) fillRegionFields(editingRegion);
@@ -666,7 +687,7 @@ export function createEditors(context: EditorContext): Editors {
   elements.description.addEventListener('input', () => {
     const node = editingNode();
     if (!node) return;
-    context.applyDescriptionEdit(node, collapseToSingleLine(elements.description.value));
+    context.applyDescriptionEdit(node, tidyDescription(elements.description.value));
   });
 
   elements.expand.addEventListener('change', () => {
@@ -771,7 +792,7 @@ export function createEditors(context: EditorContext): Editors {
 
   elements.regionDescription.addEventListener('input', () => {
     if (editingRegion) {
-      context.applyRegionDescriptionEdit(editingRegion, collapseToSingleLine(elements.regionDescription.value));
+      context.applyRegionDescriptionEdit(editingRegion, tidyDescription(elements.regionDescription.value));
     }
   });
 
@@ -787,6 +808,7 @@ export function createEditors(context: EditorContext): Editors {
     openEdgeEditor,
     openRegionEditor,
     openTitleEditor,
+    openDescriptionEditor,
     openRegionNameEditor,
     openTextEditor,
     closeAll,

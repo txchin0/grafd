@@ -64,6 +64,7 @@ function createElementHarness(): ElementHarness {
       }),
       offsetWidth: 200,
       offsetHeight: 100,
+      scrollHeight: 40,
     },
   };
 }
@@ -113,6 +114,7 @@ const ELEMENT_IDS = [
   'ee-straighten',
   'ee-reset-ends',
   'title-editor',
+  'description-editor',
   'text-drawing-editor',
   'region-name-editor',
   'region-name-input',
@@ -127,8 +129,9 @@ let region: RegionTarget;
 
 function createContextStub() {
   const view = {
-    hiddenTitles: { nodeId: null, regionName: null, drawingId: null },
+    hiddenTitles: { nodeId: null, descriptionNodeId: null, regionName: null, drawingId: null },
     titlePlacementOf: vi.fn(() => PLACEMENT),
+    descriptionPlacementOf: vi.fn(() => ({ ...PLACEMENT, lineHeight: 16 })),
     regionTitlePlacementOfTarget: vi.fn(() => PLACEMENT),
     worldRectToScreen: vi.fn((rect: Rect) => ({ ...rect })),
     requestRender: vi.fn(),
@@ -244,5 +247,69 @@ describe('inline title editor commit on canvas click', () => {
     const panel = harness('region-name-editor').element;
     expect(panel.classList.add).toHaveBeenCalledWith('hidden');
     expect(panel.classList.remove).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('inline description editor', () => {
+  const ctrlEnter = { key: 'Enter', ctrlKey: true, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+  const plainEnter = { key: 'Enter', ctrlKey: false, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+
+  function openWith(typed: string): ElementHarness {
+    editors.openDescriptionEditor(node);
+    const textarea = harness('description-editor');
+    textarea.element.value = typed;
+    return textarea;
+  }
+
+  it('commits the typed description when the canvas click closes the editor', () => {
+    openWith('Charges the card');
+    editors.closeAll();
+    expect(context.applyDescriptionEdit).toHaveBeenCalledWith(node, 'Charges the card');
+  });
+
+  it('commits exactly once when the blur lands after the close', () => {
+    const textarea = openWith('Charges the card');
+    editors.closeAll();
+    textarea.listeners.blur({});
+    expect(context.applyDescriptionEdit).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps line breaks, tidying the whitespace around them', () => {
+    openWith('\n  Charges   the card \n\nRetries twice\n\n');
+    editors.closeAll();
+    expect(context.applyDescriptionEdit).toHaveBeenCalledWith(node, 'Charges the card\n\nRetries twice');
+  });
+
+  it('leaves a plain Enter to the textarea as a new line', () => {
+    const textarea = openWith('First line');
+    textarea.listeners.keydown(plainEnter);
+    expect(context.applyDescriptionEdit).not.toHaveBeenCalled();
+    expect(plainEnter.preventDefault).not.toHaveBeenCalled();
+  });
+
+  it('commits on Ctrl+Enter', () => {
+    const textarea = openWith('Charges the card');
+    textarea.listeners.keydown(ctrlEnter);
+    expect(context.applyDescriptionEdit).toHaveBeenCalledWith(node, 'Charges the card');
+  });
+
+  it('reverts on Escape', () => {
+    const textarea = openWith('Charges the card');
+    textarea.listeners.keydown({ key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn() });
+    expect(context.applyDescriptionEdit).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing when the description is left as it was', () => {
+    context.descriptionOf = vi.fn(() => 'Charges the card');
+    openWith('Charges the card ');
+    editors.closeAll();
+    expect(context.applyDescriptionEdit).not.toHaveBeenCalled();
+  });
+
+  it('hides the painted description only while it is open', () => {
+    openWith('Charges the card');
+    expect(context.view.hiddenTitles.descriptionNodeId).toBe(node.id);
+    editors.closeAll();
+    expect(context.view.hiddenTitles.descriptionNodeId).toBeNull();
   });
 });

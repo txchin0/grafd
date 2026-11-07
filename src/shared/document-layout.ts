@@ -14,7 +14,7 @@ import {
   getProp,
   newUuid,
   parseEdgeExpression,
-  unquote,
+  readDescription,
   type ContextItem,
   type EdgeSpec,
   type FlowDocument,
@@ -91,7 +91,7 @@ export function layoutScopeWithEdgesOf(
       nodes: nodes.map((node) => ({
         name: node.name,
         pos: node.pos,
-        description: unquote(getProp(node, 'description')) || null,
+        description: readDescription(getProp(node, 'description')) || null,
         entrypoint: getProp(node, 'entrypoint') === 'true',
         shape: shapeOf?.(node),
       })),

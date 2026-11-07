@@ -374,6 +374,7 @@ function createInertShell(menus: MenuItem[][], textEditor: StandInTextEditor): E
     openEdgeEditor: () => {},
     openRegionEditor: () => {},
     openTitleEditor: () => {},
+    openDescriptionEditor: () => {},
     openRegionNameEditor: () => {},
     openTextEditor: (request) => textEditor.open(request),
     closeAll: () => textEditor.close(),

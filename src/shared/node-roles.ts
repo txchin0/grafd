@@ -10,7 +10,7 @@
 import { DEFAULT_NODE_SHAPE, documentIdentities, nodeShapeOf, setNodeShape, type CanvasLayer, type NodeShape } from './canvas-layer.js';
 import { ERROR_EDGE_COLOR, setEdgeStyle } from './canvas-edge-style.js';
 import { assignMissingNodeIds } from './document-layout.js';
-import { getPreambleField, getProp, parseEdgeExpression, unquote, type FlowDocument, type FlowItem, type FlowNode, type Rect } from './flow-format.js';
+import { getPreambleField, getProp, parseEdgeExpression, readDescription, type FlowDocument, type FlowItem, type FlowNode, type Rect } from './flow-format.js';
 import { estimateNodeSize, textCutOff } from './node-size-estimate.js';
 import { rectCenter, snapToCanvasGrid } from './rect-math.js';
 
@@ -132,7 +132,7 @@ export function styleByRoles(doc: FlowDocument, items: FlowItem[], layer: Canvas
 // — to the size its shape needs. Null for a node that still fits, or has no place yet.
 function grownToFit(node: FlowNode, shape: NodeShape): Rect | null {
   const rect = node.pos;
-  const description = unquote(getProp(node, 'description')) || null;
+  const description = readDescription(getProp(node, 'description')) || null;
   if (!rect || !textCutOff(node.name, description, rect, shape)) return null;
   const needed = estimateNodeSize(node.name, description, shape);
   const w = Math.max(rect.w, needed.w);

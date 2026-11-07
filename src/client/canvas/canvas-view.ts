@@ -96,6 +96,7 @@ import { BADGE_HIT_RADIUS, nodeBadges, type BadgeHit } from './node-badges.js';
 import { ScenePainter } from './scene-painter.js';
 import {
   FRAME_TITLE_FONT_PX,
+  descriptionBandOf,
   frameTitleBand,
   layOutNodeText,
   nodeTypography,
@@ -415,6 +416,13 @@ interface HeldScene {
   diveDepth: number;
 }
 
+interface DrawnNodeText {
+  model: FlowModel;
+  expansion: FrameExpansion | null;
+  textBox: Rect;
+  toWorld(rect: Rect): Rect;
+}
+
 type SceneTransition =
   | { phase: 'hold'; outgoing: HeldScene }
   | {
@@ -513,6 +521,7 @@ export interface CanvasActions {
   // `point` is in the arrow's own model's units.
   moveArrowEnd(drawing: DrawingSelection, end: EdgeEnd, point: Point): void;
   editNodeTitle(node: FlowNode): void;
+  editNodeDescription(node: FlowNode): void;
   // The text tool pressed bare canvas here, in the coordinate space of the graph that will own
   // the text. Nothing is written until the text is typed.
   placeText(point: Point, frameHost: FlowNode | null): void;
@@ -535,14 +544,22 @@ export interface TitlePlacement {
   screenScale: number;
 }
 
+// A description is placed and coloured as a title is, and is drawn wrapping across lines of its
+// own height (world units).
+export interface DescriptionPlacement extends TitlePlacement {
+  lineHeight: number;
+}
+
 export interface HiddenCanvasTitles {
   nodeId: string | null;
+  // A node whose description is open in the inline description editor.
+  descriptionNodeId: string | null;
   regionName: string | null;
   // A text drawing open in the inline text editor.
   drawingId: string | null;
 }
 
-export const NO_HIDDEN_TITLES: HiddenCanvasTitles = { nodeId: null, regionName: null, drawingId: null };
+export const NO_HIDDEN_TITLES: HiddenCanvasTitles = { nodeId: null, descriptionNodeId: null, regionName: null, drawingId: null };
 
 export type ContextTarget =
   // `frameInterior` is where the press landed when it was on an unfolded frame's empty interior,
@@ -2136,6 +2153,12 @@ export class CanvasView {
       this.actions.editRegionTitle(this.regionTargetOf(titledRegion));
       return;
     }
+    const describedNode = this.hitNodeDescription(world);
+    if (describedNode) {
+      this.select(describedNode);
+      this.actions.editNodeDescription(describedNode);
+      return;
+    }
     const subgraph = this.subgraphToOpenAt(world);
     if (subgraph) {
       this.select(subgraph);
@@ -2242,9 +2265,9 @@ export class CanvasView {
     return null;
   }
 
-  // Narrows a node hit to the node's title text, so double-clicking the description or the
-  // empty part of a node keeps its existing meaning. Ghosts are a separate list and so are
-  // never titled.
+  // Narrows a node hit to the node's title text, so double-clicking the title renames the node
+  // while the rest of it edits the description. Ghosts are a separate list and so are never
+  // titled.
   private hitNodeTitle(world: Point): FlowNode | null {
     const node = this.hitNode(world);
     if (!node) return null;
@@ -2252,15 +2275,29 @@ export class CanvasView {
     return placement && rectContains(placement.rect, world) ? node : null;
   }
 
-  // The node a double-click should dive into. The `expand` trait is read from the model that
-  // owns the node rather than the top-level one, so a node sitting inside an unfolded frame
-  // opens just as a top-level one does.
-  subgraphToOpenAt(world: Point): FlowNode | null {
-    if (!this.doubleClickOpensSubgraph) return null;
+  // The node whose description a double-click here edits. A node that dives on a double-click
+  // shares its body with the dive, so only its description band edits; an unfolded frame draws no
+  // description, so its interior never does.
+  hitNodeDescription(world: Point): FlowNode | null {
     const node = this.hitNode(world);
-    if (!node) return null;
+    const placement = node && this.descriptionPlacementOf(node);
+    if (!node || !placement) return null;
+    if (!this.opensSubgraphOnDoubleClick(node)) return node;
+    return rectContains(placement.rect, world) ? node : null;
+  }
+
+  // The node a double-click should dive into.
+  subgraphToOpenAt(world: Point): FlowNode | null {
+    const node = this.hitNode(world);
+    return node && this.opensSubgraphOnDoubleClick(node) ? node : null;
+  }
+
+  // The `expand` trait is read from the model that owns the node rather than the top-level one,
+  // so a node sitting inside an unfolded frame opens just as a top-level one does.
+  private opensSubgraphOnDoubleClick(node: FlowNode): boolean {
+    if (!this.doubleClickOpensSubgraph) return false;
     const owningModel = this.expansionLayer.modelOf(node) ?? this.model;
-    return owningModel.traits.get(node)?.expand ? node : null;
+    return Boolean(owningModel.traits.get(node)?.expand);
   }
 
   private hitGhost(world: Point): GhostNode | null {
@@ -2658,24 +2695,57 @@ export class CanvasView {
   // not currently visible. Unfolded frames title their host differently from a plain node,
   // so callers get the variant's font, alignment and colour alongside the band.
   titlePlacementOf(node: FlowNode): TitlePlacement | null {
+    const drawn = this.drawnNodeTextOf(node);
+    if (!drawn) return null;
+    const { model, expansion, textBox } = drawn;
+    if (expansion) {
+      return {
+        rect: drawn.toWorld(frameTitleBand(this.ctx, node, expansion.frame)),
+        fontPx: FRAME_TITLE_FONT_PX,
+        align: 'left',
+        color: canvasPalette.expandStroke,
+        screenScale: this.screenScaleOf(node),
+      };
+    }
+    return {
+      rect: drawn.toWorld(titleBandOf(textBox, this.layOutNodeText(model, node, textBox))),
+      fontPx: nodeTypography(nodeTextSizeIn(model, node)).titleFontPx,
+      align: 'center',
+      color: canvasPalette.ink,
+      screenScale: this.screenScaleOf(node),
+    };
+  }
+
+  // World-space rect and typography of a node's description as drawn — a single line's band under
+  // the title when it has none — or null when the node is not visible or is an unfolded frame,
+  // which draws no description.
+  descriptionPlacementOf(node: FlowNode): DescriptionPlacement | null {
+    const drawn = this.drawnNodeTextOf(node);
+    if (!drawn || drawn.expansion) return null;
+    const { model, textBox } = drawn;
+    const layout = this.layOutNodeText(model, node, textBox);
+    return {
+      rect: drawn.toWorld(descriptionBandOf(textBox, layout)),
+      fontPx: layout.typography.descriptionFontPx,
+      lineHeight: layout.typography.descriptionLineHeight,
+      align: 'center',
+      color: canvasPalette.muted,
+      screenScale: this.screenScaleOf(node),
+    };
+  }
+
+  // Where a node's text is drawn: the model laying it out, its frame if it is unfolded, the box
+  // the painter lays its text out in (the shape's, which every overlay has to use too), and the
+  // way back from that model's coordinates to the world's.
+  private drawnNodeTextOf(node: FlowNode): DrawnNodeText | null {
     const locus = this.expansionLayer.locusOf(node);
     if (this.expansionLayer.hasLoci() && !locus) return null;
     const model = locus?.model ?? this.model;
-    const expansion = model.display?.expansions.get(node);
-    const localRect = displayRectOf(model, node);
-    // The painter lays the title out in the shape's text box; the overlay has to use the same.
-    const textBox = shapeTextBox(drawnShapeOf(model, node), localRect);
-    const band = expansion
-      ? frameTitleBand(this.ctx, node, expansion.frame)
-      : titleBandOf(textBox, this.layOutNodeText(model, node, textBox));
-    const titleFontPx = expansion ? FRAME_TITLE_FONT_PX : nodeTypography(nodeTextSizeIn(model, node)).titleFontPx;
-
     return {
-      rect: locus ? transformRect(band, locus.transform) : band,
-      fontPx: titleFontPx,
-      align: expansion ? 'left' : 'center',
-      color: expansion ? canvasPalette.expandStroke : canvasPalette.ink,
-      screenScale: this.screenScaleOf(node),
+      model,
+      expansion: model.display?.expansions.get(node) ?? null,
+      textBox: shapeTextBox(drawnShapeOf(model, node), displayRectOf(model, node)),
+      toWorld: (rect) => (locus ? transformRect(rect, locus.transform) : rect),
     };
   }
 

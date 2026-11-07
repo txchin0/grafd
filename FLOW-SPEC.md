@@ -1,6 +1,6 @@
 # .flow Format Specification
 
-**Version:** flow/1.7
+**Version:** flow/1.8
 **Status:** Draft
 
 ## Revision History
@@ -15,6 +15,7 @@
 | flow/1.5 | The root `SPEC.flow` file is removed from the format. The workspace manifest (`grafd.manifest.json`) declares the format version in its `flowVersion` field, which agents read alongside the `entrypoint`; the manifest is the single source of truth for which version applies to the whole workspace. |
 | flow/1.6 | A `context:` block may be an item of a local `graph:` block, indented one level under the `graph:` header, so an inline subgraph can declare its own regions. Membership is per graph scope; provider names stay unique in the file. Nested `graph:` blocks remain illegal. |
 | flow/1.7 | All visual styling — node shapes, edge colours, and any later decoration — lives in a separate editor-owned file beside each graph, its canvas layer (`<file>.flow.canvas.json`), and never in the `.flow` itself. Layout (`id`, `pos`) stays in the `.flow`. Agents never read or write a canvas layer; they rename, move, and delete it together with its `.flow`. The `.flow` grammar is unchanged. |
+| flow/1.8 | A `description` value may span lines: inside it, `\n` is a line break and `\\` a backslash ([Section 3.2](#32-syntax-rules)). The property itself stays on one line of the file. Any other backslash is literal, so a description written for an earlier version reads the same. |
 
 ---
 
@@ -132,7 +133,8 @@ The `expand` property does not appear in the preamble — the file itself *is* t
 - **Graph-body items:** Items of a `graph:` block are indented one level under the `graph:` header. Those items are nodes and `context:` blocks — the same kinds the file body holds, except another `graph:`. A `context:` line at that indent belongs to the `graph:` header, not to the node above it. Write the `context:` block immediately under the header, then the nodes, the same order a file body typically uses.
 - **Encoding:** UTF-8.
 - **Comments:** Lines starting with `#` are comments. The LLM ignores them.
-- **Node names:** Cannot contain `:`  (colon followed by space). Enforced by the frontend. Node names must not contain a double quote `"` — the format has no escapes, and a quote would end a labelled edge's label early wherever the name is its target — and must not start with `#`, which would turn the node's own line into a comment. Node names must also not contain `{` or `}` — braces appear only on edges: a trailing `{Inner Node}` on an edge target names a node inside the target subgraph (see [Section 5.7](#57-targeting-a-node-inside-a-subgraph)), and a leading `{Inner Source}` prefix names a node inside the owning subgraph that the edge leaves from (see [Section 5.8](#58-originating-an-edge-from-a-node-inside-a-subgraph)).
+- **Node names:** Cannot contain `:`  (colon followed by space). Enforced by the frontend. Node names must not contain a double quote `"` — the format has no way to escape one, and a quote would end a labelled edge's label early wherever the name is its target — and must not start with `#`, which would turn the node's own line into a comment. Node names must also not contain `{` or `}` — braces appear only on edges: a trailing `{Inner Node}` on an edge target names a node inside the target subgraph (see [Section 5.7](#57-targeting-a-node-inside-a-subgraph)), and a leading `{Inner Source}` prefix names a node inside the owning subgraph that the edge leaves from (see [Section 5.8](#58-originating-an-edge-from-a-node-inside-a-subgraph)).
+- **Multi-line descriptions:** Every property sits on one line of the file, but a `description` (on a node, in a preamble, or on a `context:` block) may say more than one line: inside its value, `\n` stands for a line break and `\\` for a backslash. A backslash followed by anything else is an ordinary character. `description: "Charges the card\nRetries twice on timeout"` is two lines of description.
 - **Node uniqueness:** Node names must be unique within a single graph. Enforced by the frontend.
 - **Blank lines:** Optional. Used for visual separation between nodes. No semantic meaning.
 
@@ -162,7 +164,7 @@ All properties are optional. A node can have any combination:
 
 | Property      | Description                                                                                                                                                 |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `description` | Free-form text providing detail, constraints, or guidance for the LLM                                                                                       |
+| `description` | Free-form text providing detail, constraints, or guidance for the LLM. `\n` breaks a line ([Section 3.2](#32-syntax-rules))                                 |
 | `expand`      | References another graph that defines this node's internals. See [Section 6: Expansion](#6-expansion)                                                       |
 | `on_error`    | Error handler for this specific node. See [Section 7: Error Handling](#7-error-handling)                                                                    |
 | `updates`     | Lists context providers this node modifies. See [Section 8: Context](#8-context-providers)                                                                  |

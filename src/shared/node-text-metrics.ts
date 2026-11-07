@@ -17,31 +17,35 @@ export const EDGE_LABEL_FONT_PX = 12;
 export const EDGE_LABEL_PADDING_X = 7;
 export const EDGE_LABEL_HEIGHT = 21;
 
-// Greedy word wrap. A word wider than the line still gets a line of its own, and text that runs
-// past `maxLines` ends its last line in an ellipsis.
+// Greedy word wrap. A line break in the text (a description may hold them) always starts a new
+// line, and a blank line stays blank. A word wider than the line still gets a line of its own,
+// and text that runs past `maxLines` ends its last line in an ellipsis.
 export function wrapTextLines(
   text: string,
   maxWidth: number,
   maxLines: number,
   widthOf: (run: string) => number,
 ): string[] {
-  if (maxLines <= 0) return [];
-  const words = text.split(' ');
+  if (maxLines <= 0 || text === '') return [];
+  const lines = text.split('\n').flatMap((paragraph) => wrapParagraph(paragraph, maxWidth, widthOf));
+  if (lines.length <= maxLines) return lines;
+  const kept = lines.slice(0, maxLines);
+  kept[maxLines - 1] = kept[maxLines - 1].replace(/\s*\S*$/, '…');
+  return kept;
+}
+
+function wrapParagraph(paragraph: string, maxWidth: number, widthOf: (run: string) => number): string[] {
   const lines: string[] = [];
   let current = '';
-  for (const word of words) {
+  for (const word of paragraph.split(' ')) {
     const candidate = current ? `${current} ${word}` : word;
     if (widthOf(candidate) <= maxWidth || !current) {
       current = candidate;
     } else {
       lines.push(current);
       current = word;
-      if (lines.length === maxLines) break;
     }
   }
-  if (lines.length < maxLines && current) lines.push(current);
-  if (lines.length === maxLines && words.join(' ') !== lines.join(' ')) {
-    lines[maxLines - 1] = lines[maxLines - 1].replace(/\s*\S*$/, '…');
-  }
+  lines.push(current);
   return lines;
 }
