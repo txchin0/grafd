@@ -18,6 +18,7 @@ import {
   parseListValue,
   resolveLinkPath,
   sanitizeDataKey,
+  sanitizeEdgeLabel,
   sanitizeName,
   uniqueName,
   writeDescriptionForNode,
@@ -1326,7 +1327,7 @@ export function deleteEdge(edge: ModelEdge): void {
 }
 
 export function setEdgeLabel(edge: ModelEdge, label: string | null): void {
-  const cleanLabel = label?.trim() || null;
+  const cleanLabel = sanitizeEdgeLabel(label);
   if (edge.kind === 'error') {
     edge.spec.label = cleanLabel;
     setProp(edge.from, 'on_error', serializeEdgeExpression(edge.spec));

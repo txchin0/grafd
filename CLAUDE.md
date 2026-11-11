@@ -405,9 +405,15 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   that reach more than one document — `edit-session.ts` owns the history itself), dive
   navigation, the canvas context menus as data, and the keyboard commands (`runCommand`; which
   keys run which command is the table in `editor-commands.ts`, read by main.ts's keyboard handler
-  and the test sessions alike). It touches no DOM: floating editors, menus,
+  and the test sessions alike). Every style control's read and write is a command here too
+  (`shapeOf`/`applyShapeEdit`, and the same pair for text size, an edge's style and a region's),
+  as is an edge's relabel. It touches no DOM: floating editors, menus,
   breadcrumb, sidebar and graph panel are reached through the `EditorShell` it is handed, which
-  is what lets tests run the whole editing stack headless. A .flow on screen replaced from disk
+  is what lets tests run the whole editing stack headless. An edit that re-keys something the
+  canvas layer holds — a relabel, a rename a look is filed under — is committed before it is
+  painted, whatever debounce it asked for (`commitBeforePaintingIfLayerAwaitsIt`): the layer
+  follows a new key only at the commit, and painted first the thing would be drawn without its
+  look until then. A .flow on screen replaced from disk
   abandons any gesture under way, as Escape does: the gesture holds the replaced document's
   objects, and finishing it would write through objects no file holds.
 - `src/client/main.ts` — the page shell: DOM elements, sidebar, breadcrumb, graph panel, editors,
@@ -416,14 +422,18 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   logic, expansion geometry, and camera math. `editor-harness.ts` runs the real editor core
   headless (stand-in canvas, in-memory workspace, fake time, counted ids); gestures go in, files
   come out. `editor-sessions.test.ts` plays random sessions against it with fast-check and checks
-  the rules in `session-invariants.ts` after every step — files lint clean and round-trip, the
+  the rules in `session-invariants.ts` after every step — files lint clean and round-trip, a
+  canvas layer holds no warning and no entry whose node, edge, region or block is gone, every edge
+  is painted where laying it out afresh puts it, the
   selection holds only live objects, each gesture is one undo step that restores exactly, a
   dropped node belongs to exactly the regions enclosing it, the hover cursor predicts the press,
   and the node and region tools leave every object as grabbable as the select tool does — and
   what a user expects of the step itself, in `session-expectations.ts`: a click writes nothing, a
   plain click selects one thing and a shift-click changes exactly one, a drag carries what it
   grabbed the whole way, an abandoned drag writes nothing, a paste lands in the graph under the
-  pointer, and the commands do what they say. A
+  pointer, a style pick writes only a layer and is how its target is then drawn, whatever outlives
+  a step keeps its look — through a relabel or a rename from the moment it is made — and the
+  commands do what they say. A
   failure is shrunk to the shortest session that still breaks the rule, and once fixed it joins
   the pinned regressions that run first on every `npm test`. `SESSION_RUNS=<n>` searches deeper
   than `npm test` does.
@@ -446,6 +456,11 @@ done until they do, and the tests say so rather than leaving it to memory:
   `tests/session-expectations.ts` for what it should do. The existing ones skip any step that
   reshapes something rather than moving it, so a new transform is unchecked there until it has
   its own rule.
+- A new style control is a command on the editor core, never an edit composed in main.ts or an
+  editor, with a pick in the style lists of `tests/session-actions.ts`. A field added to an edge's
+  or a region's look fails the coverage test in `tests/editor-sessions.test.ts` until one of
+  those lists sets it. An edit that changes what a look is filed under goes through `applyToDoc`,
+  which is what commits it before it is painted.
 
 Then run `SESSION_RUNS=1000 npx vitest run tests/editor-sessions.test.ts`. When a hand-found UI bug gets
 past them, fix it and also ask which rule or which missing target let it through, and add that —

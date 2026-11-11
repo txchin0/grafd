@@ -654,6 +654,18 @@ export function withoutReservedNameCharacters(text: string): string {
   return text.replace(/"/g, '').replace(/^[\s#]*#/, '');
 }
 
+// A label is written between double quotes at the end of its edge's line, and the format has no
+// escapes: a `"` inside one ends it early and a line break ends the edge, each losing what follows
+// on the next read. Null for a label with nothing left to say.
+export function sanitizeEdgeLabel(rawLabel: string | null | undefined): string | null {
+  const label = withoutEdgeLabelQuotes(rawLabel ?? '').replace(/\s+/g, ' ').trim();
+  return label === '' ? null : label;
+}
+
+export function withoutEdgeLabelQuotes(text: string): string {
+  return text.replace(/"/g, '');
+}
+
 // Edge data keys are read back with PROPERTY_LINE, so a key that is not a single identifier
 // token would be silently dropped on the next parse.
 export function sanitizeDataKey(rawKey: string): string {

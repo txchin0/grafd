@@ -13,7 +13,11 @@ import { CURSOR_GRABS, type CanvasCursor, type PressTargetKind, type Tool } from
 import type { Point } from '../src/client/geometry.js';
 import { createHeadlessEditor, disposeHeadlessEditor, type HeadlessEditor } from './editor-harness.js';
 import { SESSION_FLOW_PATH, sessionWorkspaceFiles } from './session-fixtures.js';
+import { defaultEdgeStyle } from '../src/shared/canvas-edge-style.js';
+import { defaultRegionStyle } from '../src/shared/canvas-region-style.js';
 import {
+  EDGE_STYLE_PATCHES,
+  REGION_STYLE_PATCHES,
   gesturesIn,
   isHistoryAction,
   MAX_AFFORDANCE_INDEX,
@@ -24,6 +28,7 @@ import {
   sessionAction,
   targetPick,
   TARGET_KINDS,
+  TYPED_LABELS,
   TYPED_NAMES,
   type SessionAction,
   type TargetPick,
@@ -36,6 +41,7 @@ import {
   dropMembershipViolations,
   fileViolations,
   selectionViolations,
+  stalePaintViolations,
   undoViolations,
   type Violation,
 } from './session-invariants.js';
@@ -78,6 +84,9 @@ const RIGHT_PORT_OF_A_SELECTED_NODE = CORNER_HANDLES + SIDE_HANDLES + 1;
 // A lone selected edge's affordances: the dot at its start, the dot at its end, then its grip.
 const START_DOT_OF_A_SELECTED_EDGE = 0;
 const END_DOT_OF_A_SELECTED_EDGE = 1;
+// The fixture's edge with an end pinned, by its place among the edges the canvas draws.
+const PINNED_EDGE = 2;
+const RELABEL_THE_PINNED_EDGE: SessionAction = { type: 'relabel-edge', edge: PINNED_EDGE, label: TYPED_LABELS.indexOf('yes') };
 const SELECT_AN_EDGE: SessionAction = { type: 'click', target: { kind: 'edge-line', index: 0, nudge: { x: 0, y: 0 } }, shift: false };
 const FIRST_NODE_TO_EMPTY_CANVAS: SessionAction = {
   type: 'drag',
@@ -228,11 +237,20 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
   // A node pressed while its file was rewritten on disk, and let go where it was pressed, became the
   // selection as the object the rewrite had replaced.
   [[{ type: 'drag-through-external-write', from: nodePick(0), by: { x: 0, y: 0 } }]],
+  // A `"` typed into an edge's label was written into the .flow, where it ends the label early.
+  [[{ type: 'relabel-edge', edge: 0, label: TYPED_LABELS.indexOf('say "hi"') }]],
+  // A relabelled edge was drawn without its look until the relabel's commit landed: its look is
+  // filed under its label, and the layer only followed the new one at the commit.
+  [[RELABEL_THE_PINNED_EDGE]],
 ];
 const TOOL_PARITY_REGRESSIONS: [SessionAction[], TargetPick, Tool][] = [
   // The node and region tools drew a new node or region over a stroke instead of dragging it.
   [[], ON_A_STROKE, 'node'],
   [[], ON_A_STROKE, 'context'],
+  // Once its relabel was committed, the pinned edge stayed painted where it ran without its pin
+  // until something else repainted the canvas, so a press on its label there bent it — and after an
+  // undo had repainted it, the same press fell through to the canvas and drew a node.
+  [[RELABEL_THE_PINNED_EDGE], { kind: 'edge', index: PINNED_EDGE, nudge: { x: 0, y: 0 } }, 'node'],
 ];
 
 afterEach(() => disposeHeadlessEditor());
@@ -318,6 +336,19 @@ describe('the session targets', () => {
   }, SESSION_TIMEOUT_MS);
 });
 
+describe('the session style picks', () => {
+  // A session sets only the fields these lists name, so a field added to an edge's or a region's
+  // look is one no session styles — and this fails — until a pick for it is listed.
+  it('reach every field of an edge\'s and a region\'s look', () => {
+    expect(fieldsNamedBy(EDGE_STYLE_PATCHES)).toEqual(Object.keys(defaultEdgeStyle('flow')).sort());
+    expect(fieldsNamedBy(REGION_STYLE_PATCHES)).toEqual(Object.keys(defaultRegionStyle()).sort());
+  });
+});
+
+function fieldsNamedBy(patches: readonly object[]): string[] {
+  return [...new Set(patches.flatMap((patch) => Object.keys(patch)))].sort();
+}
+
 async function pressTargetsReachedFrom(editor: HeadlessEditor, pick: TargetPick): Promise<PressTargetKind[]> {
   const { view } = editor.core;
   const point = resolveTarget(editor, pick);
@@ -364,6 +395,7 @@ describe('a random session', () => {
             const violations = [
               ...fileViolations(after),
               ...selectionViolations(editor),
+              ...stalePaintViolations(editor),
               ...expectationViolations(sessionStep),
               ...repeatedPasteViolations(sessionStep),
             ];

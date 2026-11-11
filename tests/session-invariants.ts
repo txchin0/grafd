@@ -5,6 +5,7 @@
 import { parseFlow, serializeFlow, type FlowDocument, type FlowNode } from '../src/shared/flow-format.js';
 import { allNodes, buildModel, contextBlockNamed, regionRectOf } from '../src/client/flow-doc.js';
 import { movingRegionGroupFor } from '../src/client/canvas/region-gestures.js';
+import { layOutModelEdges, type EdgeGeometryMap } from '../src/client/canvas/edge-layout.js';
 import { rectContainsRect } from '../src/shared/rect-math.js';
 import { lintFlowFile } from '../src/shared/flow-lint.js';
 import { lintCanvasLayer } from '../src/shared/canvas-layer-lint.js';
@@ -36,7 +37,7 @@ export function differingPaths(expected: FileSnapshot, actual: FileSnapshot): st
 
 // Every file the editor leaves behind is one it can read back without losing anything: a .flow
 // lints without errors (content dropped or misread) and is a fixed point of parse → serialize,
-// and a canvas layer lints without errors against its graph.
+// and a canvas layer lints without warnings against its graph, with no entry left behind.
 export function fileViolations(snapshot: FileSnapshot): Violation[] {
   const violations: Violation[] = [];
   for (const [path, text] of snapshot) {
@@ -64,9 +65,16 @@ function flowFileViolations(path: string, text: string): Violation[] {
   return violations;
 }
 
+// What the layer linter only mentions, as info, because an edit made outside the editor always
+// leaves some behind: an entry whose node, edge, region, drawing or `graph:` block is gone. The
+// editor's own edits move or drop those entries, so one left behind is a look lost or a leak.
+const LEFT_BEHIND_BY_AN_EDIT: ReadonlySet<string> = new Set(['stale-canvas-entry', 'stale-group-member', 'unknown-drawing-graph']);
+
+// The layer linter reports nothing as an error — a broken layer only costs looks — so the editor
+// is held to its warnings too: it never writes what it would itself flag as probably a mistake.
 function layerFileViolations(path: string, text: string, flowText: string | null): Violation[] {
   return lintCanvasLayer(text, flowText)
-    .filter((diagnostic) => diagnostic.severity === 'error')
+    .filter((diagnostic) => diagnostic.severity !== 'info' || LEFT_BEHIND_BY_AN_EDIT.has(diagnostic.rule))
     .map((diagnostic) => ({ invariant: 'written canvas layer lints clean', detail: `${path} ${diagnostic.rule} — ${diagnostic.message}` }));
 }
 
@@ -173,6 +181,22 @@ export function selectionViolations(editor: HeadlessEditor): Violation[] {
     }
   }
   return violations;
+}
+
+// What the canvas last painted is what its model says now: every edge of the graph on screen runs
+// where laying it out afresh puts it. A change that reaches an edge's route without a repaint —
+// its look re-keyed under it, a layer swapped in — leaves it painted, and answering presses, where
+// it no longer runs.
+export function stalePaintViolations(editor: HeadlessEditor): Violation[] {
+  const { view } = editor.core;
+  const laidOutAfresh: EdgeGeometryMap = new Map();
+  layOutModelEdges(view.model, laidOutAfresh);
+  return view.model.edges.flatMap((edge) => {
+    const painted = JSON.stringify(view.edgeGeometryOf(edge)?.path ?? null);
+    const expected = JSON.stringify(laidOutAfresh.get(edge)?.path ?? null);
+    if (painted === expected) return [];
+    return [{ invariant: 'the canvas paints every edge where it runs', detail: `edge ${edge.from.name} -> ${edge.spec.target} is painted somewhere its model no longer puts it` }];
+  });
 }
 
 export interface HistoryGrowth {

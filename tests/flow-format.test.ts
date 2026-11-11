@@ -26,6 +26,7 @@ import {
   referencesForNode,
   writeReferencesForNode,
   sanitizeName,
+  sanitizeEdgeLabel,
   collapseToSingleLine,
   uniqueName,
   newUuid,
@@ -619,6 +620,21 @@ describe('name helpers', () => {
 
   it('collapses whitespace to a single line', () => {
     expect(collapseToSingleLine(' a\n b\t c ')).toBe('a b c');
+  });
+
+  it('keeps out of an edge label what would end it early, and reads a blank one as none', () => {
+    expect(sanitizeEdgeLabel('say "hi"')).toBe('say hi');
+    expect(sanitizeEdgeLabel(' two\nlines ')).toBe('two lines');
+    expect(sanitizeEdgeLabel('a: b -> {c} # d')).toBe('a: b -> {c} # d');
+    expect(sanitizeEdgeLabel('""')).toBeNull();
+    expect(sanitizeEdgeLabel('   ')).toBeNull();
+    expect(sanitizeEdgeLabel(null)).toBeNull();
+  });
+
+  it('writes a sanitized label as an edge that reads back the same', () => {
+    const label = sanitizeEdgeLabel('say "hi": {now} -> # then');
+    const edge = { target: 'Next', innerSource: null, innerTarget: null, label, data: null };
+    expect(parseEdgeExpression(serializeEdgeExpression(edge))).toEqual(edge);
   });
 
   it('numbers colliding names', () => {

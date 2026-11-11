@@ -1,13 +1,16 @@
-// What a random session does: the gestures, menu choices, text edits and keyboard commands a user
-// can perform, each aimed at a *kind* of place rather than at coordinates. A pick says "the second
+// What a random session does: the gestures, menu choices, text edits, style picks and keyboard
+// commands a user can perform, each aimed at a *kind* of place rather than at coordinates. A pick says "the second
 // region's border" or "a point on a stroke", and is resolved against whatever is on the canvas
 // when the step runs — so the same generated session stays meaningful as earlier steps create,
 // move and delete things, and fast-check can shrink it without the aims going stale.
 
 import fc from 'fast-check';
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
-import { regionRectOf } from '../src/client/flow-doc.js';
+import { regionRectOf, type ModelEdge } from '../src/client/flow-doc.js';
 import { collapseToSingleLine, type FlowNode, type Rect } from '../src/shared/flow-format.js';
+import { LAYER_COLOR_SLOTS, NODE_SHAPES, NODE_TEXT_SIZES, type NodeShape, type NodeTextSize } from '../src/shared/canvas-layer.js';
+import { ARROWHEADS, LINE_STYLES, defaultEdgeStyle, type EdgeStylePatch } from '../src/shared/canvas-edge-style.js';
+import { REGION_FILL_PATTERNS, defaultRegionStyle, type RegionStylePatch } from '../src/shared/canvas-region-style.js';
 import { rectContains, type Point } from '../src/client/geometry.js';
 import type { MenuItem } from '../src/client/context-menu.js';
 import { nodeBadges } from '../src/client/canvas/node-badges.js';
@@ -102,6 +105,50 @@ export const TYPED_TEXTS = [
   '{"json": true}',
 ] as const;
 
+// What people type as an edge's label, the format's own punctuation included. A label is part of
+// what an edge's look is filed under, so each of these also moves that look to a new key.
+export const TYPED_LABELS = [
+  'yes',
+  '',
+  '  padded  ',
+  'next',
+  'a: b',
+  'say "hi"',
+  '-> elsewhere',
+  '{Inner}',
+  '# not a comment',
+  'émoji 🎉',
+] as const;
+
+// Every choice a swatch row offers: the default, then each slot.
+const COLOR_CHOICES: readonly (string | null)[] = [null, ...LAYER_COLOR_SLOTS];
+
+// One pick from the node editor's shape row or its text size row.
+export type NodeStyleEdit = { shape: NodeShape } | { textSize: NodeTextSize };
+
+export const NODE_STYLE_EDITS: readonly NodeStyleEdit[] = [
+  ...NODE_SHAPES.map((shape) => ({ shape })),
+  ...NODE_TEXT_SIZES.map((textSize) => ({ textSize })),
+];
+
+// One pick from each row of the edge editor, then its Straighten and Reset ends buttons. A bend or
+// a pinned end is only ever put there by a drag, which the sessions make by an edge's grip and dots.
+export const EDGE_STYLE_PATCHES: readonly EdgeStylePatch[] = [
+  ...COLOR_CHOICES.map((color) => ({ color })),
+  ...LINE_STYLES.map((line) => ({ line })),
+  ...ARROWHEADS.map((startHead) => ({ startHead })),
+  ...ARROWHEADS.map((endHead) => ({ endHead })),
+  { bend: null },
+  { startAngle: null, endAngle: null },
+];
+
+// One pick from each row of the region editor.
+export const REGION_STYLE_PATCHES: readonly RegionStylePatch[] = [
+  ...COLOR_CHOICES.map((color) => ({ color })),
+  ...COLOR_CHOICES.map((fillColor) => ({ fillColor })),
+  ...REGION_FILL_PATTERNS.map((fill) => ({ fill })),
+];
+
 export type SessionAction =
   | { type: 'tool'; tool: Tool }
   | { type: 'click'; target: TargetPick; shift: boolean }
@@ -127,7 +174,30 @@ export type SessionAction =
   | { type: 'type-text'; text: number }
   // An image from the system clipboard, pasted with the pointer over a pick.
   | { type: 'paste-image'; at: TargetPick; image: number }
+  // A pick from a style row of the node, edge or region editor.
+  | { type: 'style-node'; target: TargetPick; edit: number }
+  | { type: 'style-edge'; edge: number; edit: number }
+  | { type: 'style-region'; region: number; edit: number }
+  // A swatch picked while drawings are selected, which recolours them.
+  | { type: 'recolor-drawings'; color: number }
+  // Typed into the edge editor's label box.
+  | { type: 'relabel-edge'; edge: number; label: number }
   | { type: 'command'; command: Command };
+
+export const STYLE_ACTIONS: ReadonlySet<SessionAction['type']> = new Set<SessionAction['type']>([
+  'style-node',
+  'style-edge',
+  'style-region',
+  'recolor-drawings',
+]);
+
+// An edge as the files name it: the file declaring it, its source node's id, and its place among
+// that node's edges — null for the node's `on_error` edge.
+export interface EdgeAddress {
+  path: string;
+  sourceId: string;
+  edgeIndex: number | null;
+}
 
 // What an action actually did once its picks were resolved, for rules that judge an outcome
 // against what was asked for.
@@ -153,6 +223,15 @@ export interface ActionTrace {
   pastedInto: GraphUnit | null;
   // Where an image was pasted, in the coordinates of the graph it was pasted into.
   pastedImageAt: Point | null;
+  // Whether what a style pick was made on then read back as picked; null when nothing was styled.
+  styleTook: boolean | null;
+  // The edge a relabel went to.
+  relabelledEdge: EdgeAddress | null;
+  // The file whose region a rename went to.
+  renamedRegionIn: string | null;
+  // Whether a relabelled edge or a renamed region read as the same look the moment the edit was
+  // made, before anything had been given time to settle.
+  lookHeldThroughEdit: boolean | null;
 }
 
 const ONE_PIXEL_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -205,6 +284,11 @@ export const sessionAction: fc.Arbitrary<SessionAction> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ type: fc.constant('rename-graph' as const), name: fc.nat(TYPED_NAMES.length - 1) }) },
   { weight: 2, arbitrary: fc.record({ type: fc.constant('type-text' as const), text: fc.nat(TYPED_TEXTS.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('paste-image' as const), at: targetPick, image: fc.nat(PASTED_IMAGES.length - 1) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('style-node' as const), target: targetPick, edit: fc.nat(NODE_STYLE_EDITS.length - 1) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('style-edge' as const), edge: fc.nat(MAX_PICK_INDEX), edit: fc.nat(EDGE_STYLE_PATCHES.length - 1) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('style-region' as const), region: fc.nat(MAX_PICK_INDEX), edit: fc.nat(REGION_STYLE_PATCHES.length - 1) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('recolor-drawings' as const), color: fc.nat(COLOR_CHOICES.length - 1) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('relabel-edge' as const), edge: fc.nat(MAX_PICK_INDEX), label: fc.nat(TYPED_LABELS.length - 1) }) },
   { weight: 3, arbitrary: fc.record({ type: fc.constant('command' as const), command: fc.constantFrom(...COMMANDS) }) },
 );
 
@@ -245,7 +329,7 @@ function anchorOf(editor: HeadlessEditor, pick: TargetPick): Point | null {
     }
     case 'edge':
     case 'edge-line': {
-      const edge = itemAt(model.edges.filter((candidate) => view.edgeGeometryOf(candidate)), pick.index);
+      const edge = drawnEdgeAt(editor, pick.index);
       if (!edge) return null;
       if (pick.kind === 'edge') return view.edgeAnchor(edge);
       const path = view.edgeGeometryOf(edge)!.path;
@@ -320,8 +404,29 @@ export function pickedNode(editor: HeadlessEditor, pick: TargetPick): FlowNode |
   return itemAt(core.view.model.nodes.filter((candidate) => candidate.pos), pick.index);
 }
 
+// An edge of the graph on screen that the canvas has drawn.
+function drawnEdgeAt(editor: HeadlessEditor, index: number): ModelEdge | null {
+  const { view } = editor.core;
+  return itemAt(view.model.edges.filter((candidate) => view.edgeGeometryOf(candidate)), index);
+}
+
+function addressOfEdge(editor: HeadlessEditor, edge: ModelEdge): EdgeAddress | null {
+  if (!edge.from.id) return null;
+  return {
+    path: editor.core.ownerOf(edge.from).path,
+    sourceId: edge.from.id,
+    edgeIndex: edge.kind === 'error' ? null : edge.from.edges.indexOf(edge.spec),
+  };
+}
+
 function itemAt<T>(items: readonly T[], index: number): T | null {
   return items.length === 0 ? null : items[index % items.length];
+}
+
+// Whether a look reads as a patch asked: every field the patch names at the value picked, or back
+// at its default when the pick cleared it.
+function showsPatch<Look extends object>(look: Look, defaults: Look, patch: { [Field in keyof Look]?: Look[Field] | null }): boolean {
+  return (Object.keys(patch) as (keyof Look)[]).every((field) => look[field] === (patch[field] ?? defaults[field]));
 }
 
 // The menu entries a user could actually pick: not separators, not greyed out.
@@ -330,7 +435,23 @@ export function choosableItems(menu: readonly MenuItem[]): { label: string; onSe
 }
 
 function emptyTrace(): ActionTrace {
-  return { path: null, menuAt: null, menuItem: null, editedNode: null, typed: null, textRequest: null, grabbedHandle: null, pressedKind: null, menuOpened: null, pastedInto: null, pastedImageAt: null };
+  return {
+    path: null,
+    menuAt: null,
+    menuItem: null,
+    editedNode: null,
+    typed: null,
+    textRequest: null,
+    grabbedHandle: null,
+    pressedKind: null,
+    menuOpened: null,
+    pastedInto: null,
+    pastedImageAt: null,
+    styleTook: null,
+    relabelledEdge: null,
+    renamedRegionIn: null,
+    lookHeldThroughEdit: null,
+  };
 }
 
 export async function performAction(editor: HeadlessEditor, action: SessionAction): Promise<ActionTrace> {
@@ -463,7 +584,63 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       const context = itemAt(view.model.contexts, action.region);
       if (!context) return trace;
       trace.typed = TYPED_NAMES[action.name];
-      editor.core.contextOps.renameRegion({ block: context.block, doc: view.model.sourceDoc, path: view.model.sourcePath }, trace.typed);
+      trace.renamedRegionIn = view.model.sourcePath;
+      const region = { block: context.block, doc: view.model.sourceDoc, path: view.model.sourcePath };
+      const lookBefore = JSON.stringify(editor.core.regionStyleOf(region));
+      editor.core.contextOps.renameRegion(region, trace.typed);
+      trace.lookHeldThroughEdit = JSON.stringify(editor.core.regionStyleOf(region)) === lookBefore;
+      await editor.settle();
+      return trace;
+    }
+    case 'style-node': {
+      const { core } = editor;
+      const node = pickedNode(editor, action.target);
+      if (!node) return trace;
+      const edit = NODE_STYLE_EDITS[action.edit];
+      if ('shape' in edit) core.applyShapeEdit(node, edit.shape);
+      else core.applyTextSizeEdit(node, edit.textSize);
+      await editor.settle();
+      trace.styleTook = 'shape' in edit ? core.shapeOf(node) === edit.shape : core.textSizeOf(node) === edit.textSize;
+      return trace;
+    }
+    case 'style-edge': {
+      const { core } = editor;
+      const edge = drawnEdgeAt(editor, action.edge);
+      if (!edge) return trace;
+      const patch = EDGE_STYLE_PATCHES[action.edit];
+      core.applyEdgeStyleEdit(edge, patch);
+      await editor.settle();
+      trace.styleTook = showsPatch(core.edgeStyleOf(edge), defaultEdgeStyle(edge.kind), patch);
+      return trace;
+    }
+    case 'style-region': {
+      const { core } = editor;
+      const { view } = core;
+      const context = itemAt(view.model.contexts, action.region);
+      if (!context) return trace;
+      const region = { block: context.block, doc: view.model.sourceDoc, path: view.model.sourcePath };
+      const patch = REGION_STYLE_PATCHES[action.edit];
+      core.applyRegionStyleEdit(region, patch);
+      await editor.settle();
+      trace.styleTook = showsPatch(core.regionStyleOf(region), defaultRegionStyle(), patch);
+      return trace;
+    }
+    case 'recolor-drawings': {
+      const { core } = editor;
+      const selected = core.view.selectedDrawings;
+      if (selected.length === 0) return trace;
+      core.drawingOps.recolorDrawings(selected, COLOR_CHOICES[action.color]);
+      await editor.settle();
+      return trace;
+    }
+    case 'relabel-edge': {
+      const edge = drawnEdgeAt(editor, action.edge);
+      if (!edge) return trace;
+      trace.relabelledEdge = addressOfEdge(editor, edge);
+      trace.typed = TYPED_LABELS[action.label];
+      const lookBefore = JSON.stringify(editor.core.edgeStyleOf(edge));
+      editor.core.applyEdgeLabelEdit(edge, trace.typed);
+      trace.lookHeldThroughEdit = JSON.stringify(editor.core.edgeStyleOf(edge)) === lookBefore;
       await editor.settle();
       return trace;
     }

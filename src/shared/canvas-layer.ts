@@ -357,6 +357,13 @@ export function followIdentityChanges(layer: CanvasLayer, before: DocumentIdenti
   return changed || layer.groups !== groupsBefore;
 }
 
+// Whether following an edit would move or drop anything the layer holds — whether, until it is
+// followed, something of the layer is filed under a key the document no longer gives it. The
+// layer itself is left as it is: following replaces its lists and never edits them in place.
+export function identityChangesReachLayer(layer: CanvasLayer, before: DocumentIdentities, after: DocumentIdentities): boolean {
+  return followIdentityChanges({ ...layer }, before, after);
+}
+
 function refileDrawings(
   drawings: Drawing[],
   before: Map<GraphItem, string>,

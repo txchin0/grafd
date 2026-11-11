@@ -124,9 +124,7 @@ function regionTarget(editor: HeadlessEditor, name: string): RegionTarget {
 }
 
 function styleRegion(editor: HeadlessEditor, name: string, patch: RegionStylePatch): void {
-  const region = regionTarget(editor, name);
-  const owner = editor.core.contextOps.ownerOfRegion(region);
-  editor.core.applyLayerEdit(owner, () => editor.core.layerSync.setRegionStyle(owner, region.block, patch));
+  editor.core.applyRegionStyleEdit(regionTarget(editor, name), patch);
 }
 
 function regionsOnDisk(editor: HeadlessEditor, flowPath = FLOW_PATH): Record<string, unknown> | undefined {
@@ -166,9 +164,7 @@ describe('styling a region', () => {
   it('takes the looks of a graph block\'s regions along when the block is extracted into a file', async () => {
     const editor = await createHeadlessEditor({ [FLOW_PATH]: NESTED_REGION_FLOW }, { open: FLOW_PATH });
     const host = nodeOnDisk(editor, 'Checkout')!;
-    const owner = { doc: editor.core.openFlow()!.doc, path: FLOW_PATH };
-    const session = contextBlockNamed(owner.doc, 'Session')!;
-    editor.core.applyLayerEdit(owner, () => editor.core.layerSync.setRegionStyle(owner, session, { color: 'green' }));
+    styleRegion(editor, 'Session', { color: 'green' });
     await editor.settle();
 
     await editor.rightClick(centerOf(host));
@@ -185,8 +181,7 @@ describe('styling a region', () => {
 describe('sizing a node\'s text', () => {
   function sizeText(editor: HeadlessEditor, name: string, textSize: NodeTextSize): void {
     const node = allNodes(editor.core.openFlow()!.doc).find((candidate) => candidate.name === name)!;
-    const owner = editor.core.ownerOf(node);
-    editor.core.applyLayerEdit(owner, () => editor.core.layerSync.setTextSize(owner, node, textSize));
+    editor.core.applyTextSizeEdit(node, textSize);
   }
 
   function titleFontPxOf(editor: HeadlessEditor, name: string): number {

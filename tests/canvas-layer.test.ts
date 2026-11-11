@@ -9,6 +9,7 @@ import {
   emptyCanvasLayer,
   flowPathOfCanvasLayer,
   followIdentityChanges,
+  identityChangesReachLayer,
   isCanvasLayerPath,
   nodeShapeOf,
   nodeTextSizeOf,
@@ -180,6 +181,20 @@ describe('following identity changes', () => {
     expect(followIdentityChanges(layer, before, documentIdentities(doc))).toBe(true);
     expect(edgeColorOf(layer, keyOf(doc, 'Check', 0))).toBe('blue');
     expect(Object.keys(layer.edges)).toHaveLength(1);
+  });
+
+  it('says whether an edit would re-key anything the layer holds, leaving the layer as it is', () => {
+    const doc = parseFlow(FLOW);
+    const layer = layerWithEdge(doc, 'Check', 0, 'blue');
+    const filedUnder = Object.keys(layer.edges);
+    const before = documentIdentities(doc);
+
+    nodeNamed(doc, 'Start').edges[0].label = 'an edge with no look';
+    expect(identityChangesReachLayer(layer, before, documentIdentities(doc))).toBe(false);
+
+    nodeNamed(doc, 'Check').edges[0].label = 'finished';
+    expect(identityChangesReachLayer(layer, before, documentIdentities(doc))).toBe(true);
+    expect(Object.keys(layer.edges)).toEqual(filedUnder);
   });
 
   it("moves an edge's whole look — line, heads and bend too — with a relabel", () => {

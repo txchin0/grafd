@@ -43,7 +43,7 @@ import { arrangeGraphScope, type DocumentEdge, type LayerReading, type PlannedBe
 import * as FlowDoc from './flow-doc.js';
 import type { FlowModel, MembershipChange, ModelContext, ModelEdge } from './flow-doc.js';
 import type { Point } from './geometry.js';
-import { CanvasView, type ContextTarget, type EdgeDrop } from './canvas/canvas-view.js';
+import { CanvasView, type ContextTarget, type EdgeDrop, type RegionTarget } from './canvas/canvas-view.js';
 import { storedDrawingOf, type DrawingMove, type StoredDrawing } from './canvas/drawing-selection.js';
 import type { TextEditRequest } from './text-drawing-editor.js';
 import { DEFAULT_TEXT_FONT_SIZE, isDrawableText } from '../shared/canvas-text.js';
@@ -71,11 +71,14 @@ import {
   isCanvasLayerPath,
   parseCanvasLayer,
   serializeCanvasLayer,
+  type NodeShape,
+  type NodeTextSize,
 } from '../shared/canvas-layer.js';
 import { drawingsForExtractedDocument } from '../shared/canvas-drawings.js';
 import { CanvasLayerStore } from './canvas-layer-store.js';
 import { createCanvasLayerSync } from './canvas-layer-sync.js';
-import { angleFieldOf, type EdgeEnd, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
+import { angleFieldOf, type EdgeEnd, type EdgeStyle, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
+import type { RegionStyle, RegionStylePatch } from '../shared/canvas-region-style.js';
 import { DEFAULT_ARROW_END_HEAD, DEFAULT_ARROW_LINE, DEFAULT_ARROW_START_HEAD } from '../shared/canvas-arrow.js';
 import { detachedArrowStyle } from './canvas/edge-end-gesture.js';
 import { dressModel } from './model-visuals.js';
@@ -1028,8 +1031,17 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     // pre-edit text is recorded here — the baseline the first undo of this edit restores.
     session.trackWithBaseline(owner.path, owner.doc);
     mutation();
+    commitBeforePaintingIfLayerAwaitsIt(owner);
     rerenderAfterEditTo(owner);
     session.commitAfter(owner.path, commit);
+  }
+
+  // A look is filed under what its edge, region or `graph:` block says, and the layer follows a
+  // change to that only when the document is committed (canvas-layer-sync.ts). An edit that
+  // re-keys a look is therefore committed before it is painted, however long its commit was asked
+  // to wait: painted first, its edge would be drawn without its look for the length of a debounce.
+  function commitBeforePaintingIfLayerAwaitsIt(owner: DocumentOwner): void {
+    if (layerSync.layerAwaitsCommitOf(owner)) session.commit(owner.path);
   }
 
   // Applies a non-undoable rewrite to one document, mirroring applyToDoc's baseline capture and
@@ -1039,8 +1051,10 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function applyRippleToDoc(owner: DocumentOwner, mutation: () => boolean): void {
     session.trackWithBaseline(owner.path, owner.doc);
     if (!mutation()) return;
-    rerenderAfterEditTo(owner);
+    // Committed before it is painted, as an edit that re-keys a look always is: a ripple renames
+    // what other files' edges are filed under.
     session.commitWithoutUndo(owner.path);
+    rerenderAfterEditTo(owner);
   }
 
   // The open flow rebuilds its whole model; a frame's document only invalidates the sub-models
@@ -1060,11 +1074,49 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     if (edit()) rerenderAfterEditTo(owner);
   }
 
-  // The layer an edge's look is written to is that of the file declaring it — for an edge inside
-  // an unfolded frame, the subgraph's file.
+  // How a node, an edge or a region is drawn is read from, and written to, the layer of the file
+  // that declares it — for something inside an unfolded frame, the subgraph's file. Every style
+  // control the page offers goes through these, so the test sessions make the same edits it does.
+  function shapeOf(node: FlowNode): NodeShape {
+    return layerSync.shapeOf(ownerOf(node), node);
+  }
+
+  function applyShapeEdit(node: FlowNode, shape: NodeShape): void {
+    const owner = ownerOf(node);
+    applyLayerEdit(owner, () => layerSync.setShape(owner, node, shape));
+  }
+
+  function textSizeOf(node: FlowNode): NodeTextSize {
+    return layerSync.textSizeOf(ownerOf(node), node);
+  }
+
+  function applyTextSizeEdit(node: FlowNode, textSize: NodeTextSize): void {
+    const owner = ownerOf(node);
+    applyLayerEdit(owner, () => layerSync.setTextSize(owner, node, textSize));
+  }
+
+  function edgeStyleOf(edge: ModelEdge): EdgeStyle {
+    return layerSync.edgeStyleOf(ownerOf(edge.from), edge);
+  }
+
   function applyEdgeStyleEdit(edge: ModelEdge, patch: EdgeStylePatch): void {
     const owner = ownerOf(edge.from);
     applyLayerEdit(owner, () => layerSync.setEdgeStyle(owner, edge, patch));
+  }
+
+  function regionStyleOf(region: RegionTarget): RegionStyle {
+    return layerSync.regionStyleOf(contextOps.ownerOfRegion(region), region.block);
+  }
+
+  function applyRegionStyleEdit(region: RegionTarget, patch: RegionStylePatch): void {
+    const owner = contextOps.ownerOfRegion(region);
+    applyLayerEdit(owner, () => layerSync.setRegionStyle(owner, region.block, patch));
+  }
+
+  // An edge's look is filed under what the edge says, its label included, so the commit this
+  // schedules is also what moves the look to the relabelled edge's key (canvas-layer-sync.ts).
+  function applyEdgeLabelEdit(edge: ModelEdge, label: string): void {
+    applyEdit(edge.from, () => FlowDoc.setEdgeLabel(edge, label));
   }
 
   // A null angle frees the end again.
@@ -1073,7 +1125,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   }
 
   function hasPinnedEnd(edge: ModelEdge): boolean {
-    const style = layerSync.edgeStyleOf(ownerOf(edge.from), edge);
+    const style = edgeStyleOf(edge);
     return style.startAngle != null || style.endAngle != null;
   }
 
@@ -1087,7 +1139,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       view.flashNotice('Edge kept: its canvas layer cannot be edited until it is fixed');
       return;
     }
-    const style = layerSync.edgeStyleOf(ownerOf(edge.from), edge);
+    const style = edgeStyleOf(edge);
     editors.closeAll();
     session.runAction(() => {
       const stored = drawingOps.createArrow({ points, frameHost, style: detachedArrowStyle(edge, style) });
@@ -1723,7 +1775,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
 
   function edgeMenuItems(edge: ModelEdge): MenuItem[] {
     const items: MenuItem[] = [{ label: 'Edit label', onSelect: () => editors.openEdgeEditor(edge) }];
-    if (layerSync.edgeStyleOf(ownerOf(edge.from), edge).bend) {
+    if (edgeStyleOf(edge).bend) {
       items.push({ label: 'Straighten', onSelect: () => applyEdgeStyleEdit(edge, { bend: null }) });
     }
     if (hasPinnedEnd(edge)) {
@@ -2050,8 +2102,15 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     ownerOf,
     applyToDoc,
     applyEdit,
-    applyLayerEdit,
+    shapeOf,
+    applyShapeEdit,
+    textSizeOf,
+    applyTextSizeEdit,
+    edgeStyleOf,
     applyEdgeStyleEdit,
+    regionStyleOf,
+    applyRegionStyleEdit,
+    applyEdgeLabelEdit,
     findNode,
     findEdgeWhere,
     renameNodeAction,

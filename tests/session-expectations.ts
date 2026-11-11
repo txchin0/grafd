@@ -6,9 +6,9 @@
 
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
 import type { Point } from '../src/client/geometry.js';
-import { allNodes, buildModel, containingGraphBlockName, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
+import { allContextBlocks, allNodes, buildModel, containingGraphBlockName, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
 import { parseFlow, type FlowDocument, type Rect } from '../src/shared/flow-format.js';
-import { canvasLayerPathOf, isCanvasLayerPath, isFlowPath, parseCanvasLayer } from '../src/shared/canvas-layer.js';
+import { canvasLayerPathOf, documentIdentities, isCanvasLayerPath, isFlowPath, parseCanvasLayer } from '../src/shared/canvas-layer.js';
 import { isDrawableText, textDrawingOf, type TextDrawing } from '../src/shared/canvas-text.js';
 import { imageDrawingOf, type ImageDrawing } from '../src/shared/canvas-image.js';
 import { axesOf, isResizeEdge, type ResizeEdge } from '../src/client/canvas/resize-handles.js';
@@ -17,7 +17,7 @@ import { arrangeGraphScope, layerReadingOf } from '../src/shared/document-layout
 import { STROKE_KIND, drawingBounds, strokeBounds, strokePointBounds, strokePointsOf, type Stroke } from '../src/shared/canvas-drawings.js';
 import { arrowDrawingOf } from '../src/shared/canvas-arrow.js';
 import type { HeadlessEditor } from './editor-harness.js';
-import { isHistoryAction, type ActionTrace, type SessionAction } from './session-actions.js';
+import { STYLE_ACTIONS, isHistoryAction, type ActionTrace, type EdgeAddress, type SessionAction } from './session-actions.js';
 import { contentChanged, contentOf, differingPaths, type FileSnapshot, type Violation } from './session-invariants.js';
 
 // Node moves snap to this grid, so a dragged node can land up to this far from the pointer's path.
@@ -174,7 +174,117 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...rightClickWithoutMenu(step),
     ...inkingDoubleClickThatEdited(step),
     ...shiftClickOnAffordanceThatMissedItsOwner(step),
+    ...styleEditThatWroteAFlow(step),
+    ...styleEditThatDidNotTake(step),
+    ...lookDroppedWhileAnEditSettled(step),
+    ...looksLostByTheLiving(step),
+    ...relabelledEdgeThatLostItsLook(step),
+    ...renamedRegionThatLostItsLook(step),
   ];
+}
+
+// Styling is decoration: it is written to a canvas layer and never to a .flow.
+function styleEditThatWroteAFlow(step: SessionStep): Violation[] {
+  if (!STYLE_ACTIONS.has(step.action.type)) return [];
+  const after = contentOf(step.after);
+  const flowsChanged = differingPaths(contentOf(step.before), after).filter(isFlowPath);
+  if (flowsChanged.length === 0) return [];
+  return violation('a style edit writes no .flow', `${step.action.type} changed ${flowsChanged.join(', ')}`);
+}
+
+// A look is filed under a label or a name, and the edit that changes one is painted at once: the
+// look has to be under the new key by then, not a commit's debounce later.
+function lookDroppedWhileAnEditSettled(step: SessionStep): Violation[] {
+  if (step.trace.lookHeldThroughEdit !== false) return [];
+  return violation('a look survives an edit from the moment it is made', `${JSON.stringify(step.action)} left its target drawn without its look until the edit was committed`);
+}
+
+function styleEditThatDidNotTake(step: SessionStep): Violation[] {
+  if (step.trace.styleTook !== false) return [];
+  return violation('a style pick is how the thing is then drawn', `${JSON.stringify(step.action)} left its target drawn some other way`);
+}
+
+// A node's look is filed under its id and a region's under its name, so whatever a step does to a
+// graph, each node and region it leaves standing is drawn as it was. Only a style pick on that kind
+// of thing, or a step back or forward through history, may say otherwise.
+function looksLostByTheLiving(step: SessionStep): Violation[] {
+  if (isHistoryAction(step.action)) return [];
+  const violations: Violation[] = [];
+  for (const [path, flowBefore] of step.before) {
+    const flowAfter = step.after.get(path);
+    const layerPath = canvasLayerPathOf(path);
+    if (!isFlowPath(path) || flowAfter == null || step.before.get(layerPath) === step.after.get(layerPath)) continue;
+    const layerBefore = parseCanvasLayer(step.before.get(layerPath) ?? null);
+    const layerAfter = parseCanvasLayer(step.after.get(layerPath) ?? null);
+    const docBefore = parseFlow(flowBefore);
+    const docAfter = parseFlow(flowAfter);
+    if (step.action.type !== 'style-node') {
+      const changed = keysWithChangedLooks(nodeIdsOf(docBefore), nodeIdsOf(docAfter), layerBefore.nodes, layerAfter.nodes);
+      violations.push(...changed.flatMap((id) => violation('a node keeps its look while it lives', `${step.action.type} changed how node ${id} in ${path} is drawn`)));
+    }
+    if (step.action.type !== 'style-region') {
+      const changed = keysWithChangedLooks(regionNamesOf(docBefore), regionNamesOf(docAfter), layerBefore.regions, layerAfter.regions);
+      violations.push(...changed.flatMap((name) => violation('a region keeps its look while it lives', `${step.action.type} changed how region ${name} in ${path} is drawn`)));
+    }
+  }
+  return violations;
+}
+
+function nodeIdsOf(doc: FlowDocument): Set<string> {
+  return new Set(allNodes(doc).flatMap((node) => (node.id ? [node.id] : [])));
+}
+
+function regionNamesOf(doc: FlowDocument): Set<string> {
+  return new Set(allContextBlocks(doc).map((block) => block.name));
+}
+
+// The keys present before and after whose look differs between the two layers.
+function keysWithChangedLooks(
+  keysBefore: ReadonlySet<string>,
+  keysAfter: ReadonlySet<string>,
+  looksBefore: Record<string, unknown>,
+  looksAfter: Record<string, unknown>,
+): string[] {
+  return [...keysBefore].filter((key) => keysAfter.has(key) && !sameLook(looksBefore[key], looksAfter[key]));
+}
+
+// A look is compared as written: a layer entry is plain JSON, moved whole when its key changes.
+function sameLook(first: unknown, second: unknown): boolean {
+  return JSON.stringify(first ?? null) === JSON.stringify(second ?? null);
+}
+
+// An edge's look is filed under what the edge says, its label included, so a relabel has to carry
+// the look to the edge's new key.
+function relabelledEdgeThatLostItsLook(step: SessionStep): Violation[] {
+  const relabelled = step.trace.relabelledEdge;
+  if (step.action.type !== 'relabel-edge' || !relabelled) return [];
+  if (sameLook(edgeLookIn(step.before, relabelled), edgeLookIn(step.after, relabelled))) return [];
+  return violation('a relabelled edge keeps its look', `relabelling edge ${relabelled.edgeIndex ?? 'on_error'} of ${relabelled.sourceId} to ${JSON.stringify(step.trace.typed)} changed how it is drawn`);
+}
+
+function edgeLookIn(snapshot: FileSnapshot, { path, sourceId, edgeIndex }: EdgeAddress): unknown {
+  const doc = parseFlow(snapshot.get(path) ?? '');
+  const source = allNodes(doc).find((node) => node.id === sourceId);
+  const filedUnder = edgeIndex == null ? source : source?.edges[edgeIndex];
+  const key = filedUnder ? documentIdentities(doc).edgeKeys.get(filedUnder) : undefined;
+  if (key == null) return null;
+  return parseCanvasLayer(snapshot.get(canvasLayerPathOf(path)) ?? null).edges[key] ?? null;
+}
+
+// A region's look is filed under its name, so a rename has to carry it to the new one. Judged when
+// the step took exactly one name away and brought exactly one in: a refused rename changes neither.
+function renamedRegionThatLostItsLook(step: SessionStep): Violation[] {
+  const path = step.trace.renamedRegionIn;
+  if (step.action.type !== 'rename-region' || !path) return [];
+  const namesBefore = regionNamesOf(parseFlow(step.before.get(path) ?? ''));
+  const namesAfter = regionNamesOf(parseFlow(step.after.get(path) ?? ''));
+  const gone = [...namesBefore].filter((name) => !namesAfter.has(name));
+  const arrived = [...namesAfter].filter((name) => !namesBefore.has(name));
+  if (gone.length !== 1 || arrived.length !== 1) return [];
+  const lookBefore = parseCanvasLayer(step.before.get(canvasLayerPathOf(path)) ?? null).regions[gone[0]];
+  const lookAfter = parseCanvasLayer(step.after.get(canvasLayerPathOf(path)) ?? null).regions[arrived[0]];
+  if (sameLook(lookBefore, lookAfter)) return [];
+  return violation('a renamed region keeps its look', `renaming ${gone[0]} to ${arrived[0]} changed how it is drawn`);
 }
 
 // Every press target answers a right-click: an affordance with its owner's menu, bare canvas with

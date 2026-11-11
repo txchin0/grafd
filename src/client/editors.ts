@@ -38,7 +38,7 @@ import {
 } from './visual-pickers.js';
 import type { EdgeStyle, EdgeStylePatch } from '../shared/canvas-edge-style.js';
 import type { RegionStyle, RegionStylePatch } from '../shared/canvas-region-style.js';
-import { refuseReservedNameCharacters } from './name-input.js';
+import { refuseEdgeLabelQuotes, refuseReservedNameCharacters } from './name-input.js';
 import { COMMANDS_PAST_EDITOR_CONTROLS, commandForKey } from './editor-commands.js';
 
 export interface EditorContext {
@@ -83,6 +83,7 @@ export interface EditorContext {
   applyTextSizeEdit(node: FlowNode, textSize: NodeTextSize): void;
   edgeStyleOf(edge: ModelEdge): EdgeStyle;
   applyEdgeStyleEdit(edge: ModelEdge, patch: EdgeStylePatch): void;
+  applyEdgeLabelEdit(edge: ModelEdge, label: string): void;
   regionStyleOf(region: RegionTarget): RegionStyle;
   applyRegionStyleEdit(region: RegionTarget, patch: RegionStylePatch): void;
   commitText(request: TextEditRequest, text: string): void;
@@ -156,6 +157,7 @@ export function createEditors(context: EditorContext): Editors {
   };
 
   refuseReservedNameCharacters(elements.title);
+  refuseEdgeLabelQuotes(elements.edgeLabel);
   const titleEditor = createTitleEditor(context);
   const descriptionEditor = createDescriptionEditor(context);
   const regionNameEditor = createRegionNameEditor(context);
@@ -588,7 +590,7 @@ export function createEditors(context: EditorContext): Editors {
   function closeEdgeEditor(): void {
     const edge = editingEdge();
     if (edge && (elements.edgeLabel.value.trim() || null) !== (edge.spec.label ?? null)) {
-      context.applyEdit(edge.from, () => FlowDoc.setEdgeLabel(edge, elements.edgeLabel.value));
+      context.applyEdgeLabelEdit(edge, elements.edgeLabel.value);
     }
     if (edge) commitPendingDataFields(edge);
     editingEdgeReference = null;
@@ -743,7 +745,7 @@ export function createEditors(context: EditorContext): Editors {
   function commitEdgeLabel(): void {
     const edge = editingEdge();
     if (!edge) return;
-    context.applyEdit(edge.from, () => FlowDoc.setEdgeLabel(edge, elements.edgeLabel.value));
+    context.applyEdgeLabelEdit(edge, elements.edgeLabel.value);
   }
 
   elements.edgeLabel.addEventListener('change', commitEdgeLabel);

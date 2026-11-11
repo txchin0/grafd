@@ -3,9 +3,11 @@
 // nested inside another that lists its member too, edges,
 // a subgraph host, an edge to a node that does not exist yet (drawn as a ghost), loose strokes and
 // a group of them, text loose, wrapped, inside a region, inside a subgraph and grouped with a
-// stroke, images placed the same ways, a free arrow loose and one inside a subgraph, and an edge
-// with a pinned end — so that a sequence of gestures has every pairing of kind and destination within
-// reach. A kind added to the canvas belongs here too, or no session ever touches it; the coverage
+// stroke, images placed the same ways, a free arrow loose and one inside a subgraph, an edge
+// with a pinned end, and a look of their own on a node, on every region and on edges with and
+// without a label, to a ghost and inside a subgraph — so that a sequence of gestures has every
+// pairing of kind and destination within reach, and every edit that re-keys a look has one to
+// carry. A kind added to the canvas belongs here too, or no session ever touches it; the coverage
 // test in editor-sessions.test.ts fails until one is.
 
 import { parseFlow, serializeFlow } from '../src/shared/flow-format.js';
@@ -70,7 +72,14 @@ graph: Delta
 const SESSION_LAYER = {
   format: 'grafd-canvas/1',
   nodes: { 'beta-1': { shape: 'diamond' } },
-  edges: { 'beta-1 -> #delta-1': { startAngle: 180 } },
+  edges: {
+    'beta-1 -> #delta-1': { startAngle: 180 },
+    'alpha-1 -> #beta-1 : "next"': { color: 'red' },
+    'delta-1 -> #gamma-1 : "back"': { line: 'dotted', endHead: 'triangle' },
+    'delta-1 -> Missing': { color: 'blue' },
+    'inner-1 -> #second-1': { color: 'green' },
+  },
+  regions: { Drawn: { color: 'blue' }, Nested: { fill: 'dots' }, Loose: { color: 'green', fillColor: 'yellow', fill: 'solid' } },
   drawings: [
     { id: 'loose-stroke', kind: 'stroke', width: 'medium', points: [[460, 560], [520, 600], [600, 620], [680, 610]] },
     { id: 'grouped-a', kind: 'stroke', width: 'thin', points: [[1300, 100], [1360, 140], [1420, 120]] },

@@ -26,6 +26,7 @@ import {
   emptyCanvasLayer,
   flowPathOfCanvasLayer,
   followIdentityChanges,
+  identityChangesReachLayer,
   nodeShapeOf,
   nodeTextSizeOf,
   parseCanvasLayer,
@@ -52,6 +53,10 @@ import { edgeLayerKey } from './model-visuals.js';
 export interface CanvasLayerSync {
   // Handed to the edit session as its FlowCommitObserver.
   readonly observer: FlowCommitObserver;
+  // Whether the document holds an edit, not yet committed, that re-keys something its layer holds.
+  // Until that commit the layer files a look under a key the document no longer gives it, so
+  // whatever is drawn from the two together is drawn without that look.
+  layerAwaitsCommitOf(owner: DocumentOwner): boolean;
   shapeOf(owner: DocumentOwner, node: FlowNode): NodeShape;
   textSizeOf(owner: DocumentOwner, node: FlowNode): NodeTextSize;
   edgeStyleOf(owner: DocumentOwner, edge: ModelEdge): EdgeStyle;
@@ -122,6 +127,12 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
       else session().commitWithoutUndo(layerPath);
     },
   };
+
+  function layerAwaitsCommitOf(owner: DocumentOwner): boolean {
+    const committed = baselines.get(owner.doc);
+    const layer = layers.layerFor(owner.path);
+    return committed != null && layer != null && identityChangesReachLayer(layer, committed, documentIdentities(owner.doc));
+  }
 
   function editLayer(flowPath: string, mutation: (layer: CanvasLayer) => void): boolean {
     const layer = layers.layerFor(flowPath);
@@ -253,6 +264,7 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
 
   return {
     observer,
+    layerAwaitsCommitOf,
     shapeOf: (owner, node) => nodeShapeOf(layers.layerFor(owner.path), node.id),
     textSizeOf: (owner, node) => nodeTextSizeOf(layers.layerFor(owner.path), node.id),
     edgeStyleOf: (owner, edge) => edgeStyleOf(layers.layerFor(owner.path), edgeLayerKey(owner.doc, edge), edge.kind),

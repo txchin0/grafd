@@ -214,23 +214,15 @@ const editors: Editors = createEditors({
   innerTargetOptions: (edge) => core.innerOptions(edge, 'target'),
   innerSourceOptions: (edge) => core.innerOptions(edge, 'source'),
   renameRegion: (region, name) => core.contextOps.renameRegion(region, name),
-  shapeOf: (node) => core.layerSync.shapeOf(core.ownerOf(node), node),
-  applyShapeEdit: (node, shape) => {
-    const owner = core.ownerOf(node);
-    core.applyLayerEdit(owner, () => core.layerSync.setShape(owner, node, shape));
-  },
-  textSizeOf: (node) => core.layerSync.textSizeOf(core.ownerOf(node), node),
-  applyTextSizeEdit: (node, textSize) => {
-    const owner = core.ownerOf(node);
-    core.applyLayerEdit(owner, () => core.layerSync.setTextSize(owner, node, textSize));
-  },
-  edgeStyleOf: (edge) => core.layerSync.edgeStyleOf(core.ownerOf(edge.from), edge),
+  shapeOf: core.shapeOf,
+  applyShapeEdit: core.applyShapeEdit,
+  textSizeOf: core.textSizeOf,
+  applyTextSizeEdit: core.applyTextSizeEdit,
+  edgeStyleOf: core.edgeStyleOf,
   applyEdgeStyleEdit: core.applyEdgeStyleEdit,
-  regionStyleOf: (region) => core.layerSync.regionStyleOf(core.contextOps.ownerOfRegion(region), region.block),
-  applyRegionStyleEdit: (region, patch) => {
-    const owner = core.contextOps.ownerOfRegion(region);
-    core.applyLayerEdit(owner, () => core.layerSync.setRegionStyle(owner, region.block, patch));
-  },
+  applyEdgeLabelEdit: core.applyEdgeLabelEdit,
+  regionStyleOf: core.regionStyleOf,
+  applyRegionStyleEdit: core.applyRegionStyleEdit,
   commitText: core.commitText,
 });
 
