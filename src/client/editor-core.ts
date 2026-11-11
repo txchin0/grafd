@@ -45,6 +45,7 @@ import type { FlowModel, MembershipChange, ModelContext, ModelEdge } from './flo
 import type { Point } from './geometry.js';
 import { CanvasView, type ContextTarget, type EdgeDrop, type RegionTarget } from './canvas/canvas-view.js';
 import { storedDrawingOf, type DrawingMove, type StoredDrawing } from './canvas/drawing-selection.js';
+import { selectedNode, type SelectedKind } from './canvas/canvas-selection.js';
 import type { TextEditRequest } from './text-drawing-editor.js';
 import { DEFAULT_TEXT_FONT_SIZE, isDrawableText } from '../shared/canvas-text.js';
 import { createDrawingOps, type CreationTarget } from './drawing-ops.js';
@@ -89,6 +90,10 @@ import type { OpenFlow } from './open-flow.js';
 import { createContextOrchestration, type ContextOrchestration } from './context/index.js';
 import { copyFlowPath, extractedFlowPath, findExistingFile } from './flow-paths.js';
 import { renameTargetPath, rewriteFileReferences, validateFlowRename } from './file-rename.js';
+
+// Whether a copy carries a selected thing of each kind. An edge travels only with the nodes it
+// joins, so a selection of edges alone is nothing to copy.
+const COPIED_ON_ITS_OWN: Record<SelectedKind, boolean> = { node: true, region: true, drawing: true, edge: false };
 
 // The floating editors the core opens and closes as its commands require.
 export type EditorOverlays = Pick<
@@ -206,9 +211,9 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   // needs — the selection, the owning document of a node, the routed mutation — is reached
   // through callbacks, so nothing it depends on has to exist yet.
   const clipboard = createClipboard({
-    selection: () => [...view.selection],
+    selection: () => view.selected.nodes(),
     selectedRegions: () => view.selectedRegionTargets(),
-    selectedDrawings: () => view.selectedDrawings,
+    selectedDrawings: () => view.selected.drawings(),
     select: (nodes, regions, drawings) => {
       const contexts = regions
         .map((block) => view.model.contexts.find((context) => context.block === block))
@@ -629,7 +634,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   }
 
   function extractionTargetForSelection(): { owner: DocumentOwner; items: FlowItem[]; nodes: FlowNode[] } | null {
-    const nodes = [...view.selection];
+    const nodes = view.selected.nodes();
     if (nodes.length <= 1) return null;
     const owner = ownerOf(nodes[0]);
     const items = FlowDoc.containingItems(owner.doc, nodes[0]);
@@ -779,7 +784,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     session.runAction(() => writeNodesDeletion(nodes));
     // A node inside a frame of another file is not looked for again when its frame redraws, so
     // what was deleted is let go of here rather than left selected.
-    for (const node of nodes) view.selection.delete(node);
+    for (const node of nodes) view.selected.remove(selectedNode(node));
     view.requestRender();
   }
 
@@ -837,36 +842,24 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     return identities;
   }
 
+  // Deletes everything selected, whatever kinds of thing that is, as one undo step: the edges, the
+  // nodes, the blocks, the drawings, the stripped `updates:` and the `inherits` rewrites all land
+  // together. Edges go first, while every node declaring one is still there to write it out of.
+  // Open editors close before anything goes, since one left open would be editing what is gone.
   function deleteSelection(): void {
-    const nodes = [...view.selection];
-    const edges = view.selectedEdges;
+    if (view.selected.isEmpty) return;
+    const nodes = view.selected.nodes();
+    const edges = view.selected.edges();
     const regions = view.selectedRegionTargets();
-    const drawings = view.selectedDrawings;
-    const selectedKinds = [nodes.length, edges.length, regions.length, drawings.length].filter((count) => count > 0).length;
-    if (selectedKinds > 1) {
-      editors.closeAll();
-      // One mixed delete is one undo step: the edges, the nodes, the blocks, the strokes, the
-      // stripped `updates:` and the `inherits` rewrites all land together. Edges go first, while
-      // every node declaring one is still there to write it out of.
-      session.runAction(() => {
-        if (edges.length > 0) writeEdgeDeletions(edges);
-        if (nodes.length > 0) writeNodesDeletion(nodes);
-        if (regions.length > 0) contextOps.writeRegionDeletions(regions);
-        if (drawings.length > 0) drawingOps.deleteDrawings(drawings);
-      });
-      view.clearSelection();
-    } else if (drawings.length > 0) {
-      drawingOps.deleteDrawings(drawings);
-      view.clearSelection();
-    } else if (nodes.length > 0) {
-      editors.closeAll();
-      deleteNodesAction(nodes);
-    } else if (edges.length > 0) {
-      editors.closeAll();
-      session.runAction(() => writeEdgeDeletions(edges));
-    } else if (regions.length > 0) {
-      contextOps.deleteRegions(regions);
-    }
+    const drawings = view.selected.drawings();
+    editors.closeAll();
+    session.runAction(() => {
+      if (edges.length > 0) writeEdgeDeletions(edges);
+      if (nodes.length > 0) writeNodesDeletion(nodes);
+      if (regions.length > 0) contextOps.writeRegionDeletions(regions);
+      if (drawings.length > 0) drawingOps.deleteDrawings(drawings);
+    });
+    view.clearSelection();
   }
 
   function writeEdgeDeletions(edges: readonly ModelEdge[]): void {
@@ -1520,7 +1513,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function editCreatedEdge(spec: EdgeSpec | null): void {
     const createdEdge = spec ? findEdgeWhere((edge) => edge.spec === spec) : null;
     if (!createdEdge) return;
-    view.selectedEdge = createdEdge;
+    view.selectEdge(createdEdge);
     editors.openEdgeEditor(createdEdge);
   }
 
@@ -1716,8 +1709,8 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   }
 
   function nodeMenuItems(node: FlowNode, screenPoint: Point, frameInterior: Point | null): MenuItem[] {
-    const selectionCount = view.selection.size;
-    const regionCount = view.selectedRegions.size;
+    const selectionCount = view.selected.countOf('node');
+    const regionCount = view.selected.countOf('region');
     const items: MenuItem[] = [];
     if (selectionCount <= 1) items.push({ label: 'Edit', onSelect: () => editors.openNodeEditor(node) });
     items.push({ label: selectionCount > 1 ? `Duplicate ${selectionCount} nodes` : 'Duplicate', onSelect: clipboard.duplicateSelection });
@@ -1759,7 +1752,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       });
     }
     items.push({ separator: true });
-    items.push({ label: selectionCount > 1 ? `Delete ${selectionCount} nodes` : 'Delete', danger: true, onSelect: deleteSelection });
+    items.push(deleteItemLabelled(selectionCount > 1 ? `Delete ${selectionCount} nodes` : 'Delete'));
     if (regionCount > 0) {
       items.push({
         label: `Delete ${regionCount} ${regionCount === 1 ? 'region' : 'regions'} (keeps its nodes)`,
@@ -1782,12 +1775,21 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       items.push({ label: 'Reset ends', onSelect: () => applyEdgeStyleEdit(edge, { startAngle: null, endAngle: null }) });
     }
     items.push({ separator: true });
-    items.push({ label: 'Delete edge', danger: true, onSelect: deleteSelection });
+    const edgeCount = view.selected.countOf('edge');
+    items.push(deleteItemLabelled(edgeCount > 1 ? `Delete ${edgeCount} edges` : 'Delete edge'));
     return items;
   }
 
+  // Delete removes everything selected. When that is more than one kind of thing, the entry says
+  // so by number instead of naming the kind its menu was opened on.
+  function deleteItemLabelled(labelForOneKind: string): MenuItem {
+    const selected = view.selected;
+    const label = selected.kinds().size > 1 ? `Delete ${selected.size} items` : labelForOneKind;
+    return { label, danger: true, onSelect: deleteSelection };
+  }
+
   function drawingMenuItems(): MenuItem[] {
-    const drawings = view.selectedDrawings;
+    const drawings = view.selected.drawings();
     const count = drawings.length;
     const items: MenuItem[] = [];
     if (count > 1) {
@@ -1800,7 +1802,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     items.push({ label: 'Copy', onSelect: clipboard.copy });
     items.push({ label: 'Cut', onSelect: clipboard.cut });
     items.push({ separator: true });
-    items.push({ label: count > 1 ? `Delete ${count} drawings` : 'Delete drawing', danger: true, onSelect: deleteSelection });
+    items.push(deleteItemLabelled(count > 1 ? `Delete ${count} drawings` : 'Delete drawing'));
     return items;
   }
 
@@ -1827,23 +1829,23 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
 
   // The selected drawing when it is one lone text — what "Edit text" opens.
   function loneSelectedText(): StoredDrawing | null {
-    const [drawing, ...others] = view.selectedDrawings;
+    const [drawing, ...others] = view.selected.drawings();
     if (!drawing || others.length > 0) return null;
     const stored = storedDrawingOf(drawing);
     return view.laidOutText(stored) ? stored : null;
   }
 
   function hasCopyableSelection(): boolean {
-    return view.selection.size > 0 || view.selectedRegions.size > 0 || view.selectedDrawings.length > 0;
+    return [...view.selected.kinds()].some((kind) => COPIED_ON_ITS_OWN[kind]);
   }
 
   function groupSelectedDrawings(): void {
-    drawingOps.groupDrawings(view.selectedDrawings);
+    drawingOps.groupDrawings(view.selected.drawings());
     view.holdWholeGroups();
   }
 
   function ungroupSelectedDrawings(): void {
-    drawingOps.ungroupDrawings(view.selectedDrawings);
+    drawingOps.ungroupDrawings(view.selected.drawings());
   }
 
   // Runs a keyboard command (editor-commands.ts). False when it had nothing to act on and left
@@ -1874,11 +1876,11 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
         clipboard.duplicateSelection();
         return true;
       case 'group':
-        if (view.selectedDrawings.length === 0) return false;
+        if (view.selected.countOf('drawing') === 0) return false;
         groupSelectedDrawings();
         return true;
       case 'ungroup':
-        if (view.selectedDrawings.length === 0) return false;
+        if (view.selected.countOf('drawing') === 0) return false;
         ungroupSelectedDrawings();
         return true;
       case 'delete':
@@ -1907,13 +1909,13 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function arrange(): boolean {
     if (!openFlow) return false;
     const chosen = selectedNodesToArrange();
-    if (view.selection.size > 0 && chosen.size === 0) return false;
+    if (view.selected.countOf('node') > 0 && chosen.size === 0) return false;
     arrangeGraphOnScreen(chosen.size > 0 ? chosen : undefined);
     return true;
   }
 
   function selectedNodesToArrange(): Set<FlowNode> {
-    return new Set([...view.selection].filter(isInGraphOnScreen));
+    return new Set(view.selected.nodes().filter(isInGraphOnScreen));
   }
 
   function arrangeGraphOnScreen(chosen?: Set<FlowNode>): void {

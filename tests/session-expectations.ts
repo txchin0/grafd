@@ -5,6 +5,7 @@
 // paste lands where it was asked to. Each was a bug once; the rule keeps its whole class closed.
 
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
+import type { Selected, SelectedKind } from '../src/client/canvas/canvas-selection.js';
 import type { Point } from '../src/client/geometry.js';
 import { allContextBlocks, allNodes, buildModel, containingGraphBlockName, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
 import { parseFlow, type FlowDocument, type Rect } from '../src/shared/flow-format.js';
@@ -130,15 +131,24 @@ export function regionFramesOnScreen(editor: HeadlessEditor): Map<string, Rect> 
 export function selectionOf(editor: HeadlessEditor, flowPath: string): Set<string> {
   const { view } = editor.core;
   const groups = parseCanvasLayer(editor.workspace.file(canvasLayerPathOf(flowPath))).groups.map(drawingIdsOfGroup);
-  const entries = new Set<string>();
-  for (const node of view.selection) entries.add(`node:${node.id ?? node.name}`);
-  for (const region of view.selectedRegions) entries.add(`region:${region.block.name}`);
-  for (const edge of view.selectedEdges) entries.add(`edge:${edge.from.id ?? edge.from.name}:${JSON.stringify(edge.spec)}`);
-  for (const drawing of view.selectedDrawings) {
-    const group = groups.find((members) => members.includes(drawing.id));
-    entries.add(group ? `group:${group.join(',')}` : `drawing:${drawing.id}`);
+  return new Set(view.selected.all().map((item) => selectionEntryOf(item, groups)));
+}
+
+// One answer per kind of thing a selection can hold, so a kind added to it does not compile until
+// the rules that compare selections can tell two of it apart.
+function selectionEntryOf(item: Selected, groups: readonly string[][]): string {
+  switch (item.kind) {
+    case 'node':
+      return `node:${item.node.id ?? item.node.name}`;
+    case 'region':
+      return `region:${item.context.block.name}`;
+    case 'edge':
+      return `edge:${item.edge.from.id ?? item.edge.from.name}:${JSON.stringify(item.edge.spec)}`;
+    case 'drawing': {
+      const group = groups.find((members) => members.includes(item.drawing.id));
+      return group ? `group:${group.join(',')}` : `drawing:${item.drawing.id}`;
+    }
   }
-  return entries;
 }
 
 export function expectationViolations(step: SessionStep): Violation[] {
@@ -172,6 +182,7 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...arrowToolDragNotOneArrowOrEdge(step),
     ...edgeEndDragNotPinOrDetach(step),
     ...rightClickWithoutMenu(step),
+    ...rightClickThatKeptStrangersSelected(step),
     ...inkingDoubleClickThatEdited(step),
     ...shiftClickOnAffordanceThatMissedItsOwner(step),
     ...styleEditThatWroteAFlow(step),
@@ -293,6 +304,35 @@ function rightClickWithoutMenu(step: SessionStep): Violation[] {
   if (step.action.type !== 'menu' || step.trace.menuOpened !== false) return [];
   return violation('a right-click opens a menu', `right-clicking a ${step.trace.pressedKind} opened none`);
 }
+
+// A right-click acts on what it lands on. When it changes the selection, that one thing — a group
+// of drawings being one thing — is all it leaves selected, whatever kinds were selected before.
+function rightClickThatKeptStrangersSelected(step: SessionStep): Violation[] {
+  const { pressedKind, selectedByRightClick } = step.trace;
+  if (step.action.type !== 'menu' || !pressedKind || !selectedByRightClick) return [];
+  const landedOn = SELECTED_BY_A_RIGHT_CLICK_ON[pressedKind];
+  const { kinds, things } = selectedByRightClick;
+  if (landedOn && kinds.length === 1 && kinds[0] === landedOn && things === 1) return [];
+  return violation('a right-click selects only what it lands on', `right-clicking a ${pressedKind} left ${things} thing(s) selected, of kinds ${kinds.join(', ') || 'none'}`);
+}
+
+// The kind of thing each press target stands for under a right-click; null for one that is nothing
+// to select, which leaves the selection alone.
+const SELECTED_BY_A_RIGHT_CLICK_ON: Record<PressTargetKind, SelectedKind | null> = {
+  'node': 'node',
+  'port': 'node',
+  'node-handle': 'node',
+  'edge': 'edge',
+  'selected-edge-grip': 'edge',
+  'edge-end-handle': 'edge',
+  'region': 'region',
+  'region-handle': 'region',
+  'drawing': 'drawing',
+  'drawing-handle': 'drawing',
+  'arrow-end-handle': 'drawing',
+  'ghost': null,
+  'canvas': null,
+};
 
 // The pen and the arrow tool draw over everything, so a double-click with one only draws: it never
 // edits the graph or opens an editor.
@@ -617,10 +657,10 @@ function selectAllThatMissedSomething(step: SessionStep): Violation[] {
   if (step.action.type !== 'command' || step.action.command !== 'select-all') return [];
   const { view } = step.editor.core;
   const missing = [
-    ...view.model.nodes.filter((node) => !view.selection.has(node)).map((node) => `node ${node.name}`),
-    ...view.model.contexts.filter((context) => !view.selectedRegions.has(context)).map((context) => `region ${context.block.name}`),
+    ...view.model.nodes.filter((node) => !view.selected.nodes().includes(node)).map((node) => `node ${node.name}`),
+    ...view.model.contexts.filter((context) => !view.selected.regions().includes(context)).map((context) => `region ${context.block.name}`),
     ...(view.model.visuals?.drawings() ?? [])
-      .filter((laidOut) => !view.selectedDrawings.some((drawing) => drawing.id === laidOut.id && drawing.model === view.model))
+      .filter((laidOut) => !view.selected.drawings().some((drawing) => drawing.id === laidOut.id && drawing.model === view.model))
       .map((laidOut) => `drawing ${laidOut.id}`),
   ];
   return missing.length === 0 ? [] : violation('select all selects everything', `left out ${missing.join(', ')}`);

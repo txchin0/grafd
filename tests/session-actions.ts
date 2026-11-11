@@ -6,6 +6,7 @@
 
 import fc from 'fast-check';
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
+import type { SelectedKind } from '../src/client/canvas/canvas-selection.js';
 import { regionRectOf, type ModelEdge } from '../src/client/flow-doc.js';
 import { collapseToSingleLine, type FlowNode, type Rect } from '../src/shared/flow-format.js';
 import { LAYER_COLOR_SLOTS, NODE_SHAPES, NODE_TEXT_SIZES, type NodeShape, type NodeTextSize } from '../src/shared/canvas-layer.js';
@@ -219,6 +220,9 @@ export interface ActionTrace {
   pressedKind: PressTargetKind | null;
   // Whether a right-click opened a menu.
   menuOpened: boolean | null;
+  // What a right-click left selected just after it, before any entry of its menu was chosen: the
+  // kinds of thing, and how many things. Null when it left the selection as it was.
+  selectedByRightClick: { kinds: SelectedKind[]; things: number } | null;
   // The graph a paste was asked into — the one under the pointer as the paste began.
   pastedInto: GraphUnit | null;
   // Where an image was pasted, in the coordinates of the graph it was pasted into.
@@ -404,6 +408,17 @@ export function pickedNode(editor: HeadlessEditor, pick: TargetPick): FlowNode |
   return itemAt(core.view.model.nodes.filter((candidate) => candidate.pos), pick.index);
 }
 
+// How many separate things are selected, a group of drawings counting as the one thing it is.
+function selectedThingCount(editor: HeadlessEditor): number {
+  const things = editor.core.view.selected.all().map((item) => {
+    if (item.kind !== 'drawing') return item;
+    const { model, id } = item.drawing;
+    const group = model.visuals?.drawingGroupOf(id) ?? [id];
+    return `${model.sourcePath} ${model.sourceScope} ${[...group].sort().join(' ')}`;
+  });
+  return new Set(things).size;
+}
+
 // An edge of the graph on screen that the canvas has drawn.
 function drawnEdgeAt(editor: HeadlessEditor, index: number): ModelEdge | null {
   const { view } = editor.core;
@@ -445,6 +460,7 @@ function emptyTrace(): ActionTrace {
     grabbedHandle: null,
     pressedKind: null,
     menuOpened: null,
+    selectedByRightClick: null,
     pastedInto: null,
     pastedImageAt: null,
     styleTook: null,
@@ -546,8 +562,12 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       const point = resolveTarget(editor, action.target);
       if (!point) return trace;
       const menusBefore = editor.menus.length;
+      const { selected } = editor.core.view;
+      const selectedBefore = [...selected.all()];
       trace.pressedKind = editor.core.view.pressTargetKindAt(point);
       await editor.rightClick(point);
+      const selectionChanged = selected.size !== selectedBefore.length || selectedBefore.some((item) => !selected.has(item));
+      if (selectionChanged) trace.selectedByRightClick = { kinds: [...selected.kinds()], things: selectedThingCount(editor) };
       trace.menuOpened = editor.menus.length > menusBefore;
       if (!trace.menuOpened) return trace;
       const choices = choosableItems(editor.menus[editor.menus.length - 1]);
@@ -627,7 +647,7 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
     }
     case 'recolor-drawings': {
       const { core } = editor;
-      const selected = core.view.selectedDrawings;
+      const selected = core.view.selected.drawings();
       if (selected.length === 0) return trace;
       core.drawingOps.recolorDrawings(selected, COLOR_CHOICES[action.color]);
       await editor.settle();

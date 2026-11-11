@@ -352,14 +352,14 @@ function isInkingTool(tool: Tool): boolean {
 }
 
 function anySelectedDrawingHasColor(): boolean {
-  return view.selectedDrawings.some(({ model, id }) => {
+  return view.selected.drawings().some(({ model, id }) => {
     const drawing = model.visuals?.drawings().find((candidate) => candidate.id === id);
     return drawing != null && hasDrawingColor(drawing);
   });
 }
 
 const drawColorPicker = createColorSwatches(elements.drawColor, (color) => {
-  const selected = view.selectedDrawings;
+  const selected = view.selected.drawings();
   if (selected.length > 0 && !isInkingTool(currentTool)) core.drawingOps.recolorDrawings(selected, color);
   setDrawStyle({ ...view.drawStyle, color });
 });

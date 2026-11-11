@@ -257,7 +257,7 @@ describe('writing with the text tool', () => {
     const [text] = textsOnDisk(editor);
     expect(text).toMatchObject({ kind: 'text', text: 'Hello\nworld' });
     expect((text.box as number[]).slice(0, 2)).toEqual([PLACED_AT.x, PLACED_AT.y]);
-    expect(editor.core.view.selectedDrawings.map((drawing) => drawing.id)).toEqual([text.id]);
+    expect(editor.core.view.selected.drawings().map((drawing) => drawing.id)).toEqual([text.id]);
 
     editor.core.undo();
     await editor.settle();

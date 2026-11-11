@@ -6,6 +6,7 @@ import { parseFlow, serializeFlow, type FlowDocument, type FlowNode } from '../s
 import { allNodes, buildModel, contextBlockNamed, regionRectOf } from '../src/client/flow-doc.js';
 import { movingRegionGroupFor } from '../src/client/canvas/region-gestures.js';
 import { layOutModelEdges, type EdgeGeometryMap } from '../src/client/canvas/edge-layout.js';
+import type { Selected } from '../src/client/canvas/canvas-selection.js';
 import { rectContainsRect } from '../src/shared/rect-math.js';
 import { lintFlowFile } from '../src/shared/flow-lint.js';
 import { lintCanvasLayer } from '../src/shared/canvas-layer-lint.js';
@@ -153,34 +154,36 @@ function regionsResized(beforeDoc: FlowDocument, afterDoc: FlowDocument): boolea
 // The selection only ever holds things that exist: nodes some loaded document still contains,
 // regions of the model on screen, strokes still in their file's layer.
 export function selectionViolations(editor: HeadlessEditor): Violation[] {
+  return editor.core.view.selected.all().flatMap((item) => {
+    const gone = whyNoLongerLive(editor, item);
+    return gone ? [{ invariant: 'selection holds only live objects', detail: gone }] : [];
+  });
+}
+
+// Why a selected thing is not there to be selected, or null while it is. One answer per kind of
+// thing a selection can hold, so a kind added to it does not compile until it has one here.
+function whyNoLongerLive(editor: HeadlessEditor, item: Selected): string | null {
   const { core } = editor;
-  const view = core.view;
-  const violations: Violation[] = [];
-  for (const node of view.selection) {
-    const live = node.id ? core.findNode(node.id) : null;
-    if (live !== node) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `node ${node.name} (${node.id}) is selected but no document holds it` });
+  switch (item.kind) {
+    case 'node': {
+      const { node } = item;
+      const live = node.id ? core.findNode(node.id) : null;
+      return live === node ? null : `node ${node.name} (${node.id}) is selected but no document holds it`;
+    }
+    case 'edge': {
+      const { edge } = item;
+      const drawn = core.findEdgeWhere((candidate) => candidate === edge);
+      return drawn ? null : `edge ${edge.from.name} -> ${edge.spec.target} is selected but not on the canvas`;
+    }
+    case 'region':
+      return core.view.model.contexts.includes(item.context) ? null : `region ${item.context.block.name} is selected but not in the model`;
+    case 'drawing': {
+      const flowPath = item.drawing.model.sourcePath;
+      const layerText = flowPath ? editor.workspace.file(canvasLayerPathOf(flowPath)) : null;
+      const stored = parseCanvasLayer(layerText).drawings.some((entry) => entry.id === item.drawing.id);
+      return stored ? null : `stroke ${item.drawing.id} is selected but not in ${flowPath}'s layer`;
     }
   }
-  for (const edge of view.selectedEdges) {
-    if (!core.findEdgeWhere((candidate) => candidate === edge)) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `edge ${edge.from.name} -> ${edge.spec.target} is selected but not on the canvas` });
-    }
-  }
-  for (const region of view.selectedRegions) {
-    if (!view.model.contexts.includes(region)) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `region ${region.block.name} is selected but not in the model` });
-    }
-  }
-  for (const drawing of view.selectedDrawings) {
-    const flowPath = drawing.model.sourcePath;
-    const layerText = flowPath ? editor.workspace.file(canvasLayerPathOf(flowPath)) : null;
-    const stored = parseCanvasLayer(layerText).drawings.some((entry) => entry.id === drawing.id);
-    if (!stored) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `stroke ${drawing.id} is selected but not in ${flowPath}'s layer` });
-    }
-  }
-  return violations;
 }
 
 // What the canvas last painted is what its model says now: every edge of the graph on screen runs

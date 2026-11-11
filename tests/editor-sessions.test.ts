@@ -237,6 +237,12 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
   // A node pressed while its file was rewritten on disk, and let go where it was pressed, became the
   // selection as the object the rewrite had replaced.
   [[{ type: 'drag-through-external-write', from: nodePick(0), by: { x: 0, y: 0 } }]],
+  // Right-clicking a region with a drawing selected left the drawing selected beside it: that one
+  // menu cleared the selection store by store, and missed the drawings.
+  [[
+    { type: 'click', target: ON_A_STROKE, shift: false },
+    { type: 'menu', target: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, choice: 0 },
+  ]],
   // A `"` typed into an edge's label was written into the .flow, where it ends the label early.
   [[{ type: 'relabel-edge', edge: 0, label: TYPED_LABELS.indexOf('say "hi"') }]],
   // A relabelled edge was drawn without its look until the relabel's commit landed: its look is
@@ -523,7 +529,7 @@ function isTopLevelDrag(editor: HeadlessEditor, action: SessionAction): boolean 
 }
 
 function selectedRegionNames(editor: HeadlessEditor): Set<string> {
-  return new Set([...editor.core.view.selectedRegions].map((context) => context.block.name));
+  return new Set(editor.core.view.selected.regions().map((context) => context.block.name));
 }
 
 // A real press always follows a hover, which is what shows a node's ports.

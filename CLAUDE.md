@@ -230,10 +230,14 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     the select, node and region tools the same way, double-click excepted, which ranks edges first
     on purpose. A double-click on a node's title renames it in place, and anywhere else on the
     node edits its description in place — except on a node that dives on double-click, whose
-    body still dives and only its description band edits. The pen draws over everything. Nodes
-    and regions share one selection:
-    shift-click and marquee multi-select both kinds, a mixed selection moves as one gesture,
-    and resize handles appear only for a lone node or lone region. Every gesture that drags
+    body still dives and only its description band edits. The pen draws over everything. Nodes,
+    edges, regions and drawings share one selection (`view.selected`, canvas-selection.ts):
+    shift-click and marquee multi-select every kind, a mixed selection moves as one gesture,
+    and resize handles appear only for a lone node, region, drawing or group. Selecting goes
+    through a few verbs that never name a kind — `selectOnly`, `addToSelection`,
+    `removeFromSelection`, and `selectForMenu` for a right-click — so a press, a shift-click and a
+    right-click mean the same on everything; a grouped drawing brings its group
+    (`selectedWith`). Every gesture that drags
     starts as a press and becomes a drag only past one threshold (`hasBecomeDrag`); until then
     nothing moves or is written, and letting go is a click on what was pressed — a handle's or
     port's owner included, and a ghost, which a click makes real. Dragging an edge's grip (its
@@ -250,6 +254,12 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     to the .flow, anything else draws a free arrow in the graph the press landed in. Zoom-to-fit
     and exports measure the top-level edges as well as the nodes, since a bend can carry an edge
     far outside them.
+  - `canvas-selection.ts` — everything selected, of whatever kind, as one ordered set of typed
+    items (`Selected`). It is added to, removed from, counted and cleared without naming a kind,
+    and re-found after a rebuild through one `resolve` step that takes a resolver per kind: the
+    view passes one set when a model is set and another once a render has laid out the frames.
+    A kind added to `Selected` does not compile until it says when two of it are the same and how
+    one is resolved. Nothing outside it keeps a list of selected things of its own.
   - `scene-painter.ts` — draws a `FlowModel` in that model's own coordinates. Knows nothing
     about the camera, viewport, selection rectangle or gestures. Built fresh per render pass
     from explicit inputs, which is how an export renders the same scene with different
@@ -429,7 +439,8 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   dropped node belongs to exactly the regions enclosing it, the hover cursor predicts the press,
   and the node and region tools leave every object as grabbable as the select tool does — and
   what a user expects of the step itself, in `session-expectations.ts`: a click writes nothing, a
-  plain click selects one thing and a shift-click changes exactly one, a drag carries what it
+  plain click selects one thing and a shift-click changes exactly one, a right-click that changes
+  the selection leaves only what it landed on, a drag carries what it
   grabbed the whole way, an abandoned drag writes nothing, a paste lands in the graph under the
   pointer, a style pick writes only a layer and is how its target is then drawn, whatever outlives
   a step keeps its look — through a relabel or a rename from the moment it is made — and the
@@ -449,6 +460,12 @@ done until they do, and the tests say so rather than leaving it to memory:
   grip is reached by reporting it from `affordances()` — targets never compute where the view
   draws something. A new kind of object needs one in `tests/session-fixtures.ts` and a pick in
   `tests/session-actions.ts`.
+- A new kind of selectable thing is a variant of `Selected` in canvas-selection.ts. It does not
+  compile until it has a sameness rule and a resolver for each of the view's two resolve moments,
+  until `COPIED_ON_ITS_OWN` in editor-core.ts says whether a copy carries it, and until the session
+  rules can tell two of it apart and say when one is no longer live (`selectionEntryOf`,
+  `whyNoLongerLive`). Read and change the selection through `view.selected` and the view's
+  selecting verbs; never count or clear it kind by kind.
 - A new cursor does not compile until `CURSOR_GRABS` says whether it promises a drag.
 - A new keyboard command goes in `editor-commands.ts` and `runCommand`; the sessions press every
   command in that table.

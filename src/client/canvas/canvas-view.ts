@@ -121,12 +121,21 @@ import {
 import { hitRegionAt } from './region-hit-test.js';
 import { hitDrawingAt, drawingsInsideRect, worldBoundsOf, type DrawingSurface } from './drawing-hit-test.js';
 import {
-  sameDrawingSelection,
   storedDrawingKey,
   type DrawingMove,
   type DrawingSelection,
   type StoredDrawing,
 } from './drawing-selection.js';
+import {
+  CanvasSelection,
+  selectedDrawing,
+  selectedEdge,
+  selectedNode,
+  selectedRegion,
+  type Selected,
+  type SelectedOf,
+  type SelectionResolvers,
+} from './canvas-selection.js';
 import {
   beginStrokeGesture,
   extendStrokeGesture,
@@ -189,12 +198,6 @@ export interface DrawStyle {
   width: StrokeWidth;
 }
 
-// A selected drawing, remembered with the surface it was selected on so it can be found again in
-// the rebuilt models after an edit — a frame's model is rebuilt whenever its document changes.
-interface HeldDrawing extends DrawingSelection {
-  surfaceKey: string;
-}
-
 // The drawings on screen as the view lays them out: a model, where it sits in the world, and the
 // frame host it is unfolded under (null for the top-level graph).
 interface ViewDrawingSurface extends DrawingSurface {
@@ -208,12 +211,15 @@ export interface LaidOutText {
   selection: DrawingSelection;
 }
 
-// The selection when it is exactly one thing (soleSelection).
+// The selection when it is exactly one thing (soleSelection): one node, region or edge, or the
+// drawings a handle resizes as one.
 type SoleSelection =
-  | { kind: 'node'; node: FlowNode }
-  | { kind: 'region'; context: ModelContext }
-  | { kind: 'edge'; edge: ModelEdge }
+  | SelectedOf<'node' | 'region' | 'edge'>
   | { kind: 'drawings'; resizable: ResizableDrawings };
+
+// What a drag carries when it starts on one: everything selectable but an edge, which is bent by
+// its grip instead.
+type Movable = SelectedOf<'node' | 'region' | 'drawing'>;
 
 // What a drawing's handles resize: a lone drawing, or exactly one whole group.
 interface ResizableDrawings {
@@ -239,10 +245,7 @@ interface DragStart {
 
 type MoveGesture = CombinedMoveSnapshot & DragStart & {
   type: 'move';
-  pressed:
-    | { kind: 'node'; node: FlowNode }
-    | { kind: 'region'; context: ModelContext }
-    | { kind: 'drawing'; drawing: DrawingSelection };
+  pressed: Movable;
   pressedBadge: BadgeHit | null;
   // Shift added the pressed thing to the selection, so a click that ends here keeps the rest.
   additive: boolean;
@@ -682,17 +685,11 @@ export class CanvasView {
 
   view: View = { x: 0, y: 0, scale: 1 };
   model: FlowModel;
-  selection = new Set<FlowNode>();
-  // Edges join the selection like everything else. What only one edge at a time can have — the
-  // bend grip, the editor a new edge opens in — belongs to a lone selected edge (`selectedEdge`).
-  selectedEdges: ModelEdge[] = [];
-  // Regions share the selection with nodes — a mixed selection moves, deletes and copies as one
-  // gesture — but the single-region accessor below stays for the callers that address one
-  // region as an edit target.
-  selectedRegions = new Set<ModelContext>();
-  // Strokes share the selection too. Kept as last laid out; read through `selectedDrawings`.
-  private heldDrawings: HeldDrawing[] = [];
-  // Strokes to select once laid out: written by an edit whose models are rebuilt before the next
+  // Everything selected, whatever its kind: nodes, edges, regions and drawings share one selection,
+  // so a mixed one moves, deletes and copies as one gesture. What only a lone thing can have —
+  // corner handles, an edge's bend grip and end dots — is asked of `soleSelection`.
+  readonly selected = new CanvasSelection();
+  // Drawings to select once laid out: written by an edit whose models are rebuilt before the next
   // render. Tried once, at that render.
   private drawingsToHold: StoredDrawing[] = [];
   drawStyle: DrawStyle = { color: null, width: DEFAULT_STROKE_WIDTH };
@@ -808,40 +805,57 @@ export class CanvasView {
     this.requestRender();
   }
 
-  get selectedEdge(): ModelEdge | null {
-    return this.selectedEdges.length === 1 ? this.selectedEdges[0] : null;
-  }
-
-  set selectedEdge(edge: ModelEdge | null) {
-    this.selectedEdges = edge ? [edge] : [];
-  }
-
   setModel(model: FlowModel): void {
     this.model = model;
-    // Every node is re-resolved by id — a top-level one in the new model, one inside an unfolded
-    // frame in whichever loaded document holds it — so a node that an edit, an undo or a file
-    // change has removed or replaced never lingers in the selection.
-    this.selection = new Set(
-      [...this.selection]
-        .map((node) => model.nodes.find((candidate) => candidate.id === node.id) ?? this.embeddedNodeNow(model, node))
-        .filter((node): node is FlowNode => node != null),
-    );
-    // An embedded edge's frame may not be laid out against the new model yet; the next render
-    // resolves it to its rebuilt counterpart, or drops it.
-    this.selectedEdges = this.selectedEdges
-      .map((edge) => this.currentEdgeMatching(edge) ?? (this.expansionLayer.isEmbedded(edge.from) ? edge : null))
-      .filter((edge): edge is ModelEdge => edge != null);
-    // By name, not by identity: a region has no id, and rebuilding the model makes a fresh
-    // ModelContext for the same block.
-    const selectedRegionNames = [...this.selectedRegions].map((context) => context.block.name);
-    this.selectedRegions = new Set(selectedRegionNames
-      .map((name) => model.contexts.find((context) => context.block.name === name))
-      .filter((context): context is ModelContext => context != null));
+    this.selected.resolve(this.resolversForNewModel());
     if (this.hoverNode) {
       const previousHoverId = this.hoverNode.id;
       this.hoverNode = model.nodes.find((node) => node.id === previousHoverId) ?? this.embeddedNodeNow(model, this.hoverNode);
     }
     this.requestRender();
+  }
+
+  // How each selected thing is found in a model just set, so nothing an edit, an undo or a file
+  // change has removed or replaced lingers in the selection.
+  private resolversForNewModel(): SelectionResolvers {
+    return {
+      // By id: a top-level node in the new model, one inside an unfolded frame in whichever loaded
+      // document holds it.
+      node: (item) => {
+        const node = this.model.nodes.find((candidate) => candidate.id === item.node.id) ?? this.embeddedNodeNow(this.model, item.node);
+        return node ? sameOrNew(item, item.node, node, selectedNode) : null;
+      },
+      // An embedded edge's frame may not be laid out against the new model yet; the next render
+      // resolves it to its rebuilt counterpart, or drops it.
+      edge: (item) => {
+        const edge = this.currentEdgeMatching(item.edge) ?? (this.expansionLayer.isEmbedded(item.edge.from) ? item.edge : null);
+        return edge ? sameOrNew(item, item.edge, edge, selectedEdge) : null;
+      },
+      // By name, not by identity: a region has no id, and rebuilding the model makes a fresh
+      // ModelContext for the same block.
+      region: (item) => {
+        const context = this.model.contexts.find((candidate) => candidate.block.name === item.context.block.name);
+        return context ? sameOrNew(item, item.context, context, selectedRegion) : null;
+      },
+      // A drawing is found again once the frames it may be shown in are laid out, at the next render.
+      drawing: stillSelected,
+    };
+  }
+
+  // How each selected thing is found once a render has laid out every frame. An edit to a frame's
+  // file rebuilds only that frame's subgraph, lazily, during layout; nothing tells the view, so an
+  // edge or a drawing shown there is carried over to its rebuilt counterpart here.
+  private resolversOnceLaidOut(): SelectionResolvers {
+    const surfaces = this.drawingSurfaces();
+    return {
+      node: stillSelected,
+      region: stillSelected,
+      edge: (item) => {
+        const edge = this.currentEdgeMatching(item.edge);
+        return edge ? sameOrNew(item, item.edge, edge, selectedEdge) : null;
+      },
+      drawing: (item) => this.drawingAsLaidOut(item, surfaces),
+    };
   }
 
   // A node shown inside an unfolded frame lives in one of the open document's own `graph:` blocks
@@ -942,48 +956,61 @@ export class CanvasView {
   }
 
   select(node: FlowNode): void {
-    this.selection = new Set([node]);
-    this.selectedEdge = null;
-    this.selectedRegions.clear();
-    this.heldDrawings = [];
-    this.requestRender();
+    this.selectOnly(selectedNode(node));
+  }
+
+  /** Makes an edge the selection — one just drawn, about to be labelled. */
+  selectEdge(edge: ModelEdge): void {
+    this.selectOnly(selectedEdge(edge));
   }
 
   setSelection(nodes: FlowNode[], regions: ModelContext[] = [], drawings: StoredDrawing[] = []): void {
-    this.selection = new Set(nodes);
-    this.selectedRegions = new Set(regions);
-    this.selectedEdge = null;
-    this.heldDrawings = [];
+    this.selected.replaceWith([...nodes.map((node) => selectedNode(node)), ...regions.map((context) => selectedRegion(context))]);
     this.drawingsToHold = drawings;
     this.requestRender();
   }
 
   clearSelection(): void {
-    this.selection.clear();
-    this.selectedEdge = null;
-    this.selectedRegions.clear();
-    this.heldDrawings = [];
+    this.selected.clear();
     this.requestRender();
-  }
-
-  /** The selected drawings, one entry per place a drawing is shown. */
-  get selectedDrawings(): DrawingSelection[] {
-    return this.heldDrawings.map(({ model, id }) => ({ model, id }));
   }
 
   /** Selects a region of the open graph by name — the only handle a region has. */
   selectRegion(name: string): void {
-    this.selection.clear();
-    this.selectedEdge = null;
-    this.heldDrawings = [];
     const context = this.model.contexts.find((candidate) => candidate.block.name === name);
-    this.selectedRegions = context ? new Set([context]) : new Set();
+    this.selected.replaceWith(context ? [selectedRegion(context)] : []);
     this.requestRender();
   }
 
-  /** The single selected region, or null when none or several are selected. */
-  get selectedRegion(): ModelContext | null {
-    return this.selectedRegions.size === 1 ? [...this.selectedRegions][0] : null;
+  // What selecting a thing brings with it. A grouped drawing is never selected alone: its whole
+  // group comes with it, which is what makes the group move, recolour and delete as one.
+  private selectedWith(item: Selected): Selected[] {
+    if (item.kind !== 'drawing') return [item];
+    return this.groupOfDrawing(item.drawing).map((id) => selectedDrawing({ model: item.drawing.model, id }, item.surfaceKey));
+  }
+
+  private addToSelection(item: Selected): void {
+    for (const brought of this.selectedWith(item)) this.selected.add(brought);
+  }
+
+  private removeFromSelection(item: Selected): void {
+    for (const brought of this.selectedWith(item)) this.selected.remove(brought);
+  }
+
+  private isSelected(item: Selected): boolean {
+    return this.selected.has(item);
+  }
+
+  private selectOnly(item: Selected): void {
+    this.selected.clear();
+    this.addToSelection(item);
+    this.requestRender();
+  }
+
+  // A drawing as the selection holds it, or null when the model it was picked in is no longer shown.
+  private selectedDrawingOn(drawing: DrawingSelection): SelectedOf<'drawing'> | null {
+    const surface = this.surfaceOfModel(drawing.model);
+    return surface ? selectedDrawing(drawing, surfaceKeyOf(surface)) : null;
   }
 
   regionRectOfBlock(block: ContextBlock): Rect | null {
@@ -993,7 +1020,7 @@ export class CanvasView {
 
   /** The selected regions as the document addresses a mutation needs. */
   selectedRegionTargets(): RegionTarget[] {
-    return [...this.selectedRegions].map((context) => this.regionTargetOf(context));
+    return this.selected.regions().map((context) => this.regionTargetOf(context));
   }
 
   private regionTargetOf(context: ModelContext): RegionTarget {
@@ -1471,32 +1498,42 @@ export class CanvasView {
   }
 
   private pressNode(node: FlowNode, badge: BadgeHit | null, world: Point, screen: Point, shiftKey: boolean): void {
-    if (shiftKey && this.selection.has(node)) {
-      this.selection.delete(node);
+    this.pressToSelectAndMove(selectedNode(node), world, screen, shiftKey, badge);
+  }
+
+  // A press on something a drag can carry. Shift on a selected thing takes it out of the selection.
+  // Any other press makes sure it is selected — alone, unless shift adds it or it already was, when
+  // the press may be the start of dragging everything selected — and begins that drag.
+  private pressToSelectAndMove(pressed: Movable, world: Point, screen: Point, shiftKey: boolean, badge: BadgeHit | null = null): void {
+    const wasSelected = this.isSelected(pressed);
+    if (shiftKey && wasSelected) {
+      this.removeFromSelection(pressed);
       this.requestRender();
       return;
     }
-    if (!this.selection.has(node)) {
-      if (!shiftKey) this.clearSelection();
-      this.selection.add(node);
+    if (!wasSelected) {
+      if (!shiftKey) this.selected.clear();
+      this.addToSelection(pressed);
     }
-    this.gesture = this.beginMoveGesture(world, screen, { kind: 'node', node }, badge, shiftKey);
+    this.gesture = this.beginMoveGesture(world, screen, pressed, badge, shiftKey);
     this.requestRender();
   }
 
+  // An edge is not carried by a drag: shift toggles it, and a plain press makes it the selection
+  // and, on its grip, begins bending it.
   private pressEdge(edge: ModelEdge, world: Point, screen: Point, shiftKey: boolean): void {
     // Closing an editor can commit its edit, which rebuilds the model under the edge just hit.
     this.actions.canvasClicked();
     const pressed = this.currentEdgeMatching(edge) ?? edge;
+    const item = selectedEdge(pressed);
     if (shiftKey) {
-      this.toggleSelectedEdge(pressed);
+      if (this.isSelected(item)) this.removeFromSelection(item);
+      else this.addToSelection(item);
       this.requestRender();
       return;
     }
-    this.clearSelection();
-    this.selectedEdge = pressed;
+    this.selectOnly(item);
     this.gesture = this.edgeBendGrabbedAt(pressed, world, screen);
-    this.requestRender();
   }
 
   // The bend grip, like a node's or a region's corner handles (R52), belongs to an edge that is the
@@ -1511,46 +1548,23 @@ export class CanvasView {
   // affordances and answering a press on them both ask here, so a handle is never drawn that a
   // press would not answer, and a kind added to the selection is counted by every one of them.
   private soleSelection(): SoleSelection | null {
-    const kindsSelected = [this.selection.size, this.selectedRegions.size, this.selectedEdges.length, this.heldDrawings.length]
-      .filter((count) => count > 0).length;
-    if (kindsSelected !== 1) return null;
-    if (this.selection.size === 1) return { kind: 'node', node: [...this.selection][0] };
-    if (this.selectedRegions.size === 1) return { kind: 'region', context: [...this.selectedRegions][0] };
-    if (this.selectedEdges.length === 1) return { kind: 'edge', edge: this.selectedEdges[0] };
-    const resizable = this.heldDrawings.length > 0 ? this.resizableDrawingSelection() : null;
+    const sole = this.selected.sole();
+    if (sole && sole.kind !== 'drawing') return sole;
+    if (!this.selected.isOnly('drawing')) return null;
+    const resizable = this.resizableDrawingSelection();
     return resizable ? { kind: 'drawings', resizable } : null;
-  }
-
-  private toggleSelectedEdge(edge: ModelEdge): void {
-    const wasSelected = this.selectedEdges.some((candidate) => isSameEdge(candidate, edge));
-    this.selectedEdges = wasSelected
-      ? this.selectedEdges.filter((candidate) => !isSameEdge(candidate, edge))
-      : [...this.selectedEdges, edge];
   }
 
   private pressRegion(region: ModelContext, world: Point, screen: Point, shiftKey: boolean): void {
     // A press on a region closes open editors at press time, whether or not it becomes a drag
     // — the same contract a node press has.
     this.actions.canvasClicked();
-    if (shiftKey && this.selectedRegions.has(region)) {
-      this.selectedRegions.delete(region);
-      this.requestRender();
-      return;
-    }
-    if (!this.selectedRegions.has(region)) {
-      if (!shiftKey) this.clearSelection();
-      this.selectedRegions.add(region);
-    }
-    this.gesture = this.beginMoveGesture(world, screen, { kind: 'region', context: region }, null, shiftKey);
-    this.requestRender();
+    this.pressToSelectAndMove(selectedRegion(region), world, screen, shiftKey);
   }
 
   private pressCanvas(world: Point, screen: Point, shiftKey: boolean, creating: boolean): void {
     if (!shiftKey) {
-      this.selection.clear();
-      this.selectedEdge = null;
-      this.selectedRegions.clear();
-      this.heldDrawings = [];
+      this.selected.clear();
       this.actions.canvasClicked();
     }
     this.gesture = creating
@@ -1572,8 +1586,8 @@ export class CanvasView {
     pressedBadge: BadgeHit | null,
     additive: boolean,
   ): MoveGesture {
-    const movingRegions = movingRegionGroupFor(this.model, [...this.selectedRegions]);
-    const selectedNodes = [...this.selection];
+    const movingRegions = movingRegionGroupFor(this.model, this.selected.regions());
+    const selectedNodes = this.selected.nodes();
     const carriedNodes = [...new Set(movingRegions.flatMap((context) => context.members))];
     const nodes = [...new Set([...selectedNodes, ...carriedNodes])];
     const startRects = new Map<ContextBlock, Rect>();
@@ -1609,7 +1623,7 @@ export class CanvasView {
     const surfaces = this.drawingSurfaces();
     const carried: MovingDrawing[] = [];
     const seen = new Set<string>();
-    for (const drawing of [...this.heldDrawings, ...this.drawingsInsideRegions(movingRegions)]) {
+    for (const drawing of [...this.selected.drawings(), ...this.drawingsInsideRegions(movingRegions)]) {
       const surface = surfaces.find((candidate) => candidate.model === drawing.model);
       const storedKey = storedDrawingKey(drawing.model, drawing.id);
       if (!surface || seen.has(storedKey) || this.isInsideMovingFrame(surface.host, moving)) continue;
@@ -1944,18 +1958,19 @@ export class CanvasView {
       this.actions.nodeClicked(node);
       return;
     }
-    if (this.selection.has(node)) this.selection.delete(node);
-    else this.selection.add(node);
+    const item = selectedNode(node);
+    if (this.isSelected(item)) this.removeFromSelection(item);
+    else this.addToSelection(item);
     this.requestRender();
   }
 
   // A plain click on one item of a multi-selection makes that item the selection. The press
   // could not narrow it — it might have been the start of a drag of everything selected — so the
   // release does, once it is clear there was no drag.
-  private narrowSelectionTo(pressed: MoveGesture['pressed']): void {
-    if (pressed.kind === 'node') this.select(pressed.node);
-    else if (pressed.kind === 'region') this.selectRegion(pressed.context.block.name);
-    else this.selectOnlyDrawing(pressed.drawing);
+  private narrowSelectionTo(pressed: Movable): void {
+    // By name: closing an editor on the press may have rebuilt the model under the region pressed.
+    if (pressed.kind === 'region') this.selectRegion(pressed.context.block.name);
+    else this.selectOnly(pressed);
   }
 
   // A press that selected something without dragging it has nothing to write; it was a click,
@@ -2086,27 +2101,28 @@ export class CanvasView {
   private selectInMarquee(rect: Rect): void {
     const candidates = this.expansionLayer.locus ? [...this.expansionLayer.locus.keys()] : this.model.nodes;
     for (const node of candidates) {
-      if (rectsIntersect(rect, this.rect(node))) this.selection.add(node);
+      if (rectsIntersect(rect, this.rect(node))) this.addToSelection(selectedNode(node));
     }
-    for (const node of [...this.selection]) {
-      if (this.hasSelectedAncestorFrame(node)) this.selection.delete(node);
+    for (const node of this.selected.nodes()) {
+      if (this.hasSelectedAncestorFrame(node)) this.removeFromSelection(selectedNode(node));
     }
     for (const context of this.model.contexts) {
       const frame = regionRectOf(this.model, context);
-      if (frame && rectContainsRect(rect, frame)) this.selectedRegions.add(context);
+      if (frame && rectContainsRect(rect, frame)) this.addToSelection(selectedRegion(context));
     }
     const surfaces = this.drawingSurfaces();
+    const selectedNodes = new Set(this.selected.nodes());
     for (const drawing of drawingsInsideRect(surfaces, rect)) {
       const surface = surfaces.find((candidate) => candidate.model === drawing.model)!;
-      if (this.isInsideMovingFrame(surface.host, this.selection)) continue;
-      this.holdDrawing(drawing, surface);
+      if (this.isInsideMovingFrame(surface.host, selectedNodes)) continue;
+      this.addToSelection(selectedDrawing(drawing, surfaceKeyOf(surface)));
     }
   }
 
   private hasSelectedAncestorFrame(node: FlowNode): boolean {
     let host = this.expansionLayer.hostOf(node);
     while (host) {
-      if (this.selection.has(host)) return true;
+      if (this.isSelected(selectedNode(host))) return true;
       host = this.expansionLayer.hostOf(host);
     }
     return false;
@@ -2129,10 +2145,8 @@ export class CanvasView {
     // contains its subgraph's edges.
     const edge = this.hitEdge(world);
     if (edge) {
-      this.clearSelection();
-      this.selectedEdge = edge;
+      this.selectEdge(edge);
       this.actions.editEdge(edge);
-      this.requestRender();
       return;
     }
     const text = this.hitTextAbove(world);
@@ -2172,9 +2186,8 @@ export class CanvasView {
 
   // Right-click reads the same target a press would land on and hands it to the app to build a
   // menu; an affordance stands for the thing it belongs to, a port or handle for its node. It never
-  // creates, so it reads the target as the select tool does. A node that is not already part of
-  // the selection becomes the sole selection first, so the menu acts on it; an existing
-  // multi-selection is left intact.
+  // creates, so it reads the target as the select tool does. Whatever it lands on — a node, an edge,
+  // a region or a drawing — is selected the same way first (`selectForMenu`).
   private onContextMenu(event: MouseEvent): void {
     event.preventDefault();
     const world = this.screenToWorld(this.eventPoint(event));
@@ -2199,8 +2212,7 @@ export class CanvasView {
         return;
       case 'drawing':
       case 'arrow-end-handle':
-        if (!this.isDrawingHeld(target.drawing)) this.selectOnlyDrawing(target.drawing);
-        this.actions.contextMenu({ kind: 'drawing' }, screenPoint);
+        this.openDrawingMenu(target.drawing, screenPoint);
         return;
       case 'drawing-handle':
         this.actions.contextMenu({ kind: 'drawing' }, screenPoint);
@@ -2214,25 +2226,31 @@ export class CanvasView {
     }
   }
 
+  // What a right-click lands on becomes the selection, so its menu acts on it — unless it is
+  // already part of the selection, which is then left as it is for the menu to act on whole.
+  private selectForMenu(item: Selected): void {
+    if (!this.isSelected(item)) this.selectOnly(item);
+  }
+
   private openNodeMenu(node: FlowNode, screenPoint: Point, frameInterior: Point | null): void {
-    if (!this.selection.has(node)) this.select(node);
+    this.selectForMenu(selectedNode(node));
     this.actions.contextMenu({ kind: 'node', node, frameInterior }, screenPoint);
   }
 
   private openEdgeMenu(edge: ModelEdge, screenPoint: Point): void {
-    this.clearSelection();
-    this.selectedEdge = edge;
+    this.selectForMenu(selectedEdge(edge));
     this.actions.contextMenu({ kind: 'edge', edge }, screenPoint);
   }
 
   private openRegionMenu(region: ModelContext, screenPoint: Point): void {
-    if (!this.selectedRegions.has(region)) {
-      this.selection.clear();
-      this.selectedEdge = null;
-      this.selectedRegions = new Set([region]);
-      this.requestRender();
-    }
+    this.selectForMenu(selectedRegion(region));
     this.actions.contextMenu({ kind: 'region', region: this.regionTargetOf(region) }, screenPoint);
+  }
+
+  private openDrawingMenu(drawing: DrawingSelection, screenPoint: Point): void {
+    const item = this.selectedDrawingOn(drawing);
+    if (item) this.selectForMenu(item);
+    this.actions.contextMenu({ kind: 'drawing' }, screenPoint);
   }
 
   // The scale a node is actually drawn at: the camera's, times the frame nesting it sits in.
@@ -2335,7 +2353,7 @@ export class CanvasView {
   }
 
   private nodesShowingPorts(): Set<FlowNode> {
-    const nodes = new Set([...this.selection]);
+    const nodes = new Set(this.selected.nodes());
     if (this.hoverNode) nodes.add(this.hoverNode);
     return nodes;
   }
@@ -2474,14 +2492,6 @@ export class CanvasView {
     return this.model.edges.find(matches) ?? this.expansionLayer.findEdgeWhere(matches);
   }
 
-  // An edit to a frame's file rebuilds only that frame's subgraph, lazily, during layout; nothing
-  // tells the view, so the selection is carried over to the rebuilt edge here.
-  private resolveSelectedEdges(): void {
-    this.selectedEdges = this.selectedEdges
-      .map((edge) => this.currentEdgeMatching(edge))
-      .filter((edge): edge is ModelEdge => edge != null);
-  }
-
   // The bend drag a press at `world` would start on `edge`, or null when it misses the edge's grip.
   private edgeBendGrabbedAt(edge: ModelEdge, world: Point, screen: Point): EdgeBendGesture | null {
     const geometry = this.edgeGeometryOf(edge);
@@ -2544,7 +2554,7 @@ export class CanvasView {
       ctx: this.ctx,
       rough: this.rough,
       baseRoughness: this.baseRoughness,
-      selectedEdges: this.selectedEdges,
+      selectedEdges: this.selected.edges(),
       hiddenTitles,
       edgeGeometry: this.edgeGeometry,
       expansions: this.expansionLayer,
@@ -2571,8 +2581,8 @@ export class CanvasView {
 
     const expansionState = this.expansionLayer.layout(this.model, performance.now());
     this.expansionLayer.collectLoci(this.model);
-    this.resolveHeldDrawings();
-    this.resolveSelectedEdges();
+    this.holdLaidOutDrawings();
+    this.selected.resolve(this.resolversOnceLaidOut());
     const painter = this.scenePainter(this.hiddenTitles);
     const dpr = this.devicePixelRatio;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2775,7 +2785,7 @@ export class CanvasView {
     ctx.strokeStyle = canvasPalette.select;
     ctx.lineWidth = SELECTION_LINE_WIDTH_PX / this.view.scale;
     ctx.setLineDash([6 / this.view.scale, 4 / this.view.scale]);
-    const visibleNodeRects = [...this.selection].filter((node) => this.isNodeVisible(node)).map((node) => this.rect(node));
+    const visibleNodeRects = this.selected.nodes().filter((node) => this.isNodeVisible(node)).map((node) => this.rect(node));
     for (const rect of [...visibleNodeRects, ...this.selectedDrawingOutlines()]) {
       const { x, y, w, h } = this.selectionOutlineAround(rect).outline;
       ctx.strokeRect(x, y, w, h);
@@ -2838,7 +2848,7 @@ export class CanvasView {
   // than inside it, so the thing under the pointer is the thing that will move.
   private drawSelectedRegionOutlines(): void {
     const { ctx } = this;
-    for (const context of this.selectedRegions) {
+    for (const context of this.selected.regions()) {
       const rect = this.selectedRegionDisplayRectOf(context);
       if (!rect) continue;
       ctx.save();
@@ -2853,8 +2863,7 @@ export class CanvasView {
   private drawPorts(): void {
     if (this.drawsOverEverything() || (this.gesture && this.gesture.type !== 'edge')) return;
     const { ctx } = this;
-    const nodesWithPorts = new Set([...this.selection]);
-    if (this.hoverNode) nodesWithPorts.add(this.hoverNode);
+    const nodesWithPorts = this.nodesShowingPorts();
     const radius = PORT_RADIUS / Math.min(this.view.scale, 1.2);
     for (const node of nodesWithPorts) {
       if (!this.isNodeVisible(node)) continue;
@@ -3052,42 +3061,13 @@ export class CanvasView {
 
   private pressDrawing(pressed: DrawingSelection, world: Point, screen: Point, shiftKey: boolean): void {
     this.actions.canvasClicked();
-    const held = this.isDrawingHeld(pressed);
-    if (shiftKey && held) {
-      const group = new Set(this.groupOfDrawing(pressed));
-      this.heldDrawings = this.heldDrawings.filter((drawing) => drawing.model !== pressed.model || !group.has(drawing.id));
-      this.requestRender();
-      return;
-    }
-    if (!held) {
-      if (shiftKey) this.holdDrawing(pressed, this.surfaceOfModel(pressed.model));
-      else this.selectOnlyDrawing(pressed);
-    }
-    this.gesture = this.beginMoveGesture(world, screen, { kind: 'drawing', drawing: pressed }, null, shiftKey);
-    this.requestRender();
+    const item = this.selectedDrawingOn(pressed);
+    if (item) this.pressToSelectAndMove(item, world, screen, shiftKey);
   }
 
   private selectOnlyDrawing(drawing: DrawingSelection): void {
-    this.selection.clear();
-    this.selectedRegions.clear();
-    this.selectedEdge = null;
-    this.heldDrawings = [];
-    this.holdDrawing(drawing, this.surfaceOfModel(drawing.model));
-    this.requestRender();
-  }
-
-  private isDrawingHeld(drawing: DrawingSelection): boolean {
-    return this.heldDrawings.some((held) => sameDrawingSelection(held, drawing));
-  }
-
-  // A grouped drawing is never held alone: its whole group comes with it, which is what makes the
-  // group move, recolour and delete as one.
-  private holdDrawing(drawing: DrawingSelection, surface: ViewDrawingSurface | null): void {
-    if (!surface) return;
-    for (const id of this.groupOfDrawing(drawing)) {
-      const member = { model: drawing.model, id };
-      if (!this.isDrawingHeld(member)) this.heldDrawings.push({ ...member, surfaceKey: surfaceKeyOf(surface) });
-    }
+    const item = this.selectedDrawingOn(drawing);
+    if (item) this.selectOnly(item);
   }
 
   private groupOfDrawing(drawing: DrawingSelection): string[] {
@@ -3098,13 +3078,15 @@ export class CanvasView {
   // what is inside it along), its regions, and every drawing not already riding in a selected
   // frame. Edges are left to the nodes they belong to, which every edit of a selection follows.
   selectAll(): void {
-    this.clearSelection();
-    this.selection = new Set(this.model.nodes);
-    this.selectedRegions = new Set(this.model.contexts);
+    this.selected.replaceWith([
+      ...this.model.nodes.map((node) => selectedNode(node)),
+      ...this.model.contexts.map((context) => selectedRegion(context)),
+    ]);
+    const selectedNodes = new Set(this.model.nodes);
     for (const surface of this.drawingSurfaces()) {
-      if (this.isInsideMovingFrame(surface.host, this.selection)) continue;
+      if (this.isInsideMovingFrame(surface.host, selectedNodes)) continue;
       for (const drawing of surface.model.visuals?.drawings() ?? []) {
-        this.holdDrawing({ model: surface.model, id: drawing.id }, surface);
+        this.addToSelection(selectedDrawing({ model: surface.model, id: drawing.id }, surfaceKeyOf(surface)));
       }
     }
     this.requestRender();
@@ -3113,9 +3095,9 @@ export class CanvasView {
   // Selects every drawing grouped with one already selected — after a grouping changes what
   // belongs together, the selection follows it.
   holdWholeGroups(): void {
-    const surfaces = this.drawingSurfaces();
-    for (const held of [...this.heldDrawings]) {
-      this.holdDrawing(held, surfaces.find((surface) => surface.model === held.model) ?? null);
+    for (const drawing of this.selected.drawings()) {
+      const item = this.selectedDrawingOn(drawing);
+      if (item) this.addToSelection(item);
     }
     this.requestRender();
   }
@@ -3124,33 +3106,24 @@ export class CanvasView {
     return this.drawingSurfaces().find((surface) => surface.model === model) ?? null;
   }
 
-  // Edits rebuild models, so a held drawing is found again on the surface it was selected on —
+  // Edits rebuild models, so a selected drawing is found again on the surface it was selected on —
   // the same model when it survived, otherwise the one now laid out in its place. A drawing that is
   // gone, or whose frame closed, leaves the selection.
-  private resolveHeldDrawings(): void {
-    this.holdLaidOutDrawings();
-    const surfaces = this.drawingSurfaces();
-    const resolved: HeldDrawing[] = [];
-    for (const held of this.heldDrawings) {
-      const surface = surfaces.find((candidate) => candidate.model === held.model)
-        ?? surfaces.find((candidate) => surfaceKeyOf(candidate) === held.surfaceKey);
-      const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === held.id);
-      if (!surface || !laidOut) continue;
-      const drawing = { model: surface.model, id: held.id };
-      if (!resolved.some((entry) => sameDrawingSelection(entry, drawing))) {
-        resolved.push({ ...drawing, surfaceKey: held.surfaceKey });
-      }
-    }
-    this.heldDrawings = resolved;
+  private drawingAsLaidOut(item: SelectedOf<'drawing'>, surfaces: readonly ViewDrawingSurface[]): SelectedOf<'drawing'> | null {
+    const surface = surfaces.find((candidate) => candidate.model === item.drawing.model)
+      ?? surfaces.find((candidate) => surfaceKeyOf(candidate) === item.surfaceKey);
+    const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === item.drawing.id);
+    if (!surface || !laidOut) return null;
+    return sameOrNew(item, item.drawing.model, surface.model, (model) => selectedDrawing({ model, id: item.drawing.id }, item.surfaceKey));
   }
 
-  // Each drawing is held where it is first laid out: the open graph before any frame showing it.
+  // Each drawing is selected where it is first laid out: the open graph before any frame showing it.
   private holdLaidOutDrawings(): void {
     if (this.drawingsToHold.length === 0) return;
     const surfaces = this.drawingSurfaces();
     for (const stored of this.drawingsToHold) {
       const surface = surfaces.find((candidate) => isSurfaceStoring(candidate, stored));
-      if (surface) this.holdDrawing({ model: surface.model, id: stored.id }, surface);
+      if (surface) this.addToSelection(selectedDrawing({ model: surface.model, id: stored.id }, surfaceKeyOf(surface)));
     }
     this.drawingsToHold = [];
   }
@@ -3159,7 +3132,7 @@ export class CanvasView {
   // grouped drawing is outlined only by its group's outline.
   private selectedDrawingOutlines(): Rect[] {
     const surfaces = this.drawingSurfaces();
-    return this.heldDrawings.flatMap((held) => {
+    return this.selected.drawings().flatMap((held) => {
       if (this.groupOfDrawing(held).length > 1) return [];
       const surface = surfaces.find((candidate) => candidate.model === held.model);
       const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === held.id);
@@ -3171,7 +3144,7 @@ export class CanvasView {
   private selectedGroupOutlines(): Rect[] {
     const surfaces = this.drawingSurfaces();
     const outlined = new Set<string>();
-    return this.heldDrawings.flatMap((held) => {
+    return this.selected.drawings().flatMap((held) => {
       const group = this.groupOfDrawing(held);
       const groupKey = storedDrawingKey(held.model, [...group].sort().join(' '));
       const surface = surfaces.find((candidate) => candidate.model === held.model);
@@ -3204,10 +3177,12 @@ export class CanvasView {
   // held alone, so a single group selected means every held drawing shares the first one's group)
   // — the drawings a corner can resize.
   private resizableDrawingSelection(): ResizableDrawings | null {
-    const [first] = this.heldDrawings;
+    const drawings = this.selected.drawings();
+    const [first] = drawings;
+    if (!first) return null;
     const group = new Set(this.groupOfDrawing(first));
-    const isOneWholeGroup = this.heldDrawings.length === group.size
-      && this.heldDrawings.every((held) => held.model === first.model && group.has(held.id));
+    const isOneWholeGroup = drawings.length === group.size
+      && drawings.every((held) => held.model === first.model && group.has(held.id));
     if (!isOneWholeGroup) return null;
     const surface = this.surfaceOfModel(first.model);
     const members = (surface?.model.visuals?.drawings() ?? []).filter((drawing) => group.has(drawing.id));
@@ -3384,6 +3359,17 @@ function isSurfaceStoring(surface: ViewDrawingSurface, stored: StoredDrawing): b
   return model.sourcePath === stored.path
     && model.sourceScope === stored.scope
     && (model.visuals?.drawings().some((drawing) => drawing.id === stored.id) ?? false);
+}
+
+// A resolver's answer for a selected thing that is to stay exactly as it is.
+function stillSelected<Item extends Selected>(item: Item): Item {
+  return item;
+}
+
+// A resolver's answer once it has found what `was` is now: the selected item itself when that is
+// the very same object, so a selection nothing has changed under compares as untouched.
+function sameOrNew<Item extends Selected, Held>(item: Item, was: Held, now: Held, selectedAs: (found: Held) => Item): Item {
+  return was === now ? item : selectedAs(now);
 }
 
 function surfaceKeyOf(surface: ViewDrawingSurface): string {
