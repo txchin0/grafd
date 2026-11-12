@@ -13,6 +13,11 @@
 // through the same read/write calls as any other file; backends exclude both from file
 // listings. A canvas layer moves and is deleted with its .flow inside the backend: renaming or
 // deleting a .flow is the only way a client relocates or removes one implicitly.
+//
+// Pictures are the one thing a workspace holds that is not text. Each is a file in the workspace's
+// image folder (`grafd.images/`, shared/canvas-image.ts), named by a hash of its bytes, so it is
+// written once and never changed, moved or listed; a backend reads and writes there only paths of
+// that one shape.
 
 export type WorkspaceKind = 'server' | 'browser' | 'folder';
 
@@ -55,4 +60,10 @@ export interface Workspace {
   // lacks the file-system API a case-only rename would need. The .flow's canvas layer moves
   // with it, replacing any orphaned layer at the destination.
   renameFile(from: string, to: string): Promise<boolean>;
+  // A URL the page can draw the image at `path` from, or null when the image folder holds no
+  // such file.
+  readImage(path: string): Promise<string | null>;
+  // Files the picture an inline `data:` source holds at `path`, and resolves to whether it is
+  // there afterwards. A file already at the path is the same picture, and is left as it is.
+  writeImage(path: string, inlineSource: string): Promise<boolean>;
 }

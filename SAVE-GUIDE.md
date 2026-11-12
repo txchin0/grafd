@@ -20,6 +20,7 @@ workspace/
   SAVE-GUIDE.md          # this guide
   main.flow              # root graph (whatever the manifest's entrypoint names)
   main.flow.canvas.json  # main.flow's styling — written by the editor and `grafd style`, never by hand
+  grafd.images/          # pictures pasted onto canvases — the editor's; leave every file in it as it is
   auth/
     login.flow           # referenced graphs, organized freely in subfolders
 ```
@@ -111,6 +112,7 @@ The canvas layer means nothing to you and its content is not part of the format.
 - **Rename or move** `X.flow` → also rename `X.flow.canvas.json` → `Y.flow.canvas.json` when it exists.
 - **Delete** `X.flow` → also delete `X.flow.canvas.json`.
 - **Create** `X.flow` where an `X.flow.canvas.json` already sits with no `.flow` beside it → delete that leftover first; it belongs to a graph that no longer exists.
+- **Leave `grafd.images/` alone.** It holds the pictures pasted onto canvases, one file each, named by its content; canvas layers find them by those names. Never rename, edit or delete a file in it, and never move it apart from the workspace. Renaming, moving or deleting a `.flow` needs nothing done there. If the linter warns `missing-image-file`, a picture's file is gone: put it back, or leave the warning for the user.
 - Keeping node `id`s keeps node styling. Relabelling an edge keeps its look (colour, line style, arrowheads, bend, pinned ends) as long as it is the one edge between its two nodes whose label changed; retargeting an edge drops it — expected; the linter lists the leftover entry as `info`, which needs no action.
 - A free arrow drawn on the canvas is decoration in the layer, not an edge: it joins no nodes and means nothing to the graph. Only an edge line in the `.flow` connects two nodes.
 - A region's look (colour and background) is filed under its `context:` block's name. Removing the block drops it, and so does renaming it unless the editor has the file open at the time — also expected, also reported as `info`.

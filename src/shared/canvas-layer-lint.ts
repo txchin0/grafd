@@ -18,7 +18,7 @@ import { REGION_STYLE } from './canvas-region-style.js';
 import { STROKE_KIND, refusedDrawingStyleFields, strokePointsOf, type CanvasDrawing } from './canvas-drawings.js';
 import { refusedStyleFields, type PartialStyleSchema, type StoredFields } from './style-schema.js';
 import { TEXT_KIND, isDrawableText, isTextSize } from './canvas-text.js';
-import { IMAGE_KIND, isImageSource } from './canvas-image.js';
+import { IMAGE_FOLDER, IMAGE_KIND, isImageFilePath, isImageSource, isInlineImageSource } from './canvas-image.js';
 import { drawingBoxOf } from './drawing-geometry.js';
 import { DRAWING_MEMBER_KIND, groupMembersOf, type Group } from './canvas-groups.js';
 import { byLine, info, warning, type Diagnostic } from './flow-diagnostics.js';
@@ -27,7 +27,9 @@ import { parseFlow, type FlowDocument } from './flow-format.js';
 const FIRST_LINE = 1;
 
 // `flowText` is the paired .flow's text, or null when no .flow sits beside the layer.
-export function lintCanvasLayer(layerText: string, flowText: string | null): Diagnostic[] {
+// `imageFiles` is every path in the workspace's image folder, where the caller can list it: an
+// image drawn from a file that is not among them is reported. Left out, files are not checked.
+export function lintCanvasLayer(layerText: string, flowText: string | null, imageFiles: ReadonlySet<string> | null = null): Diagnostic[] {
   if (!parseJsonObject(layerText)) {
     return [warning('canvas-layer-unreadable', FIRST_LINE, 'The canvas layer is not a JSON object, so the editor ignores it and draws every node and edge in its default look.')];
   }
@@ -54,6 +56,7 @@ export function lintCanvasLayer(layerText: string, flowText: string | null): Dia
 
   const flow = flowText != null ? parseFlow(flowText) : null;
   diagnostics.push(...drawingDiagnostics(layerText, flow));
+  if (imageFiles) diagnostics.push(...missingImageDiagnostics(layerText, imageFiles));
   diagnostics.push(...groupDiagnostics(layerText));
   if (flow) diagnostics.push(...staleEntries(layer, flow, lineOf, lineOfRegion));
   return diagnostics.sort(byLine);
@@ -191,9 +194,9 @@ function textDiagnostics(text: StoredFields, line: number): Diagnostic[] {
 function imageDiagnostics(image: StoredFields, line: number): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   if (!isImageSource(image.src)) {
-    diagnostics.push(warning('invalid-image', line, "This image's `src` must be a base64 `data:image/png`, `jpeg`, `webp` or `gif` URL; it is not drawn."));
-  } else if (image.src.length > LARGE_IMAGE_SOURCE_LENGTH) {
-    diagnostics.push(info('large-image', line, `This image is ${Math.round(image.src.length / 1_000_000)} MB of text; every edit to this layer rewrites it. A smaller picture keeps edits quick.`));
+    diagnostics.push(warning('invalid-image', line, `This image's \`src\` must be the path of a file in \`${IMAGE_FOLDER}/\`, as the editor writes it, or a base64 \`data:image/png\`, \`jpeg\`, \`webp\` or \`gif\` URL; it is not drawn.`));
+  } else if (isInlineImageSource(image.src) && image.src.length > LARGE_IMAGE_SOURCE_LENGTH) {
+    diagnostics.push(info('large-image', line, `This image is ${Math.round(image.src.length / 1_000_000)} MB of text inside the layer; every edit to this layer rewrites it. Pasted into the editor again, it is kept as a file in \`${IMAGE_FOLDER}/\` instead.`));
   }
   if (!drawingBoxOf(image.box)) {
     diagnostics.push(warning('invalid-image', line, "This image's `box` must be [x, y, width, height] with a positive width and height; it is not drawn."));
@@ -223,6 +226,18 @@ function filingDiagnostics(
     diagnostics.push(info('unknown-drawing-graph', line, `No \`graph: ${drawing.graph}\` block is in the .flow any more; this ${noun} is never shown.`));
   }
   return diagnostics;
+}
+
+// An image whose file is gone is still there to select and move, and is drawn as an empty box.
+function missingImageDiagnostics(layerText: string, imageFiles: ReadonlySet<string>): Diagnostic[] {
+  const drawings = parseJsonObject(layerText)?.drawings;
+  if (!Array.isArray(drawings)) return [];
+  const drawingsLine = lineOfKey(layerText, 'drawings');
+  return drawings.flatMap((drawing: unknown, index) => {
+    const src = typeof drawing === 'object' && drawing != null ? (drawing as StoredFields).src : undefined;
+    if (!isImageFilePath(src) || imageFiles.has(src)) return [];
+    return [warning('missing-image-file', lineOfDrawing(layerText, drawingsLine, index, drawing), `No file ${src} is in the workspace, so this image is drawn as an empty box. Put the file back, or delete the image.`)];
+  });
 }
 
 function graphBlockNamesOf(flow: FlowDocument): Set<string> {

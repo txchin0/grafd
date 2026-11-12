@@ -60,6 +60,7 @@ project/
   grafd.manifest.json     # Workspace manifest (format version + entrypoint)
   main.flow              # Root graph (entry point)
   main.flow.canvas.json  # Optional canvas layer: main.flow's styling (editor-owned)
+  grafd.images/          # Optional: pictures pasted onto canvases (editor-owned)
   auth/
     login.flow           # Referenced graph
     logout.flow
@@ -826,6 +827,8 @@ Editor-owned properties are the one part of a `.flow` file that a future version
 
 Every visual style the editor offers is stored outside the `.flow`, in the graph's canvas layer: a JSON file named after its graph with `.canvas.json` appended (`auth/login.flow` → `auth/login.flow.canvas.json`). The editor writes it only while it holds something; a graph with no styling has no canvas layer.
 
+A picture pasted onto a canvas is not kept inside the layer. It is a file in the workspace's image folder, `grafd.images/` at the workspace root beside the manifest, named by a hash of its own bytes (`grafd.images/3f2a…c1.png`), and the layer names that path. One folder serves every graph in the workspace, so a picture used by several graphs is stored once, and renaming, moving or copying a `.flow` moves no picture. A layer may instead hold a picture inline, as a `data:` URL; the editor reads both and writes the file form.
+
 A canvas layer is entirely editor-owned. Its content is not part of this format — it records node shapes and text sizes and how each edge is drawn (its colour, line style, arrowheads, bend, and the angle either end is pinned to on its node), keyed by node `id` and by a key derived from each edge, each region's colour and background, keyed by its `context:` block's name, free drawings, free text, free arrows and pasted images, filed under the graph scope they were made in (the file body, or a `graph:` block by name), groups of drawings the editor moves as one, and whatever decoration later editor versions add — and nothing in it changes what a graph means. There is no style property in the `.flow` grammar: a `shape:` or `color:` line in a `.flow` is an unknown property, not a style.
 
 **Rules for agents:**
@@ -834,6 +837,7 @@ A canvas layer is entirely editor-owned. Its content is not part of this format 
 - **Never** put styling into a `.flow`. The format has nowhere to put it.
 - **Rename or move** a canvas layer together with its `.flow`, keeping the `.canvas.json` suffix on the new name. **Delete** it together with its `.flow`.
 - When creating a `.flow` at a path where a canvas layer already sits with no `.flow` beside it, **delete** that leftover first — it belongs to a graph that no longer exists.
+- **Leave `grafd.images/` alone.** Never rename, edit or delete a file in it, and move the folder only together with the whole workspace: a layer finds its pictures by their names there. A picture no graph uses any more is harmless, and the editor's export leaves it behind.
 - Preserving node `id`s ([Section 11.2](#112-rules-for-agents)) is all it takes to preserve the styling of the nodes you keep. Edge styling is keyed by what the edge says. An edge you only relabel keeps its style when it can still be told apart — it is the one edge between its two nodes whose label changed. An edge you retarget loses its style; that is expected, and the editor reports the leftover entry as unused rather than as an error.
 - A region's look is filed under its `context:` block's name. A block you rename keeps its look only if the editor has the file open as you rename it, where it can see which block became which; otherwise, and when you remove a block, the look is lost. That is expected, and reported as an unused entry like an edge's.
 - A free arrow in the canvas layer joins nothing and means nothing: only an edge in the `.flow` connects two nodes. An arrow on the canvas that no `.flow` line declares is a free arrow, and is never part of the graph.

@@ -15,6 +15,7 @@
 // at copy time like everything else.
 
 import { drawingAnchorPoints, type CarriedDrawings } from '../shared/canvas-drawings.js';
+import { imageFilePathsIn } from '../shared/canvas-image.js';
 import { textDrawingOf } from '../shared/canvas-text.js';
 import type { CapturedRegionVisuals, CapturedVisuals } from '../shared/canvas-layer.js';
 import type { ContextBlock, FlowDocument, FlowItem, FlowNode } from '../shared/flow-format.js';
@@ -115,6 +116,8 @@ export interface Clipboard {
   paste(request: PasteRequest): void;
   duplicateSelection(): void;
   hasContent(): boolean;
+  // The image files its copied pictures are drawn from, in the workspace the copy was made in.
+  imageFilePaths(): string[];
   // What was copied as words, one name or text per line, for the system clipboard: another
   // program pastes something readable, and the copy displaces whatever image the system clipboard
   // held, so the most recent copy is the one a paste brings back.
@@ -213,6 +216,13 @@ export function createClipboard(options: ClipboardOptions): Clipboard {
     if (!hasSelection()) return;
     copy();
     options.runAction(() => options.deleteSelection());
+  }
+
+  // The image files the copy's pictures are drawn from. They belong to the workspace the copy was
+  // made in, so a copy kept across a change of workspace has to bring them along.
+  function imageFilePaths(): string[] {
+    const carriedWithSubgraphs = [...subgraphsByPath.values()].flat().flatMap((subgraph) => subgraph.drawings.drawings);
+    return imageFilePathsIn([...groups.flatMap((group) => group.drawings.drawings), ...carriedWithSubgraphs]);
   }
 
   function hasContent(): boolean {
@@ -437,7 +447,7 @@ export function createClipboard(options: ClipboardOptions): Clipboard {
     );
   }
 
-  return { copy, cut, paste, duplicateSelection, hasContent, plainText };
+  return { copy, cut, paste, duplicateSelection, hasContent, imageFilePaths, plainText };
 }
 
 function unitOf(target: CreationTarget): GraphUnit {

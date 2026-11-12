@@ -342,7 +342,7 @@ function probeEnd(start: Point): Point {
 describe('the fixture every session starts from', () => {
   it('is itself valid', async () => {
     const editor = await openSession();
-    expect(fileViolations(editor.workspace.snapshot())).toEqual([]);
+    expect(fileViolations(editor.workspace.snapshot(), editor.workspace.imageFiles())).toEqual([]);
   });
 });
 
@@ -425,7 +425,7 @@ describe('a random session', () => {
               stepsAdded,
             };
             const violations = [
-              ...fileViolations(after),
+              ...fileViolations(after, editor.workspace.imageFiles()),
               ...selectionViolations(editor),
               ...stalePaintViolations(editor),
               ...expectationViolations(sessionStep),

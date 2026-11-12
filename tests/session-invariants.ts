@@ -39,11 +39,13 @@ export function differingPaths(expected: FileSnapshot, actual: FileSnapshot): st
 // Every file the editor leaves behind is one it can read back without losing anything: a .flow
 // lints without errors (content dropped or misread) and is a fixed point of parse → serialize,
 // and a canvas layer lints without warnings against its graph, with no entry left behind.
-export function fileViolations(snapshot: FileSnapshot): Violation[] {
+// `imageFiles` is every picture the workspace's image folder holds: a layer that names one that is
+// not there would draw an empty box where the user put a picture.
+export function fileViolations(snapshot: FileSnapshot, imageFiles: ReadonlySet<string>): Violation[] {
   const violations: Violation[] = [];
   for (const [path, text] of snapshot) {
     if (isFlowPath(path)) violations.push(...flowFileViolations(path, text));
-    else if (isCanvasLayerPath(path)) violations.push(...layerFileViolations(path, text, snapshot.get(flowPathOfCanvasLayer(path)) ?? null));
+    else if (isCanvasLayerPath(path)) violations.push(...layerFileViolations(path, text, snapshot.get(flowPathOfCanvasLayer(path)) ?? null, imageFiles));
   }
   return violations;
 }
@@ -73,8 +75,8 @@ const LEFT_BEHIND_BY_AN_EDIT: ReadonlySet<string> = new Set(['stale-canvas-entry
 
 // The layer linter reports nothing as an error — a broken layer only costs looks — so the editor
 // is held to its warnings too: it never writes what it would itself flag as probably a mistake.
-function layerFileViolations(path: string, text: string, flowText: string | null): Violation[] {
-  return lintCanvasLayer(text, flowText)
+function layerFileViolations(path: string, text: string, flowText: string | null, imageFiles: ReadonlySet<string>): Violation[] {
+  return lintCanvasLayer(text, flowText, imageFiles)
     .filter((diagnostic) => diagnostic.severity !== 'info' || LEFT_BEHIND_BY_AN_EDIT.has(diagnostic.rule))
     .map((diagnostic) => ({ invariant: 'written canvas layer lints clean', detail: `${path} ${diagnostic.rule} — ${diagnostic.message}` }));
 }

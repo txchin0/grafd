@@ -15,7 +15,7 @@ The app runs in two hosting modes with identical features:
 In either mode the user can open a local folder through the File System Access API
 (Chromium); a polling watcher keeps edits synchronized with other tools writing to the same
 folder. Any workspace can be exported from the UI as a .zip containing the .flow files and
-their canvas layers, `grafd.manifest.json`, and `SAVE-GUIDE.md` (the guide AI agents read to
+their canvas layers, the pictures those layers draw, `grafd.manifest.json`, and `SAVE-GUIDE.md` (the guide AI agents read to
 work in an exported workspace — keep it in sync with the format implementation).
 
 The codebase is TypeScript, compiled by `tsc` alone — no bundler. `npm run build` emits
@@ -86,8 +86,9 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   reports the project root that node references resolve against — the launch directory,
   overridable with `--project-root=<path>` — over `/api/project-root`.
 - `src/server/flow-files.ts` — path safety (`.flow`, canvas layers and the manifest only,
-  root-confined), portable path conversion, recursive `.flow` and canvas-layer discovery,
-  content hashing.
+  root-confined; a picture only by a path of the one shape `isImageFilePath` allows), portable
+  path conversion, recursive `.flow` and canvas-layer discovery, content hashing. The server
+  serves and stores pictures over `/api/image`, never listing or watching them.
 - `src/shared/flow-format.ts` — parse/serialize `.flow` text, format helpers. No DOM, no
   Node APIs. A `description` is the one value that may span lines (`\n` escaped, flow/1.8):
   every read goes through `readDescription` and every write through `quoteDescription`, and the
@@ -95,9 +96,13 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
 - `src/client/workspace.ts` — the `Workspace` interface the app shell talks to; backends:
   `workspace-server.ts` (WebSocket/REST against the Grafd server, plus the boot-time server
   probe), `workspace-browser.ts` (IndexedDB + BroadcastChannel), `workspace-folder.ts`
-  (File System Access API + polling watcher).
+  (File System Access API + polling watcher). Everything a workspace holds is text except its
+  pictures, which each backend reads and writes through `readImage`/`writeImage`: the page
+  hands a picture over as an inline `data:` source and gets back a URL it can draw from —
+  the server's own address for the file, or the picture inline again.
 - `src/client/zip.ts` / `src/client/export.ts` — dependency-free stored-method ZIP writer
-  and the workspace .zip export (.grafd + manifest + SAVE-GUIDE.md).
+  and the workspace .zip export (.grafd + manifest + SAVE-GUIDE.md), which carries each picture
+  an exported layer draws as a real image file and leaves the unused ones behind.
 - `src/client/file-tree.ts` — pure folder-tree builder behind the sidebar's collapsible
   file tree (rendering and delete interaction live in main.ts).
 - `src/shared/manifest.ts` — `grafd.manifest.json` types, tolerant parsing, startup-flow
@@ -113,9 +118,16 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   the edges' colour rather than the ink strokes and text default to — and joining nothing) — and moves and resizes every kind as
   one `DrawingTransform` (`drawing-geometry.ts`) applied to whichever geometry the entry has.
   Whatever depends on a drawing's kind switches over every kind and ends in `unknownDrawingKind`,
-  so a new kind does not compile until each such place answers for it. An image carries its pixels
-  as a base64 `data:` URL (raster types only, never a remote URL), so it travels through the same
-  text-only reads and writes as everything else in the layer, and it has no colour. A text stores its box and
+  so a new kind does not compile until each such place answers for it. An image's pixels are
+  not in the layer: its `src` is the path of a file in the workspace's image folder
+  (`grafd.images/<hash>.<ext>`, canvas-image.ts), named by a hash of its bytes — so the layer
+  stays small enough to rewrite on every edit and hold in every undo step, one picture is stored
+  once however often it is used, a file never changes, and renaming or copying a .flow moves
+  nothing. A `src` may instead be the picture inline as a base64 `data:` URL (raster types
+  only, never a remote URL), which is what the first layers held and what the editor falls back
+  to where a picture cannot be filed. Nothing deletes a picture's file — undo may want it back
+  and another graph may draw it — so unused ones are left, and the export skips them. An image
+  has no colour. A text stores its box and
   its font `size`; it either fits its box to its own lines, or (`wrap`) wraps its words to the
   box's width. Scaled evenly its size scales with its box; stretched sideways it keeps its size and
   wraps to the new width, and the editor measures its height again.
@@ -344,7 +356,9 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     whole group.
   - `image-cache.ts` / `image-painter.ts` — images: painting is synchronous and decoding is not,
     so the view keeps decoded pixels per source (an LRU that never evicts what the current paint
-    drew), paints a placeholder outline until they land, then paints again. Exports await
+    drew), paints a placeholder outline until they land, then paints again. A source that is a
+    path into the image folder is read through the workspace first (`decodeDrawnImage` in
+    editor-core.ts), and the cache is emptied when the workspace changes. Exports await
     `imagesSettled()` before drawing for good. An image resizes evenly from every handle, and
     whatever is resized with it does too.
   - `text-drawing-layout.ts` / `text-painter.ts` — free text: its lines (wrapped to its width, if
@@ -425,8 +439,10 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   never pasted inside its own expansion.
 - `src/client/pasted-image.ts` — an image off the system clipboard: found in a `paste` event,
   scaled down to at most 1600 px on its longest side and encoded as whichever of PNG or WebP is
-  smaller, then placed by `EditorCore.pasteImage` centred on the pointer, shown pixel for pixel
-  at the current zoom unless that overflows the viewport. Ctrl+C, Ctrl+X and Ctrl+V run from the
+  smaller, filed in the workspace's image folder (`EditorCore.withImageFiled`, which hands the
+  picture back inline where it cannot be filed), then placed by `EditorCore.pasteImage` centred
+  on the pointer, shown pixel for pixel at the current zoom unless that overflows the viewport. A
+  copy kept across a change of workspace brings its pictures' files along. Ctrl+C, Ctrl+X and Ctrl+V run from the
   browser's copy, cut and paste events (`CLIPBOARD_EVENT_COMMANDS`), never from the key, which
   would cancel them; an in-app copy writes its names as text to the system clipboard, so whichever
   copy came last wins a paste.

@@ -18,7 +18,7 @@ import { dressModel } from '../client/model-visuals.js';
 import { canvasPaletteFromTokens, DEFAULT_THEME_ID, isThemeId, PAGE_BACKGROUND_TOKEN, THEMES, themeTokensFromCss, useCanvasPalette, type ThemeId } from '../client/theme.js';
 import { adoptOrphanedEdgeLooks } from '../shared/canvas-layer-reconcile.js';
 import { canvasLayerIsUnreadable, canvasLayerPathOf, parseCanvasLayer } from '../shared/canvas-layer.js';
-import { IMAGE_KIND } from '../shared/canvas-image.js';
+import { IMAGE_KIND, isImageFilePath } from '../shared/canvas-image.js';
 import { getProp, parseFlow, resolvedExpandPath } from '../shared/flow-format.js';
 import { emptyManifest, MANIFEST_FILE_NAME, parseManifest, type CanvasFontId } from '../shared/manifest.js';
 
@@ -136,7 +136,7 @@ export async function renderFlowFile(
   useCanvasPalette(canvasPaletteFromTokens(tokens));
 
   const expansions = await expansionsFor(model, root, flowPath);
-  const images = await decodedImagesOf(canvasLibrary, model);
+  const images = await decodedImagesOf(canvasLibrary, model, root);
   const frame = snapshotFrameOf(model) ?? EMPTY_FRAME;
   const scale = Math.min(options.scale, MAX_IMAGE_SIDE / Math.max(frame.w, frame.h));
   const canvas = canvasLibrary.createCanvas(Math.ceil(frame.w * scale), Math.ceil(frame.h * scale));
@@ -190,10 +190,13 @@ async function expansionsFor(model: FlowModel, root: string, flowPath: string): 
   return expansions;
 }
 
-async function decodedImagesOf(canvasLibrary: CanvasLibrary, model: FlowModel): Promise<Map<string, CanvasImageSource>> {
+// An inline picture is decoded from itself; one filed in the workspace's image folder, from its
+// file under the workspace root.
+async function decodedImagesOf(canvasLibrary: CanvasLibrary, model: FlowModel, workspaceRoot: string): Promise<Map<string, CanvasImageSource>> {
   const sources = (model.visuals?.drawings() ?? []).flatMap((drawing) =>
     (drawing.kind === IMAGE_KIND && typeof drawing.src === 'string' ? [drawing.src] : []));
-  const decoded = await Promise.all(sources.map(async (src) => [src, await canvasLibrary.loadImage(src).catch(() => null)] as const));
+  const loadedFrom = (src: string) => (isImageFilePath(src) ? path.join(workspaceRoot, src) : src);
+  const decoded = await Promise.all(sources.map(async (src) => [src, await canvasLibrary.loadImage(loadedFrom(src)).catch(() => null)] as const));
   return new Map(decoded.filter((entry): entry is readonly [string, CanvasImageSource] => entry[1] !== null));
 }
 

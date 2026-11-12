@@ -505,7 +505,7 @@ function clipboardEventIsTheCanvas(event: ClipboardEvent): boolean {
 
 async function pasteImageFile(file: File, world: Point): Promise<void> {
   try {
-    core.pasteImage(await preparePastedImage(file), world);
+    core.pasteImage(await core.withImageFiled(await preparePastedImage(file)), world);
   } catch {
     view.flashNotice('Image not pasted: the clipboard image could not be read.');
   }
@@ -602,6 +602,7 @@ async function exportWorkspace(): Promise<void> {
         const committed = core.session.committedTextAt(path);
         return committed != null ? Promise.resolve(committed) : core.workspace()!.readFile(path);
       },
+      readImage: (path) => workspace.readImage(path),
       manifest: core.uiState.forExport(core.workspaceFiles()),
       workspaceLabel: workspace.kind === 'folder' ? workspace.label : 'grafd-workspace',
     });

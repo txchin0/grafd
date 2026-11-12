@@ -50,7 +50,8 @@ import type { TextEditRequest } from './text-drawing-editor.js';
 import { DEFAULT_TEXT_FONT_SIZE, isDrawableText } from '../shared/canvas-text.js';
 import { createDrawingOps, type CreationTarget } from './drawing-ops.js';
 import { pastedImageBox, type PreparedImage } from './pasted-image.js';
-import type { ImageDecoder } from './canvas/image-cache.js';
+import { decodeImageInBrowser, type ImageDecoder } from './canvas/image-cache.js';
+import { decodedInlineImage, imageFilePathFor, inlineImageSourceOf, isImageFilePath, mimeTypeOfImageFile } from '../shared/canvas-image.js';
 import type { MenuItem } from './context-menu.js';
 import type { EditorCommand } from './editor-commands.js';
 import {
@@ -1653,6 +1654,14 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     loadCanvasLayer: (path) => layers.ensure(path),
   });
 
+  // A picture filed in the workspace's image folder is drawn from wherever the backend serves it;
+  // an inline one is drawn from itself.
+  async function decodeDrawnImage(src: string): Promise<CanvasImageSource> {
+    const drawnFrom = isImageFilePath(src) ? await workspace?.readImage(src) : src;
+    if (drawnFrom == null) throw new Error(`The workspace has no image at ${src}`);
+    return (decodeImage ?? decodeImageInBrowser)(drawnFrom);
+  }
+
   const view = new CanvasView(canvas, {
     createNode: (rect, frameHost) => {
       if (openFlow) createNodeAndEdit(rect, frameHost);
@@ -1703,7 +1712,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       if (openFlow) scheduleManifestSave();
     },
     afterRender: () => shell.canvasRendered(),
-  }, expansions, decodeImage);
+  }, expansions, decodeDrawnImage);
 
   contextOps = createContextOrchestration({
     openFlowDoc: () => openFlow ? { doc: openFlow.doc, path: openFlow.path } : null,
@@ -2053,6 +2062,16 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     if (destination) clipboard.paste({ ...destination, placement });
   }
 
+  // A picture about to be pasted, filed in the workspace's image folder so the layer holds only
+  // where it is. Where it cannot be filed — the backend cannot take it just now, or the page has
+  // nothing to name it with — it is handed back as it came and pasted inline, which always works.
+  async function withImageFiled(image: PreparedImage): Promise<PreparedImage> {
+    const filedIn = workspace;
+    const path = filedIn ? await imageFilePathFor(image.src) : null;
+    if (!filedIn || !path || !(await filedIn.writeImage(path, image.src))) return image;
+    return { ...image, src: path };
+  }
+
   // An image from the system clipboard lands centred where the user is looking, in the graph
   // under that point, and is selected — as any paste is.
   function pasteImage(image: PreparedImage, world: Point): void {
@@ -2109,9 +2128,33 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     openFlow = null;
   }
 
+  // A copy outlives the workspace it was made in, and a picture in it may be a file in that
+  // workspace's image folder. Those are read before the workspace is left, each as an inline
+  // source, and filed in the next one — so a paste there finds its pictures.
+  async function imagesTheClipboardHolds(leaving: Workspace): Promise<Map<string, string>> {
+    const held = new Map<string, string>();
+    await Promise.all(clipboard.imageFilePaths().map(async (path) => {
+      const inlineSource = await inlineImageAt(await leaving.readImage(path), path);
+      if (inlineSource) held.set(path, inlineSource);
+    }));
+    return held;
+  }
+
+  // A backend hands a picture over as a URL to draw from: the picture itself, or an address.
+  async function inlineImageAt(url: string | null, path: string): Promise<string | null> {
+    if (url == null || decodedInlineImage(url)) return url;
+    try {
+      const response = await fetch(url);
+      return response.ok ? inlineImageSourceOf(new Uint8Array(await response.arrayBuffer()), mimeTypeOfImageFile(path)) : null;
+    } catch {
+      return null;
+    }
+  }
+
   // `preferredPath` is the flow to open when the workspace has it — the one a reload was showing —
   // ahead of the manifest's choice.
   async function switchWorkspace(next: Workspace, { preferredPath = null }: { preferredPath?: string | null } = {}): Promise<void> {
+    const copiedImages = workspace ? await imagesTheClipboardHolds(workspace) : new Map<string, string>();
     if (workspace) {
       session.flush();
       uiState.saveNow();
@@ -2119,6 +2162,8 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     }
     workspace = null;
     resetSessionState();
+    // A path that drew nothing in the workspace being left may well be a picture in the next one.
+    view.forgetImages();
     workspace = next;
     try {
       workspaceFiles = await next.start(workspaceDelegate);
@@ -2126,6 +2171,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       console.error('Failed to open workspace', error);
       workspaceFiles = [];
     }
+    await Promise.all([...copiedImages].map(([path, inlineSource]) => next.writeImage(path, inlineSource)));
     uiState.adopt(await next.readFile(MANIFEST_FILE_NAME), workspaceFiles);
     await shell.applyWorkspaceDisplay();
     shell.fileListChanged();
@@ -2208,5 +2254,6 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     commitText,
     runCommand,
     pasteImage,
+    withImageFiled,
   };
 }

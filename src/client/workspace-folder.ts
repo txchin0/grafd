@@ -3,6 +3,7 @@
 // a .flow file, another editor saving — are picked up by a polling watcher that compares
 // modification times and file text, so editing stays synchronized without a server.
 
+import { decodedInlineImage, inlineImageSourceOf, isImageFilePath, mimeTypeOfImageFile } from '../shared/canvas-image.js';
 import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
 import type { Workspace, WorkspaceDelegate } from './workspace.js';
 
@@ -106,6 +107,39 @@ export class FolderWorkspace implements Workspace {
       }
     });
     return done.then(() => renamed);
+  }
+
+  async readImage(path: string): Promise<string | null> {
+    const handle = isImageFilePath(path) ? await this.locateFile(path, { create: false }) : null;
+    if (!handle) return null;
+    try {
+      const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+      return inlineImageSourceOf(bytes, mimeTypeOfImageFile(path));
+    } catch {
+      return null;
+    }
+  }
+
+  // Written in turn with every other change to the folder, so it never races the directory a
+  // rename or delete is tidying away. A file already there holds the same bytes and is kept.
+  async writeImage(path: string, inlineSource: string): Promise<boolean> {
+    const image = isImageFilePath(path) ? decodedInlineImage(inlineSource) : null;
+    if (!image) return false;
+    let written = false;
+    await this.enqueueMutation(async () => {
+      try {
+        if (!(await this.locateFile(path, { create: false }))) {
+          const handle = (await this.locateFile(path, { create: true }))!;
+          const writable = await handle.createWritable();
+          await writable.write(image.bytes as FileSystemWriteChunkType);
+          await writable.close();
+        }
+        written = true;
+      } catch (error) {
+        console.error(`Failed to write ${path} to the opened folder`, error);
+      }
+    });
+    return written;
   }
 
   private enqueueMutation(mutation: () => Promise<void>): Promise<void> {

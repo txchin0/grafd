@@ -2,12 +2,17 @@
 // endpoints, writes and external changes travel over the WebSocket (the server suppresses
 // echoes of its own writes by content hash and broadcasts everything else).
 
+import { decodedInlineImage } from '../shared/canvas-image.js';
 import type { Workspace, WorkspaceDelegate } from './workspace.js';
 
 // Relative so the probe works when the app is hosted under a subpath (where no Grafd server
 // answers and the app falls back to the serverless browser workspace).
 const FILES_ENDPOINT = './api/files';
 const PROJECT_ROOT_ENDPOINT = './api/project-root';
+
+function imageEndpointFor(path: string): string {
+  return `./api/image?path=${encodeURIComponent(path)}`;
+}
 
 export async function serverIsAvailable(): Promise<boolean> {
   try {
@@ -99,6 +104,31 @@ export class ServerWorkspace implements Workspace {
       this.pendingRename = { id, resolve };
       this.socket.send(JSON.stringify({ type: 'rename', from, to, id }));
     });
+  }
+
+  // The server serves the file itself, so the page draws straight from its URL.
+  async readImage(path: string): Promise<string | null> {
+    try {
+      const response = await fetch(imageEndpointFor(path), { method: 'HEAD' });
+      return response.ok ? imageEndpointFor(path) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async writeImage(path: string, inlineSource: string): Promise<boolean> {
+    const image = decodedInlineImage(inlineSource);
+    if (!image) return false;
+    try {
+      const response = await fetch(imageEndpointFor(path), {
+        method: 'PUT',
+        headers: { 'Content-Type': image.mimeType },
+        body: image.bytes as BodyInit,
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
   }
 
   private send(message: string): void {

@@ -3,6 +3,7 @@
 // a BroadcastChannel relays writes between them (tagged with a sender id so a tab ignores
 // its own).
 
+import { isImageFilePath } from '../shared/canvas-image.js';
 import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath } from '../shared/canvas-layer.js';
 import { MANIFEST_FILE_NAME } from '../shared/manifest.js';
 import { newUuid } from '../shared/flow-format.js';
@@ -140,6 +141,23 @@ export class BrowserWorkspace implements Workspace {
     });
   }
 
+  // An image is kept as the `data:` URL it arrived as, under its path among the files: the store
+  // holds text, and a page draws from that URL as it is. Other tabs find it there when they ask,
+  // so nothing is relayed to them.
+  readImage(path: string): Promise<string | null> {
+    return isImageFilePath(path) ? this.readFile(path) : Promise.resolve(null);
+  }
+
+  async writeImage(path: string, inlineSource: string): Promise<boolean> {
+    if (!isImageFilePath(path)) return false;
+    try {
+      await requestToPromise(this.fileStore('readwrite').put({ path, text: inlineSource } satisfies StoredFile));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private hasCaseVariant(from: string, to: string): boolean {
     const lowered = to.toLowerCase();
     return this.knownFiles.some((known) => known !== from && known.toLowerCase() === lowered);
@@ -192,7 +210,7 @@ export class BrowserWorkspace implements Workspace {
 }
 
 function isListedPath(path: string): boolean {
-  return path !== MANIFEST_FILE_NAME && !isCanvasLayerPath(path);
+  return path !== MANIFEST_FILE_NAME && !isCanvasLayerPath(path) && !isImageFilePath(path);
 }
 
 // Inside the rename's transaction. Whatever sits at the destination's layer path is an orphan —

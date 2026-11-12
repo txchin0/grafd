@@ -1,7 +1,8 @@
-// An image pasted from the system clipboard, made ready to be stored in a canvas layer. Its pixels
-// travel inside the layer as text, and the whole layer is rewritten on every edit to it, so a
-// paste is scaled down to a bounded size and encoded in whichever format holds it in fewer bytes:
-// PNG for flat screenshots and diagrams, WebP for photographs. Both keep transparency.
+// An image pasted from the system clipboard, made ready to be stored. It becomes a file in the
+// workspace's image folder — or, where it cannot be filed, text inside the layer, rewritten whole
+// on every edit to it — so a paste is scaled down to a bounded size and encoded in whichever
+// format holds it in fewer bytes: PNG for flat screenshots and diagrams, WebP for photographs.
+// Both keep transparency.
 
 import type { Rect } from '../shared/flow-format.js';
 import type { Point } from './geometry.js';

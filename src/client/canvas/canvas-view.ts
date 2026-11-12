@@ -1861,6 +1861,12 @@ export class CanvasView {
     return this.images.whenSettled();
   }
 
+  // For when the workspace changes under the canvas: what a source draws depends on the workspace
+  // it is read from.
+  forgetImages(): void {
+    this.images.forget();
+  }
+
   private render(): void {
     const { ctx } = this;
     this.edgeGeometry.clear();

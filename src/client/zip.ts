@@ -3,10 +3,8 @@
 // dependency. Names are written as UTF-8 with general-purpose flag bit 11 set, per the
 // ZIP appnote.
 
-export interface ZipEntry {
-  path: string;
-  text: string;
-}
+// A file's contents as text, or — for a picture — as its bytes.
+export type ZipEntry = { path: string; text: string } | { path: string; bytes: Uint8Array };
 
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
 const CENTRAL_HEADER_SIGNATURE = 0x02014b50;
@@ -80,7 +78,7 @@ export function createZipArchive(entries: ZipEntry[], now = new Date()): Uint8Ar
 
   for (const entry of entries) {
     const nameBytes = encoder.encode(entry.path);
-    const dataBytes = encoder.encode(entry.text);
+    const dataBytes = 'bytes' in entry ? entry.bytes : encoder.encode(entry.text);
     const crc = crc32(dataBytes);
     centralRecords.push({ nameBytes, crc, size: dataBytes.length, offset: writer.length });
 

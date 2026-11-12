@@ -6,13 +6,19 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import chokidar from 'chokidar';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { mimeTypeOfImageFile } from '../shared/canvas-image.js';
 import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
-import { contentHash, listFlowFiles, resolveWorkspacePath, toPortablePath } from './flow-files.js';
+import { contentHash, listFlowFiles, resolveImagePath, resolveWorkspacePath, toPortablePath } from './flow-files.js';
 
 export const DEFAULT_WORKSPACE = '.grafd';
 export const DEFAULT_PORT = 3103;
 export const DEFAULT_HOST = '127.0.0.1';
 const COMPILED_OUTPUT_SETTLE_MS = 120;
+// A pasted picture is scaled down before it is stored, so this is far more than one ever is; it
+// only keeps a stray request from filling the disk.
+const LARGEST_IMAGE_UPLOAD = '32mb';
+// A file is named by its bytes, so what a path serves never changes.
+const IMAGE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 // This file runs from dist/server, two levels below the package root. Static assets stay
 // under the package; the .flow workspace defaults to .grafd/ relative to the package root
 // and can be overridden with a path argument (absolute, or relative to the package root).
@@ -37,6 +43,15 @@ export interface StartedServer {
   url: string;
   workspaceRoot: string;
   close(): Promise<void>;
+}
+
+// A file already at the path holds the same bytes — it is named by them — and is left alone.
+async function writeImageUnlessPresent(absolute: string, bytes: Buffer): Promise<void> {
+  try {
+    await writeFile(absolute, bytes, { flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
 }
 
 function normalizePort(value: number): number {
@@ -108,6 +123,36 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       // error — and a 404 for every graph opened would fill the browser console.
       if (isCanvasLayerPath(String(request.query.path))) response.json({ path: request.query.path, text: null });
       else response.status(404).json({ error: 'not found' });
+    }
+  });
+
+  app.get('/api/image', async (request, response) => {
+    const absolute = resolveImagePath(workspaceRoot, request.query.path);
+    if (!absolute) {
+      response.status(400).json({ error: 'invalid path' });
+      return;
+    }
+    try {
+      const bytes = await readFile(absolute);
+      response.set('Cache-Control', IMAGE_CACHE_CONTROL).type(mimeTypeOfImageFile(absolute)).send(bytes);
+    } catch {
+      response.status(404).json({ error: 'not found' });
+    }
+  });
+
+  app.put('/api/image', express.raw({ type: () => true, limit: LARGEST_IMAGE_UPLOAD }), async (request, response) => {
+    const absolute = resolveImagePath(workspaceRoot, request.query.path);
+    const bytes: unknown = request.body;
+    if (!absolute || !Buffer.isBuffer(bytes) || bytes.length === 0) {
+      response.status(400).json({ error: 'invalid image' });
+      return;
+    }
+    try {
+      await mkdir(path.dirname(absolute), { recursive: true });
+      await writeImageUnlessPresent(absolute, bytes);
+      response.status(204).end();
+    } catch {
+      response.status(500).json({ error: 'not written' });
     }
   });
 
