@@ -479,6 +479,9 @@ done until they do, and the tests say so rather than leaving it to memory:
 - A new cursor does not compile until `CURSOR_GRABS` says whether it promises a drag.
 - A new keyboard command goes in `editor-commands.ts` and `runCommand`; the sessions press every
   command in that table.
+- A new gesture is a variant of `Gesture` in canvas-view.ts. It does not compile until
+  `extendGesture` says what a pointer move does to it, `finishGesture` what letting go of it
+  means, and `abandonGesture` what dropping it has to put back.
 - A new gesture needs an action in `tests/session-actions.ts`, and usually an expectation in
   `tests/session-expectations.ts` for what it should do. The existing ones skip any step that
   reshapes something rather than moving it, so a new transform is unchecked there until it has

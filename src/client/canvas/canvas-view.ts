@@ -405,6 +405,11 @@ function unknownPressTarget(target: never): never {
   throw new Error(`No press target ${(target as PressTarget).kind}`);
 }
 
+// Ends a switch over every kind of gesture the same way.
+function unknownGesture(gesture: never): never {
+  throw new Error(`No gesture ${(gesture as Gesture).type}`);
+}
+
 // The cursor that shows which way a handle resizes.
 function resizeCursorOf(handle: ResizeHandle): CanvasCursor {
   const axes = axesOf(handle);
@@ -1755,15 +1760,38 @@ export class CanvasView {
     return true;
   }
 
+  // Puts back whatever a gesture changed while it was under way. Only a move and the two resizes
+  // edit positions as they go; every other gesture paints a preview and writes on release, so
+  // letting go of it is all that undoing it takes.
   private abandonGesture(): void {
     const gesture = this.gesture;
     this.gesture = null;
-    if (gesture?.type === 'move') {
-      rollbackCombinedMove(gesture);
-    } else if (gesture?.type === 'resize') {
-      Object.assign(gesture.node.pos!, gesture.startRect);
-    } else if (gesture?.type === 'region-resize') {
-      rollbackRegionResize(gesture);
+    if (!gesture) return;
+    switch (gesture.type) {
+      case 'move':
+        rollbackCombinedMove(gesture);
+        return;
+      case 'resize':
+        Object.assign(gesture.node.pos!, gesture.startRect);
+        return;
+      case 'region-resize':
+        rollbackRegionResize(gesture);
+        return;
+      case 'pan':
+      case 'pinch':
+      case 'edge':
+      case 'create':
+      case 'marquee':
+      case 'draw':
+      case 'drawing-resize':
+      case 'edge-bend':
+      case 'edge-end':
+      case 'arrow':
+      case 'arrow-end':
+      case 'ghost-press':
+        return;
+      default:
+        unknownGesture(gesture);
     }
   }
 
@@ -1799,68 +1827,99 @@ export class CanvasView {
       return;
     }
 
-    const gesture = this.gesture;
-    if (gesture.type === 'pan') {
-      this.view.x = gesture.startView.x + (screen.x - gesture.startScreen.x);
-      this.view.y = gesture.startView.y + (screen.y - gesture.startScreen.y);
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'move') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      this.moveCarriedDrawings(gesture, applyCombinedMove(gesture, world, snapToCanvasGrid, moveReferenceOf(gesture.pressed)));
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'resize') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      this.applyResize(gesture, world);
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'region-resize') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      applyRegionResize(gesture, world, snapToCanvasGrid);
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'edge') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      gesture.toWorld = world;
-      const rawTarget = this.hitNode(world);
-      const drop = this.resolveEdgeDrop(gesture.from, rawTarget, world);
-      gesture.hoverTarget = dropAttachesToNode(drop) ? rawTarget : null;
-      this.requestRender();
-    } else if (gesture.type === 'create' && gesture.tool === 'text') {
-      return;
-    } else if (gesture.type === 'create' || gesture.type === 'marquee') {
-      gesture.rect = normalizedRect(gesture.startWorld, world);
-      this.requestRender();
-    } else if (gesture.type === 'draw') {
-      if (extendStrokeGesture(gesture, world, screen)) this.requestRender();
-    } else if (gesture.type === 'edge-bend') {
-      const { edge } = gesture;
-      const local = this.pointInEdgeModel(edge, world);
-      if (extendEdgeBend(gesture, local, this.screenScaleOf(edge.from), screen, DRAG_THRESHOLD_PX)) this.requestRender();
-    } else if (gesture.type === 'edge-end') {
-      const local = this.pointInEdgeModel(gesture.edge, world);
-      const overOtherNode = this.isOverNodeOtherThan(gesture.edge, gesture.end, world);
-      if (extendEdgeEnd(gesture, local, this.screenScaleOf(gesture.edge.from), screen, DRAG_THRESHOLD_PX, overOtherNode)) this.requestRender();
-    } else if (gesture.type === 'arrow') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      extendArrowGesture(gesture, world);
-      gesture.edgeTarget = this.arrowEdgeTargetAt(gesture, world);
-      this.requestRender();
-    } else if (gesture.type === 'arrow-end') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      extendArrowEnd(gesture, world);
-      this.requestRender();
-    } else if (gesture.type === 'ghost-press') {
-      hasBecomeDrag(gesture, screen);
-    } else if (gesture.type === 'drawing-resize') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      const localDelta = {
-        x: (world.x - gesture.startWorld.x) / gesture.scale,
-        y: (world.y - gesture.startWorld.y) / gesture.scale,
-      };
-      gesture.transform = resizedDrawingTransform(gesture.startBox, gesture.handle, localDelta, gesture);
-      this.requestRender();
+    this.extendGesture(this.gesture, world, screen);
+  }
+
+  // Carries a gesture on to where the pointer now is. One answer per kind of gesture, so a kind
+  // added to `Gesture` does not compile until it says what a pointer move does to it.
+  private extendGesture(gesture: Gesture, world: Point, screen: Point): void {
+    switch (gesture.type) {
+      case 'pan':
+        this.view.x = gesture.startView.x + (screen.x - gesture.startScreen.x);
+        this.view.y = gesture.startView.y + (screen.y - gesture.startScreen.y);
+        this.requestRender();
+        this.actions.viewChanged?.();
+        return;
+      case 'move':
+        if (!hasBecomeDrag(gesture, screen)) return;
+        this.moveCarriedDrawings(gesture, applyCombinedMove(gesture, world, snapToCanvasGrid, moveReferenceOf(gesture.pressed)));
+        this.requestRender();
+        this.actions.viewChanged?.();
+        return;
+      case 'resize':
+        if (!hasBecomeDrag(gesture, screen)) return;
+        this.applyResize(gesture, world);
+        this.requestRender();
+        this.actions.viewChanged?.();
+        return;
+      case 'region-resize':
+        if (!hasBecomeDrag(gesture, screen)) return;
+        applyRegionResize(gesture, world, snapToCanvasGrid);
+        this.requestRender();
+        this.actions.viewChanged?.();
+        return;
+      case 'edge': {
+        if (!hasBecomeDrag(gesture, screen)) return;
+        gesture.toWorld = world;
+        const rawTarget = this.hitNode(world);
+        const drop = this.resolveEdgeDrop(gesture.from, rawTarget, world);
+        gesture.hoverTarget = dropAttachesToNode(drop) ? rawTarget : null;
+        this.requestRender();
+        return;
+      }
+      case 'create':
+        // Text is placed where the press was, so a drag with the text tool sweeps nothing out.
+        if (gesture.tool === 'text') return;
+        gesture.rect = normalizedRect(gesture.startWorld, world);
+        this.requestRender();
+        return;
+      case 'marquee':
+        gesture.rect = normalizedRect(gesture.startWorld, world);
+        this.requestRender();
+        return;
+      case 'draw':
+        if (extendStrokeGesture(gesture, world, screen)) this.requestRender();
+        return;
+      case 'edge-bend': {
+        const local = this.pointInEdgeModel(gesture.edge, world);
+        if (extendEdgeBend(gesture, local, this.screenScaleOf(gesture.edge.from), screen, DRAG_THRESHOLD_PX)) this.requestRender();
+        return;
+      }
+      case 'edge-end': {
+        const local = this.pointInEdgeModel(gesture.edge, world);
+        const overOtherNode = this.isOverNodeOtherThan(gesture.edge, gesture.end, world);
+        if (extendEdgeEnd(gesture, local, this.screenScaleOf(gesture.edge.from), screen, DRAG_THRESHOLD_PX, overOtherNode)) this.requestRender();
+        return;
+      }
+      case 'arrow':
+        if (!hasBecomeDrag(gesture, screen)) return;
+        extendArrowGesture(gesture, world);
+        gesture.edgeTarget = this.arrowEdgeTargetAt(gesture, world);
+        this.requestRender();
+        return;
+      case 'arrow-end':
+        if (!hasBecomeDrag(gesture, screen)) return;
+        extendArrowEnd(gesture, world);
+        this.requestRender();
+        return;
+      case 'ghost-press':
+        hasBecomeDrag(gesture, screen);
+        return;
+      case 'drawing-resize': {
+        if (!hasBecomeDrag(gesture, screen)) return;
+        const localDelta = {
+          x: (world.x - gesture.startWorld.x) / gesture.scale,
+          y: (world.y - gesture.startWorld.y) / gesture.scale,
+        };
+        gesture.transform = resizedDrawingTransform(gesture.startBox, gesture.handle, localDelta, gesture);
+        this.requestRender();
+        return;
+      }
+      // A pinch follows both of its pointers, which the pointer handler does before it gets here.
+      case 'pinch':
+        return;
+      default:
+        unknownGesture(gesture);
     }
   }
 
@@ -1905,55 +1964,85 @@ export class CanvasView {
     const screen = this.eventPoint(event);
     const world = this.screenToWorld(screen);
 
-    if (gesture.type === 'move') {
-      if (gesture.moved) {
-        const movedNodes = [...gesture.startPositions.keys()];
-        const membershipChanges = this.membershipChangesFor(gesture);
-        // Written with the move, which writes the block's file in the same step (R18a).
-        keepEmptiedRegionsInPlace(gesture.undrawnRegionFrames, (block) => membersAfterChanges(block, membershipChanges));
-        if (gesture.movingRegions.length > 0) {
-          this.actions.regionMoved(
-            gesture.movingRegions.map((context) => this.regionTargetOf(context)),
-            movedNodes,
-            membershipChanges,
-            this.drawingMovesOf(gesture),
-          );
-        } else {
-          this.actions.moveCommitted(movedNodes, membershipChanges, this.drawingMovesOf(gesture));
-        }
-      } else {
-        if (!gesture.additive) this.narrowSelectionTo(gesture.pressed);
-        this.dispatchPress(gesture, world, event.detail);
-      }
-    } else if (gesture.type === 'resize') {
-      if (gesture.moved) this.actions.moveCommitted([gesture.node]);
-      else this.clickPressed({ kind: 'node', node: gesture.node }, event.detail);
-    } else if (gesture.type === 'region-resize') {
-      if (gesture.moved) this.commitRegionResize(gesture);
-      else this.clickPressed({ kind: 'region', context: gesture.context }, event.detail);
-    } else if (gesture.type === 'edge') {
-      if (gesture.moved) this.actions.completeEdge(gesture.from, this.resolveEdgeDrop(gesture.from, this.hitNode(world), world));
-      else this.clickNodeOfPort(gesture.from, gesture.additive);
-    } else if (gesture.type === 'create') {
-      this.completeCreateGesture(gesture, world);
-    } else if (gesture.type === 'marquee' && gesture.rect) {
-      this.selectInMarquee(gesture.rect);
-    } else if (gesture.type === 'draw') {
-      this.actions.createStroke(finishedStrokePoints(gesture, this.view.scale), gesture.frameHost, { ...this.drawStyle });
-    } else if (gesture.type === 'drawing-resize' && gesture.moved && !isIdentityTransform(gesture.transform)) {
-      this.actions.resizeDrawings(gesture.drawings, gesture.transform);
-    } else if (gesture.type === 'edge-bend' && gesture.moved) {
-      this.actions.bendEdge(gesture.edge, gesture.bend);
-    } else if (gesture.type === 'edge-end') {
-      this.releaseEdgeEnd(gesture);
-    } else if (gesture.type === 'arrow' && gesture.moved) {
-      this.releaseArrow(gesture, world);
-    } else if (gesture.type === 'arrow-end' && gesture.moved) {
-      this.actions.moveArrowEnd(gesture.drawing, gesture.end, gesture.point);
-    } else if (gesture.type === 'ghost-press' && !gesture.moved) {
-      this.actions.materializeGhost(gesture.ghost);
-    }
+    this.finishGesture(gesture, world, event.detail);
     this.requestRender();
+  }
+
+  // What letting go of a gesture does: a drag that got under way is written, and a press that
+  // never became one is a click on what was pressed. One answer per kind of gesture, so a kind
+  // added to `Gesture` does not compile until it says what its release means.
+  private finishGesture(gesture: Gesture, world: Point, clickCount: number): void {
+    switch (gesture.type) {
+      case 'move':
+        if (gesture.moved) this.commitMove(gesture);
+        else {
+          if (!gesture.additive) this.narrowSelectionTo(gesture.pressed);
+          this.dispatchPress(gesture, world, clickCount);
+        }
+        return;
+      case 'resize':
+        if (gesture.moved) this.actions.moveCommitted([gesture.node]);
+        else this.clickPressed({ kind: 'node', node: gesture.node }, clickCount);
+        return;
+      case 'region-resize':
+        if (gesture.moved) this.commitRegionResize(gesture);
+        else this.clickPressed({ kind: 'region', context: gesture.context }, clickCount);
+        return;
+      case 'edge':
+        if (gesture.moved) this.actions.completeEdge(gesture.from, this.resolveEdgeDrop(gesture.from, this.hitNode(world), world));
+        else this.clickNodeOfPort(gesture.from, gesture.additive);
+        return;
+      case 'create':
+        this.completeCreateGesture(gesture, world);
+        return;
+      case 'marquee':
+        if (gesture.rect) this.selectInMarquee(gesture.rect);
+        return;
+      case 'draw':
+        this.actions.createStroke(finishedStrokePoints(gesture, this.view.scale), gesture.frameHost, { ...this.drawStyle });
+        return;
+      case 'drawing-resize':
+        if (gesture.moved && !isIdentityTransform(gesture.transform)) this.actions.resizeDrawings(gesture.drawings, gesture.transform);
+        return;
+      case 'edge-bend':
+        if (gesture.moved) this.actions.bendEdge(gesture.edge, gesture.bend);
+        return;
+      case 'edge-end':
+        this.releaseEdgeEnd(gesture);
+        return;
+      case 'arrow':
+        if (gesture.moved) this.releaseArrow(gesture, world);
+        return;
+      case 'arrow-end':
+        if (gesture.moved) this.actions.moveArrowEnd(gesture.drawing, gesture.end, gesture.point);
+        return;
+      case 'ghost-press':
+        if (!gesture.moved) this.actions.materializeGhost(gesture.ghost);
+        return;
+      // The camera moved as the gesture went; letting go of it writes nothing.
+      case 'pan':
+      case 'pinch':
+        return;
+      default:
+        unknownGesture(gesture);
+    }
+  }
+
+  private commitMove(gesture: MoveGesture): void {
+    const movedNodes = [...gesture.startPositions.keys()];
+    const membershipChanges = this.membershipChangesFor(gesture);
+    // Written with the move, which writes the block's file in the same step (R18a).
+    keepEmptiedRegionsInPlace(gesture.undrawnRegionFrames, (block) => membersAfterChanges(block, membershipChanges));
+    if (gesture.movingRegions.length > 0) {
+      this.actions.regionMoved(
+        gesture.movingRegions.map((context) => this.regionTargetOf(context)),
+        movedNodes,
+        membershipChanges,
+        this.drawingMovesOf(gesture),
+      );
+    } else {
+      this.actions.moveCommitted(movedNodes, membershipChanges, this.drawingMovesOf(gesture));
+    }
   }
 
   // A port is part of its node, so a port pressed and let go without dragging is a click on the
