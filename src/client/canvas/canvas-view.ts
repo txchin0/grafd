@@ -507,7 +507,6 @@ export interface CanvasActions {
   // One transform for every drawing, in their own model's units.
   resizeDrawings(drawings: DrawingSelection[], transform: DrawingTransform): void;
   regionResized(region: RegionTarget, membershipChanges: MembershipChange[]): void;
-  deleteRegion(region: RegionTarget): void;
   createRegion(rect: Rect, frameHost: FlowNode | null, memberNames: string[]): void;
   regionClicked(region: RegionTarget): void;
   completeEdge(fromNode: FlowNode, drop: EdgeDrop): void;
@@ -1043,6 +1042,13 @@ export class CanvasView {
   private eventPoint(event: MouseEvent): Point {
     const bounds = this.canvas.getBoundingClientRect();
     return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+  }
+
+  // Where a point of the canvas is on the page, for showing something over the canvas beside it.
+  clientPointOf(world: Point): Point {
+    const bounds = this.canvas.getBoundingClientRect();
+    const screen = this.worldToScreen(world);
+    return { x: screen.x + bounds.left, y: screen.y + bounds.top };
   }
 
   private zoomAt(screenPoint: Point, factor: number): void {

@@ -1,6 +1,6 @@
 // The workspace the random sessions start from. It holds one of every kind of thing a press can
-// land on — nodes inside and outside regions, a drawn region, one sized by its members and one
-// nested inside another that lists its member too, edges,
+// land on — nodes inside and outside regions, a drawn region whose member updates it, one sized by
+// its members and one nested inside another that lists its member too, edges,
 // a subgraph host, an edge to a node that does not exist yet (drawn as a ghost), loose strokes and
 // a group of them, text loose, wrapped, inside a region, inside a subgraph and grouped with a
 // stroke, images placed the same ways, a free arrow loose and one inside a subgraph, an edge
@@ -39,6 +39,7 @@ context: Loose
 Alpha
   id: alpha-1
   pos: 80, 120, 180, 80
+  updates: [Drawn]
   -> Beta : "next"
   -> Gamma
 

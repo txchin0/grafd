@@ -48,7 +48,6 @@ export interface ContextOrchestrationOptions {
   runAction<T>(body: () => T): T;
   suspendAction(): ActionContinuation;
   selectRegion(name: string): void;
-  clearSelection(): void;
   // `rename` is passed when the naming still belongs to an action already under way — the
   // creation gesture that opened the editor (R12).
   openRegionNameEditor(region: RegionTarget, rename?: RenameRegion): void;
@@ -64,16 +63,14 @@ export interface ContextOrchestration {
   canGroupSelectionIntoContext(): boolean;
   groupSelectionIntoContext(): void;
   renameRegion(region: RegionTarget, requestedName: string): { rejected: string } | null;
-  deleteRegion(region: RegionTarget): void;
-  // The multi-region half of a mixed selection delete: `deleteRegions` owns its action, and
-  // `writeRegionDeletions` runs inside an action the caller opened, so deleting nodes and
-  // regions together lands as one undo step. Neither asks for confirmation — that is
-  // `confirmRegionDeletions`, which menu paths call first.
-  deleteRegions(regions: RegionTarget[]): void;
+  // The region half of a delete, in two parts the editor core puts together for every delete
+  // alike: `confirmRegionDeletions` warns first when it would strip an `updates:` (R33), and
+  // `writeRegionDeletions` runs inside the action the core opened, so regions and whatever goes
+  // with them land as one undo step (R53).
   writeRegionDeletions(regions: RegionTarget[]): void;
   confirmRegionDeletions(regions: RegionTarget[], at: Point, proceed: () => void): void;
   readableContexts(node: FlowNode): { name: string; inherited: boolean }[];
-  regionMenuItems(region: RegionTarget, at: Point): MenuItem[];
+  regionMenuItems(region: RegionTarget): MenuItem[];
   syncInheritsForMembers(owner: DocumentOwner, members: Iterable<FlowNode>): void;
   syncInheritsForExpansionPaths(owner: DocumentOwner, paths: Iterable<string>): void;
 }
@@ -191,16 +188,8 @@ export function createContextOrchestration(options: ContextOrchestrationOptions)
 
   // Deleting a region removes the provider and nothing else: its members are ordinary nodes that
   // happened to be listed by it (R32). The `updates:` claims that named it go with it, since a
-  // provider nobody declares can be read by nobody (R33, R40c).
-  function deleteRegion(region: RegionTarget): void {
-    deleteRegions([region]);
-  }
-
-  function deleteRegions(regions: RegionTarget[]): void {
-    options.clearSelection();
-    options.runAction(() => writeRegionDeletions(regions));
-  }
-
+  // provider nobody declares can be read by nobody (R33, R40c). The action boundary, and the
+  // warning before it, are the caller's: every delete is the editor core's `deleteAfterWarning`.
   function writeRegionDeletions(regions: RegionTarget[]): void {
     for (const region of regions) {
       const owner = ownerOfRegion(region);
@@ -245,22 +234,13 @@ export function createContextOrchestration(options: ContextOrchestrationOptions)
       .map((name) => ({ name, inherited: inherited.has(name) }));
   }
 
-  // A member declaring `updates:` on this provider is about to lose that claim — the deletion
-  // strips it — so the user is told what the delete will remove before it happens (R33).
-  function regionMenuItems(region: RegionTarget, at: Point): MenuItem[] {
-    const items: MenuItem[] = [
+  // What a region's menu offers of its own; the entries every object's menu shares — duplicate,
+  // copy, cut, delete — are the editor core's to add.
+  function regionMenuItems(region: RegionTarget): MenuItem[] {
+    return [
       { label: 'Edit', onSelect: () => options.openRegionEditor(region) },
       { label: 'Rename', onSelect: () => openRegionName(region) },
     ];
-    return [...items, ...deleteRegionMenuItems(region, at)];
-  }
-
-  function deleteRegionMenuItems(region: RegionTarget, at: Point): MenuItem[] {
-    return [{
-      label: 'Delete region (keeps its nodes)',
-      danger: true,
-      onSelect: () => confirmRegionDeletions([region], at, () => deleteRegion(region)),
-    }];
   }
 
   return {
@@ -269,8 +249,6 @@ export function createContextOrchestration(options: ContextOrchestrationOptions)
     canGroupSelectionIntoContext,
     groupSelectionIntoContext,
     renameRegion,
-    deleteRegion,
-    deleteRegions,
     writeRegionDeletions,
     confirmRegionDeletions,
     readableContexts,

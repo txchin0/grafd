@@ -134,7 +134,6 @@ function stubActions(): CanvasActions {
     contextMenu: vi.fn(),
     regionMoved: vi.fn(),
     regionResized: vi.fn(),
-    deleteRegion: vi.fn(),
     createRegion: vi.fn(),
     regionClicked: vi.fn(),
   };

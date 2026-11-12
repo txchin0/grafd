@@ -218,6 +218,8 @@ export interface ActionTrace {
   // What the press that began a drag or a click landed on, as the view settled it just before
   // pressing.
   pressedKind: PressTargetKind | null;
+  // What a command or a chosen menu entry warned of before it went ahead; null when it did not stop.
+  warning: string | null;
   // Whether a right-click opened a menu.
   menuOpened: boolean | null;
   // What a right-click left selected just after it, before any entry of its menu was chosen: the
@@ -459,6 +461,7 @@ function emptyTrace(): ActionTrace {
     textRequest: null,
     grabbedHandle: null,
     pressedKind: null,
+    warning: null,
     menuOpened: null,
     selectedByRightClick: null,
     pastedInto: null,
@@ -576,8 +579,10 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       trace.menuAt = point;
       trace.menuItem = choice.label;
       if (choice.label === 'Paste') trace.pastedInto = pasteDestinationAt(editor, point);
+      const menusBeforeChoosing = editor.menus.length;
       choice.onSelect();
       await editor.settle();
+      await goAheadIfWarned(editor, menusBeforeChoosing, trace);
       return trace;
     }
     case 'rename': {
@@ -690,10 +695,23 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
     }
     case 'command':
       if (action.command === 'paste') trace.pastedInto = pasteDestinationAt(editor, editor.core.view.pointerOrViewportCenter());
+      const menusBeforeCommand = editor.menus.length;
       editor.core.runCommand(action.command);
       await editor.settle();
+      await goAheadIfWarned(editor, menusBeforeCommand, trace);
       return trace;
   }
+}
+
+// A command or a menu entry that would strip something beyond what it names stops to warn, in a
+// menu of its own whose first entry goes ahead. The session reads the warning and goes ahead.
+async function goAheadIfWarned(editor: HeadlessEditor, menusBefore: number, trace: ActionTrace): Promise<void> {
+  if (editor.menus.length === menusBefore) return;
+  const [goAhead] = choosableItems(editor.menus[editor.menus.length - 1]);
+  if (!goAhead) return;
+  trace.warning = goAhead.label;
+  goAhead.onSelect();
+  await editor.settle();
 }
 
 function pasteDestinationAt(editor: HeadlessEditor, world: Point): GraphUnit | null {

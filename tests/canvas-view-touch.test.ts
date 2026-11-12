@@ -75,7 +75,6 @@ function createSurface() {
     contextMenu: vi.fn(),
     regionMoved: vi.fn(),
     regionResized: vi.fn(),
-    deleteRegion: vi.fn(),
     createRegion: vi.fn(),
     regionClicked: vi.fn(),
     viewChanged: vi.fn(),

@@ -111,10 +111,109 @@ describe('deleting a node from its context menu', () => {
     const a = nodeOnDisk(editor, 'A')!;
 
     await editor.rightClick(centerOf(a));
-    await editor.chooseMenuItem('Delete');
+    await editor.chooseMenuItem('Delete node');
 
     expect(nodeOnDisk(editor, 'A')).toBeUndefined();
     expect(membersOnDisk(editor, 'Auth')).toEqual([]);
+  });
+});
+
+// The region's one member declares that it updates it, which deleting the region strips (R33).
+const UPDATED_REGION_FLOW = `---
+name: Regions
+---
+
+context: Auth
+  nodes:
+    - A
+
+A
+  id: a-1
+  pos: 200, 200, 200, 88
+  updates: [Auth]
+
+B
+  id: b-1
+  pos: 800, 200, 200, 88
+`;
+
+describe('deleting a region that a node updates', () => {
+  async function openWithAuthSelected(): Promise<HeadlessEditor> {
+    const editor = await createHeadlessEditor({ [FLOW_PATH]: UPDATED_REGION_FLOW }, { open: FLOW_PATH });
+    editor.core.view.selectRegion('Auth');
+    return editor;
+  }
+
+  function regionsOnDiskNamed(editor: HeadlessEditor): string[] {
+    return parseFlow(editor.workspace.file(FLOW_PATH)!).items.flatMap((item) => (item.kind === 'context' ? [item.block.name] : []));
+  }
+
+  function lastMenuLabels(editor: HeadlessEditor): string[] {
+    return (editor.menus[editor.menus.length - 1] ?? []).flatMap((item) => ('label' in item ? [item.label] : []));
+  }
+
+  it('warns before the Delete key takes it, and takes it and the update in one undo step once told to', async () => {
+    const editor = await openWithAuthSelected();
+    const before = editor.workspace.file(FLOW_PATH);
+
+    editor.core.runCommand('delete');
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+    const [warning] = lastMenuLabels(editor);
+    expect(warning).toContain('A updates Auth');
+
+    await editor.chooseMenuItem(warning);
+    expect(regionsOnDiskNamed(editor)).toEqual([]);
+    expect(nodeOnDisk(editor, 'A')!.props.some((prop) => prop.key === 'updates')).toBe(false);
+
+    editor.core.undo();
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+  });
+
+  it('deletes nothing when the warning is turned down', async () => {
+    const editor = await openWithAuthSelected();
+    const before = editor.workspace.file(FLOW_PATH);
+
+    editor.core.runCommand('delete');
+    await editor.settle();
+    await editor.chooseMenuItem('Cancel');
+
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+    expect(editor.core.session.undoDepth).toBe(0);
+  });
+
+  it('warns alike from the region editor\'s delete button, a cut and the region\'s own menu', async () => {
+    const deletesAskedFor: [string, (editor: HeadlessEditor) => Promise<void>][] = [
+      ['the region editor', async (editor) => editor.core.deleteRegionsAction([regionTarget(editor, 'Auth')])],
+      ['a cut', async (editor) => { editor.core.runCommand('cut'); }],
+      ['its menu', async (editor) => {
+        await editor.rightClick({ x: 200 + 60, y: 200 - 24 });
+        await editor.chooseMenuItem('Delete region (keeps its nodes)');
+      }],
+    ];
+    for (const [asker, askToDelete] of deletesAskedFor) {
+      const editor = await openWithAuthSelected();
+      const menusBefore = editor.menus.length;
+      await askToDelete(editor);
+      await editor.settle();
+      expect(regionsOnDiskNamed(editor), asker).toEqual(['Auth']);
+      expect(editor.menus.length, asker).toBeGreaterThan(menusBefore);
+      expect(lastMenuLabels(editor)[0], asker).toContain('A updates Auth');
+      disposeHeadlessEditor();
+    }
+  });
+
+  it('does not stop to warn when no node updates what goes', async () => {
+    const editor = await openRegionedFlow();
+    editor.core.view.selectRegion('Auth');
+    const menusBefore = editor.menus.length;
+
+    editor.core.runCommand('delete');
+    await editor.settle();
+
+    expect(editor.menus.length).toBe(menusBefore);
+    expect(parseFlow(editor.workspace.file(FLOW_PATH)!).items.some((item) => item.kind === 'context')).toBe(false);
   });
 });
 

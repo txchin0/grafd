@@ -417,7 +417,11 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   keys run which command is the table in `editor-commands.ts`, read by main.ts's keyboard handler
   and the test sessions alike). Every style control's read and write is a command here too
   (`shapeOf`/`applyShapeEdit`, and the same pair for text size, an edge's style and a region's),
-  as is an edge's relabel. It touches no DOM: floating editors, menus,
+  as is an edge's relabel. Every delete — the Delete key, a menu's entry, a cut, an editor's
+  delete button — is `deleteAfterWarning`: it warns once before a region's deletion strips an
+  `updates:` (R33, R53), then writes everything as one undo step. Every object's menu is its own
+  entries plus the same shared ones (`duplicateEntry`, `copyAndCutEntries`, `deleteEntry`), which
+  act on the whole selection and are labelled from it. It touches no DOM: floating editors, menus,
   breadcrumb, sidebar and graph panel are reached through the `EditorShell` it is handed, which
   is what lets tests run the whole editing stack headless. An edit that re-keys something the
   canvas layer holds — a relabel, a rename a look is filed under — is committed before it is
@@ -426,6 +430,10 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   look until then. A .flow on screen replaced from disk
   abandons any gesture under way, as Escape does: the gesture holds the replaced document's
   objects, and finishing it would write through objects no file holds.
+- `src/client/selectable-kinds.ts` — one table of what the commands need to know about each
+  kind of thing a selection can hold: what to call it, whether a copy carries it on its own (an
+  edge travels only with its nodes), and what deleting it leaves in place. The Duplicate and
+  Delete labels and "is there anything to copy" are derived from it, so no menu names kinds itself.
 - `src/client/main.ts` — the page shell: DOM elements, sidebar, breadcrumb, graph panel, editors,
   modals, toolbar, preferences and keyboard shortcuts, wired to the core. It edits nothing itself.
 - `tests/` — Vitest unit tests for the parser/serializer, document mutations, server file
@@ -440,7 +448,8 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   and the node and region tools leave every object as grabbable as the select tool does — and
   what a user expects of the step itself, in `session-expectations.ts`: a click writes nothing, a
   plain click selects one thing and a shift-click changes exactly one, a right-click that changes
-  the selection leaves only what it landed on, a drag carries what it
+  the selection leaves only what it landed on, a delete that takes a region some node updates
+  warns first however it was asked, a drag carries what it
   grabbed the whole way, an abandoned drag writes nothing, a paste lands in the graph under the
   pointer, a style pick writes only a layer and is how its target is then drawn, whatever outlives
   a step keeps its look — through a relabel or a rename from the moment it is made — and the
@@ -462,7 +471,8 @@ done until they do, and the tests say so rather than leaving it to memory:
   `tests/session-actions.ts`.
 - A new kind of selectable thing is a variant of `Selected` in canvas-selection.ts. It does not
   compile until it has a sameness rule and a resolver for each of the view's two resolve moments,
-  until `COPIED_ON_ITS_OWN` in editor-core.ts says whether a copy carries it, and until the session
+  until it has a row in `SELECTABLE_KINDS` (selectable-kinds.ts) — what it is called, whether a
+  copy carries it, what deleting it leaves in place — and until the session
   rules can tell two of it apart and say when one is no longer live (`selectionEntryOf`,
   `whyNoLongerLive`). Read and change the selection through `view.selected` and the view's
   selecting verbs; never count or clear it kind by kind.

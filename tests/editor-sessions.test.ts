@@ -243,6 +243,12 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
     { type: 'click', target: ON_A_STROKE, shift: false },
     { type: 'menu', target: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, choice: 0 },
   ]],
+  // The Delete key took a region and the `updates:` that named it without the warning the region's
+  // own menu gave first: each way of deleting had its own path, and only two of them warned.
+  [[
+    { type: 'click', target: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, shift: false },
+    { type: 'command', command: 'delete' },
+  ]],
   // A `"` typed into an edge's label was written into the .flow, where it ends the label early.
   [[{ type: 'relabel-edge', edge: 0, label: TYPED_LABELS.indexOf('say "hi"') }]],
   // A relabelled edge was drawn without its look until the relabel's commit landed: its look is

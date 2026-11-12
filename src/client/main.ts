@@ -191,7 +191,7 @@ const editors: Editors = createEditors({
     const node = FlowDoc.nodesIn(region.doc.items).find((candidate) => candidate.name === memberName);
     if (node) view.select(node);
   },
-  deleteRegion: (region) => core.contextOps.deleteRegion(region),
+  deleteRegion: (region) => core.deleteRegionsAction([region]),
   readableContexts: (node) => core.contextOps.readableContexts(node),
   findNode: core.findNode,
   findEdge: (reference) => core.findEdgeWhere((edge) => FlowDoc.isSameEdge(edge, reference)),

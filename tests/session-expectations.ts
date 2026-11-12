@@ -8,7 +8,7 @@ import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js'
 import type { Selected, SelectedKind } from '../src/client/canvas/canvas-selection.js';
 import type { Point } from '../src/client/geometry.js';
 import { allContextBlocks, allNodes, buildModel, containingGraphBlockName, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
-import { parseFlow, type FlowDocument, type Rect } from '../src/shared/flow-format.js';
+import { getProp, parseFlow, parseListValue, type FlowDocument, type Rect } from '../src/shared/flow-format.js';
 import { canvasLayerPathOf, documentIdentities, isCanvasLayerPath, isFlowPath, parseCanvasLayer } from '../src/shared/canvas-layer.js';
 import { isDrawableText, textDrawingOf, type TextDrawing } from '../src/shared/canvas-text.js';
 import { imageDrawingOf, type ImageDrawing } from '../src/shared/canvas-image.js';
@@ -183,6 +183,7 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...edgeEndDragNotPinOrDetach(step),
     ...rightClickWithoutMenu(step),
     ...rightClickThatKeptStrangersSelected(step),
+    ...regionDeletedWithoutWarning(step),
     ...inkingDoubleClickThatEdited(step),
     ...shiftClickOnAffordanceThatMissedItsOwner(step),
     ...styleEditThatWroteAFlow(step),
@@ -303,6 +304,33 @@ function renamedRegionThatLostItsLook(step: SessionStep): Violation[] {
 function rightClickWithoutMenu(step: SessionStep): Violation[] {
   if (step.action.type !== 'menu' || step.trace.menuOpened !== false) return [];
   return violation('a right-click opens a menu', `right-clicking a ${step.trace.pressedKind} opened none`);
+}
+
+// R33, R53: deleting a region strips every `updates:` that named it, which is more than the
+// delete says it takes — so it warns first, from wherever it was asked: the Delete key, a cut, or
+// any menu's entry.
+function regionDeletedWithoutWarning(step: SessionStep): Violation[] {
+  if (!asksToDelete(step) || step.trace.warning != null) return [];
+  return [...step.before].flatMap(([path, flowBefore]) => {
+    const flowAfter = step.after.get(path);
+    if (!isFlowPath(path) || flowAfter == null) return [];
+    const docBefore = parseFlow(flowBefore);
+    const namesAfter = regionNamesOf(parseFlow(flowAfter));
+    const updated = new Set(allNodes(docBefore).flatMap((node) => parseListValue(getProp(node, 'updates'))));
+    return [...regionNamesOf(docBefore)]
+      .filter((name) => !namesAfter.has(name) && updated.has(name))
+      .flatMap((name) => violation('deleting a region some node updates warns first', `${describedAsk(step)} deleted ${name} in ${path}, which a node updates, without a warning`));
+  });
+}
+
+function asksToDelete(step: SessionStep): boolean {
+  const { action, trace } = step;
+  if (action.type === 'command') return action.command === 'delete' || action.command === 'cut';
+  return action.type === 'menu' && trace.menuItem != null && /^(Delete|Cut)\b/.test(trace.menuItem);
+}
+
+function describedAsk(step: SessionStep): string {
+  return step.action.type === 'command' ? `the ${step.action.command} command` : `"${step.trace.menuItem}"`;
 }
 
 // A right-click acts on what it lands on. When it changes the selection, that one thing — a group
