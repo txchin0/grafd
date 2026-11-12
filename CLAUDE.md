@@ -188,8 +188,11 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   through nodes, non-members inside regions, overlapping regions, crossings, label collisions,
   crowding, cut-off text and near-misses in alignment, each costing a fixed penalty and carrying
   the fix — the move (in snap steps) or resize that removes it. Edges are judged as drawn
-  (`edge-sketch.ts`: a curve through the bend, from any pinned end's border point, cut off at both
-  nodes, and where its label sits).
+  (`edge-sketch.ts`: one edge routed between two outlines the way the canvas routes a lone edge —
+  a pinned end from its border point, a free end facing what comes next, through the bend — and
+  through the same spline, `edge-spline.ts`; `tests/edge-sketch-parity.test.ts` holds it to the
+  canvas's route within two pixels. The score runs with no model to lay out, which is why the
+  sketch exists; it leaves the canvas's lanes for edges sharing both nodes, and self-loops, alone).
   `document-score.ts` scores every graph scope of a file as the canvas shows it (missing
   positions placed, bends read from the layer) next to what arranging it would score;
   `src/tools/flow-score.ts` is `grafd score` (`--min=<n>` fails below a score, `--format=json`).
@@ -346,7 +349,8 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
 - `src/client/canvas/edge-path.ts` — the shape of a drawn edge. `EdgeGeometry` carries the points the
   spline passes through plus that spline flattened to a polyline, and every consumer (hit
   testing, label anchor, edit-popup anchor, arrowhead tangent) measures against the polyline
-  rather than re-deriving the curve. The flattening mirrors rough.js's cardinal spline exactly,
+  rather than re-deriving the curve. The flattening (`src/shared/edge-spline.ts`, shared with the
+  layout score's sketch) mirrors rough.js's cardinal spline exactly,
   so its constants belong to rough.js and must not be tuned on their own; the oracle test in
   `tests/canvas-view-edge-hit.test.ts` fails if the two ever drift. Routing an edge through more
   waypoints needs no change here beyond passing a longer point list.

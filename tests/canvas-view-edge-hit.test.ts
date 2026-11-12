@@ -8,8 +8,8 @@ import {
   createEdgeGeometry,
   distanceToEdgePath,
   edgePathMidpoint,
-  flattenEdgePath,
 } from '../src/client/canvas/edge-path.js';
+import { flattenEdgePath } from '../src/shared/edge-spline.js';
 import { parseFlow } from '../src/shared/flow-format.js';
 import { assignMissingIds, buildModel } from '../src/client/flow-doc.js';
 import type { Point } from '../src/client/geometry.js';
