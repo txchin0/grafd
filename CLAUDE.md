@@ -141,6 +141,14 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   and fill, a `fillColor` for the fill alone, and the `fill` pattern. A region has no id, so
   `documentIdentities` names each `context:` block, and a rename or delete moves or drops its
   entry like any other; copies carry it by position.
+- `src/shared/style-schema.ts` — how every look on the layer is described: one row per field (how
+  a stored value is read, how a pick is stored, what the linter says of a value it cannot be), and
+  the one reader, writer and lint check derived from the rows. A node's look (`NODE_STYLE`), an
+  edge's (`EDGE_STYLE`), a region's (`REGION_STYLE`) and each kind of drawing's (`STROKE_STYLE`,
+  `TEXT_STYLE`, `ARROW_STYLE`) are each one schema beside the type they resolve to, so a new field
+  is one row and no module reads, writes or lints a field by name. The two rules every look keeps
+  live there: a default is never written, and a stored value a field cannot be costs only that
+  field. `tests/style-schema.test.ts` holds every schema to them field by field.
 - `src/shared/flow-scan.ts` — the linter's positioned re-walk of the line grammar: mirrors
   `parseFlow`'s branch structure but keeps line numbers and records every line the parser
   would drop. `flow-diagnostics.ts` (severities), `flow-lint-syntax.ts` (structure),
@@ -384,7 +392,7 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   editors, and the rows of the pen's style.
 - `src/client/draw-style-panel.ts` — what the pen's style rows offer and show, apart from the page:
   the fields of what the tool in hand draws and of the drawings a pick would restyle, and each
-  row's chosen value. Which fields a kind of drawing has is `DRAWING_STYLE_DEFAULTS` in
+  row's chosen value. Which fields a kind of drawing has is `DRAWING_LOOKS` in
   canvas-drawings.ts (a stroke: colour and width; text: colour; an arrow: those and its line and
   heads; an image: none), which is also what `setDrawingStyle` restyles by, so one pick restyles a
   mixed selection as far as it applies. A pick is `pickDrawingStyle` on the editor core: it sets
@@ -509,6 +517,9 @@ done until they do, and the tests say so rather than leaving it to memory:
   `tests/session-expectations.ts` for what it should do. The existing ones skip any step that
   reshapes something rather than moving it, so a new transform is unchecked there until it has
   its own rule.
+- A new field of a look is a row in that look's schema (style-schema.ts) and a pick in
+  `tests/style-schema.test.ts`, which does not pass until every field has one; reading, writing
+  and linting it follow from the row.
 - A new style control is a command on the editor core, never an edit composed in main.ts or an
   editor, with a pick in the style lists of `tests/session-actions.ts`. A field added to an edge's
   or a region's look fails the coverage test in `tests/editor-sessions.test.ts` until one of

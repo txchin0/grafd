@@ -6,8 +6,9 @@
 // anyway. An error edge is drawn dashed by default, so what counts as a default depends on the
 // edge's kind, which is why both reads and writes are told it.
 
-import { isLayerColor, setEntryField, type CanvasLayer, type LayerColorSlot } from './canvas-layer.js';
+import { colorField, patchEntryStyle, type CanvasLayer, type LayerColorSlot } from './canvas-layer.js';
 import type { Point } from './rect-math.js';
+import { choiceField, readStyle, type StyleField, type StylePatch, type StyleSchema } from './style-schema.js';
 
 export type EdgeKind = 'flow' | 'error';
 
@@ -58,10 +59,7 @@ export interface EdgeStyle {
   endAngle: number | null;
 }
 
-// A field set to null returns it to its default; a field left out is untouched.
-export type EdgeStylePatch = { [Field in keyof EdgeStyle]?: EdgeStyle[Field] | null };
-
-const EDGE_STYLE_FIELDS = ['color', 'line', 'startHead', 'endHead', 'bend', 'startAngle', 'endAngle'] as const satisfies readonly (keyof EdgeStyle)[];
+export type EdgeStylePatch = StylePatch<EdgeStyle>;
 
 export function defaultEdgeStyle(kind: EdgeKind): EdgeStyle {
   return {
@@ -165,45 +163,95 @@ export function readEdgeBend(raw: unknown): EdgeBend | null {
   return { along: clampBendAlong(along), across };
 }
 
-// Every field resolved: what the entry says where it says something valid, the kind's default
-// everywhere else.
-export function edgeStyleOf(layer: CanvasLayer | null, edgeKey: string | null, kind: EdgeKind): EdgeStyle {
-  const defaults = defaultEdgeStyle(kind);
-  const entry = layer && edgeKey != null ? layer.edges[edgeKey] : undefined;
-  if (!entry) return defaults;
-  return {
-    color: isLayerColor(entry.color) ? entry.color : defaults.color,
-    line: isLineStyle(entry.line) ? entry.line : defaults.line,
-    startHead: isArrowhead(entry.startHead) ? entry.startHead : defaults.startHead,
-    endHead: isArrowhead(entry.endHead) ? entry.endHead : defaults.endHead,
-    bend: readEdgeBend(entry.bend),
-    startAngle: readEdgeAngle(entry.startAngle),
-    endAngle: readEdgeAngle(entry.endAngle),
-  };
-}
-
-export function setEdgeStyle(layer: CanvasLayer, edgeKey: string, patch: EdgeStylePatch, kind: EdgeKind): void {
-  const defaults = defaultEdgeStyle(kind);
-  for (const field of EDGE_STYLE_FIELDS) {
-    const value = patch[field];
-    if (value === undefined) continue;
-    const isDefault = value === null || value === defaults[field];
-    setEntryField(layer.edges, edgeKey, field, isDefault ? null : storedFieldValue(value));
-  }
-}
-
-// A bend is the one field held as an object; it is written as a rounded pair. An angle is written
-// to a whole degree, within one turn.
-function storedFieldValue(value: NonNullable<EdgeStyle[keyof EdgeStyle]>): unknown {
-  if (typeof value === 'object') return storedBend(value);
-  if (typeof value === 'number') return normalizedAngle(Math.round(value));
-  return value;
-}
-
 function storedBend(bend: EdgeBend): [number, number] {
   return [roundForStorage(bend.along), roundForStorage(bend.across)];
 }
 
 function roundForStorage(value: number): number {
   return Math.round(value * BEND_PRECISION) / BEND_PRECISION;
+}
+
+export const ARROWHEAD_DESCRIPTIONS: Record<Arrowhead, string> = {
+  none: 'no head',
+  arrow: 'an arrow',
+  triangle: 'a triangle',
+  diamond: 'a diamond',
+  dot: 'a dot',
+  bar: 'a bar',
+};
+
+export interface LineWording {
+  // What is being drawn: "edge", "arrow".
+  drawn: string;
+  lineCode: string;
+  // What an unknown line is drawn as instead: "the edge keeps its default line".
+  lineDrawnInstead: string;
+}
+
+// The line a line-drawn thing is drawn with: an edge, and a free arrow drawn like one.
+export function lineStyleField(wording: LineWording): StyleField<LineStyle> {
+  return choiceField(LINE_STYLES, {
+    code: wording.lineCode,
+    called: 'line',
+    drawnInstead: wording.lineDrawnInstead,
+    choicesCalled: 'Lines',
+  });
+}
+
+// The head at one end of it, which an unknown one leaves drawn with that end's default.
+export function arrowheadField(end: EdgeEnd, defaultHead: Arrowhead, wording: LineWording): StyleField<Arrowhead> {
+  return choiceField(ARROWHEADS, {
+    code: 'unknown-arrowhead',
+    called: `${end} head`,
+    drawnInstead: `the ${wording.drawn} is drawn with ${ARROWHEAD_DESCRIPTIONS[defaultHead]} there`,
+    choicesCalled: 'Heads',
+  });
+}
+
+function edgeAngleField(end: EdgeEnd): StyleField<number> {
+  return {
+    read: readEdgeAngle,
+    // To a whole degree, within one turn.
+    stored: (angle) => normalizedAngle(Math.round(angle)),
+    refusal: {
+      code: 'invalid-edge-angle',
+      message: (written) => `Invalid ${angleFieldOf(end)} ${written}; the edge's ${end} meets its node wherever its route puts it. An angle is a number of degrees, clockwise from the top: 0 top, 90 right, 180 bottom, 270 left.`,
+    },
+  };
+}
+
+const EDGE_LINE_WORDING: LineWording = {
+  drawn: 'edge',
+  lineCode: 'unknown-edge-line',
+  lineDrawnInstead: 'the edge keeps its default line',
+};
+
+// What the heads' wording calls "the default" is a flow edge's: both kinds of edge end alike.
+const FLOW_EDGE_DEFAULTS = defaultEdgeStyle('flow');
+
+export const EDGE_STYLE: StyleSchema<EdgeStyle> = {
+  color: colorField({ code: 'invalid-edge-color', called: 'colour', drawnInstead: 'the edge keeps its default colour' }),
+  line: lineStyleField(EDGE_LINE_WORDING),
+  startHead: arrowheadField('start', FLOW_EDGE_DEFAULTS.startHead, EDGE_LINE_WORDING),
+  endHead: arrowheadField('end', FLOW_EDGE_DEFAULTS.endHead, EDGE_LINE_WORDING),
+  bend: {
+    read: readEdgeBend,
+    stored: storedBend,
+    refusal: {
+      code: 'invalid-edge-bend',
+      message: (written) => `Invalid bend ${written}; the edge is drawn unbent. A bend is a pair of numbers, [along, across].`,
+    },
+  },
+  startAngle: edgeAngleField('start'),
+  endAngle: edgeAngleField('end'),
+};
+
+// Every field resolved: what the entry says where it says something valid, the kind's default
+// everywhere else.
+export function edgeStyleOf(layer: CanvasLayer | null, edgeKey: string | null, kind: EdgeKind): EdgeStyle {
+  return readStyle(EDGE_STYLE, layer && edgeKey != null ? layer.edges[edgeKey] : undefined, defaultEdgeStyle(kind));
+}
+
+export function setEdgeStyle(layer: CanvasLayer, edgeKey: string, patch: EdgeStylePatch, kind: EdgeKind): void {
+  patchEntryStyle(layer.edges, edgeKey, EDGE_STYLE, patch, defaultEdgeStyle(kind));
 }

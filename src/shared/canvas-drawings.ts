@@ -12,11 +12,23 @@
 // Whatever depends on the kind switches over every kind and ends in `unknownDrawingKind`, so a
 // kind added to `CanvasDrawing` fails to compile wherever it has not been given its own answer.
 
-import { isLayerColor, type CanvasLayer, type Drawing } from './canvas-layer.js';
+import { colorField, type CanvasLayer, type Drawing } from './canvas-layer.js';
 import { groupsForCopies, pruneGroups, type Group } from './canvas-groups.js';
 import {
+  choiceField,
+  readStyle,
+  refusedStyleFields,
+  storedStyle,
+  styleFieldsOf,
+  withStylePatched,
+  type PartialStyleSchema,
+  type RefusedStyleField,
+  type StyleSchema,
+} from './style-schema.js';
+import {
+  DEFAULT_TEXT_STYLE,
   TEXT_KIND,
-  isTextSize,
+  TEXT_STYLE,
   storedTextLayout,
   textDrawingOf,
   textDrawingRecord,
@@ -26,10 +38,11 @@ import { IMAGE_KIND, imageDrawingOf, imageDrawingRecord, type ImageDrawing } fro
 import {
   ARROWHEAD_REACH,
   ARROW_KIND,
+  ARROW_STYLE,
   DEFAULT_ARROW_END_HEAD,
   DEFAULT_ARROW_LINE,
   DEFAULT_ARROW_START_HEAD,
-  DEFAULT_ARROW_WIDTH,
+  DEFAULT_ARROW_STYLE,
   arrowDrawingOf,
   arrowDrawingRecord,
   arrowPointsOf,
@@ -59,15 +72,30 @@ export const DEFAULT_STROKE_WIDTH: StrokeWidth = 'medium';
 // In the scope's own units, so a stroke inside a scaled-down frame thins with everything else.
 export const STROKE_LINE_WIDTHS: Record<StrokeWidth, number> = { thin: 1.5, medium: 3, thick: 6 };
 
-export interface Stroke {
-  kind: typeof STROKE_KIND;
-  id: string;
-  graph: string | null;
+export interface StrokeStyle {
   // A colour slot or `#rrggbb`; null draws in the theme's ink.
   color: string | null;
   width: StrokeWidth;
+}
+
+export interface Stroke extends StrokeStyle {
+  kind: typeof STROKE_KIND;
+  id: string;
+  graph: string | null;
   points: DrawingPoint[];
 }
+
+export const DEFAULT_STROKE_STYLE: StrokeStyle = { color: null, width: DEFAULT_STROKE_WIDTH };
+
+export const STROKE_STYLE: StyleSchema<StrokeStyle> = {
+  color: colorField({ code: 'invalid-stroke-color', called: 'colour', drawnInstead: 'the stroke is drawn in the default ink' }),
+  width: choiceField(STROKE_WIDTHS, {
+    code: 'unknown-stroke-width',
+    called: 'width',
+    drawnInstead: 'the stroke is drawn medium',
+    choicesCalled: 'Widths',
+  }),
+};
 
 // Every drawing this editor can draw, read from the layer.
 export type CanvasDrawing = Stroke | TextDrawing | ImageDrawing | ArrowDrawing;
@@ -95,8 +123,7 @@ export function strokeOf(drawing: Drawing): Stroke | null {
     kind: STROKE_KIND,
     id: drawing.id,
     graph: drawing.graph ?? null,
-    color: isLayerColor(drawing.color) ? drawing.color : null,
-    width: isStrokeWidth(drawing.width) ? drawing.width : DEFAULT_STROKE_WIDTH,
+    ...readStyle(STROKE_STYLE, drawing, DEFAULT_STROKE_STYLE),
     points,
   };
 }
@@ -122,14 +149,10 @@ export function drawingsInScope(layer: CanvasLayer | null, scope: string | null)
     .filter((drawing): drawing is CanvasDrawing => drawing != null && drawing.graph === scope);
 }
 
-// The default width is never written, as the default node shape is not.
 export function strokeDrawing(stroke: Stroke): Drawing {
   const drawing: Drawing = { id: stroke.id, kind: STROKE_KIND };
   if (stroke.graph != null) drawing.graph = stroke.graph;
-  if (stroke.color != null) drawing.color = stroke.color;
-  if (stroke.width !== DEFAULT_STROKE_WIDTH) drawing.width = stroke.width;
-  drawing.points = stroke.points.map(storedCoordinatePair);
-  return drawing;
+  return { ...drawing, ...storedStyle(STROKE_STYLE, stroke, DEFAULT_STROKE_STYLE), points: stroke.points.map(storedCoordinatePair) };
 }
 
 function storedCoordinatePair(point: DrawingPoint): [number, number] {
@@ -275,7 +298,7 @@ function withTransformedGeometry(drawing: Drawing, transform: DrawingTransform):
 }
 
 // Everything of a drawing's look that can be chosen: the pen a drawing is made with, and what a
-// pick changes on one already made. Which of it a kind of drawing has is `DRAWING_STYLE_DEFAULTS`.
+// pick changes on one already made. Which of it a kind of drawing has is `DRAWING_LOOKS`.
 export interface DrawingStyle {
   // A colour slot or `#rrggbb`; null draws in the theme's own colour for the kind.
   color: string | null;
@@ -298,25 +321,29 @@ export const DEFAULT_DRAWING_STYLE: DrawingStyle = {
   endHead: DEFAULT_ARROW_END_HEAD,
 };
 
-// The fields of its look each kind of drawing has, each with the value it is drawn with when the
-// layer says nothing — which is never written. A stroke has no heads, a text no line at all, and
-// an image, drawn in its own pixels, nothing to choose. A kind added to `CanvasDrawing` does not
-// compile until it has a row.
-const DRAWING_STYLE_DEFAULTS: { [Kind in CanvasDrawing['kind']]: DrawingStylePatch } = {
-  [STROKE_KIND]: { color: null, width: DEFAULT_STROKE_WIDTH },
-  [TEXT_KIND]: { color: null },
-  [IMAGE_KIND]: {},
-  [ARROW_KIND]: {
-    color: null,
-    width: DEFAULT_ARROW_WIDTH,
-    line: DEFAULT_ARROW_LINE,
-    startHead: DEFAULT_ARROW_START_HEAD,
-    endHead: DEFAULT_ARROW_END_HEAD,
-  },
+// What of the look each kind of drawing has: its fields, and the value each is drawn with when
+// the layer says nothing. A stroke has no heads, a text no line at all, and an image, drawn in its
+// own pixels, nothing to choose. A kind added to `CanvasDrawing` does not compile until it has a
+// row.
+interface DrawingLook {
+  schema: PartialStyleSchema<DrawingStyle>;
+  defaults: DrawingStylePatch;
+}
+
+const DRAWING_LOOKS: { [Kind in CanvasDrawing['kind']]: DrawingLook } = {
+  [STROKE_KIND]: { schema: STROKE_STYLE, defaults: DEFAULT_STROKE_STYLE },
+  [TEXT_KIND]: { schema: TEXT_STYLE, defaults: DEFAULT_TEXT_STYLE },
+  [IMAGE_KIND]: { schema: {}, defaults: {} },
+  [ARROW_KIND]: { schema: ARROW_STYLE, defaults: DEFAULT_ARROW_STYLE },
 };
 
 export function drawingStyleFieldsOf(kind: CanvasDrawing['kind']): DrawingStyleField[] {
-  return DRAWING_STYLE_FIELDS.filter((field) => field in DRAWING_STYLE_DEFAULTS[kind]);
+  return styleFieldsOf(DRAWING_LOOKS[kind].schema);
+}
+
+// What a stored drawing of this kind says of its look that its fields cannot be.
+export function refusedDrawingStyleFields(kind: CanvasDrawing['kind'], drawing: Drawing): RefusedStyleField[] {
+  return refusedStyleFields(DRAWING_LOOKS[kind].schema, drawing);
 }
 
 export function hasDrawingColor(drawing: CanvasDrawing): boolean {
@@ -329,19 +356,10 @@ export function hasDrawingColor(drawing: CanvasDrawing): boolean {
 export function setDrawingStyle(layer: CanvasLayer, ids: ReadonlySet<string>, patch: DrawingStylePatch): void {
   layer.drawings = layer.drawings.map((drawing) => {
     const readable = hasIdIn(drawing, ids) ? drawingOf(drawing) : null;
-    return readable ? restyledDrawing(drawing, DRAWING_STYLE_DEFAULTS[readable.kind], patch) : drawing;
+    if (!readable) return drawing;
+    const { schema, defaults } = DRAWING_LOOKS[readable.kind];
+    return withStylePatched(schema, drawing, patch, defaults);
   });
-}
-
-function restyledDrawing(drawing: Drawing, defaults: DrawingStylePatch, patch: DrawingStylePatch): Drawing {
-  const restyled: Drawing = { ...drawing };
-  for (const field of DRAWING_STYLE_FIELDS) {
-    const picked = patch[field];
-    if (picked === undefined || !(field in defaults)) continue;
-    if (picked === defaults[field]) delete restyled[field];
-    else restyled[field] = picked;
-  }
-  return restyled;
 }
 
 // Rewrites a text's words and layout in place, keeping every other field it was read with.
