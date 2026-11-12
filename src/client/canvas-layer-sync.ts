@@ -107,6 +107,9 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
   // The identities each document held at its last commit (or when it began being tracked).
   // Keyed by the document object: a re-parse is a new object with a fresh baseline.
   const baselines = new WeakMap<FlowDocument, DocumentIdentities>();
+  // Layers a copy has written visuals to from inside a document's mutation, to be committed with
+  // that document so the copy and its look are one undo step.
+  const layersAwaitingACommit = new WeakSet<CanvasLayer>();
 
   const observer: FlowCommitObserver = {
     tracked(_path, doc) {
@@ -119,9 +122,13 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
       const layer = layers.layerFor(path);
       if (!before || !layer) return;
       session().trackLayerWithBaseline(path, layer);
-      followIdentityChanges(layer, before, after);
-      // Committed whether or not this commit re-keyed anything: copies made inside the same
-      // mutation put their visuals on the layer already, and this is the write that carries them.
+      const followedAnEdit = followIdentityChanges(layer, before, after);
+      // The layer is written only when this commit has something of it to carry: an entry it
+      // re-keyed, or the visuals a copy made inside the same mutation already put there. Most
+      // commits move a node or change its text and carry nothing, and a layer is serialized
+      // whole — every pasted image with it — to find out that it has not changed.
+      if (!followedAnEdit && !layersAwaitingACommit.has(layer)) return;
+      layersAwaitingACommit.delete(layer);
       const layerPath = canvasLayerPathOf(path);
       if (undoable) session().commit(layerPath);
       else session().commitWithoutUndo(layerPath);
@@ -216,6 +223,7 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
     if (!layer) return;
     session().trackLayerWithBaseline(owner.path, layer);
     applyCapturedVisuals(layer, documentIdentities(owner.doc), copies, captured);
+    layersAwaitingACommit.add(layer);
   }
 
   function captureRegionVisualsOf(owner: DocumentOwner, sources: readonly ContextBlock[]): CapturedRegionVisuals | null {
@@ -231,6 +239,7 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
     if (!layer) return;
     session().trackLayerWithBaseline(owner.path, layer);
     applyRegionVisuals(layer, copies, captured);
+    layersAwaitingACommit.add(layer);
   }
 
   function regionVisualsNamed(owner: DocumentOwner, names: readonly string[]): CanvasLayer['regions'] {

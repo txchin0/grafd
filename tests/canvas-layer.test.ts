@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   applyCapturedVisuals,
   applyRegionVisuals,
+  canvasLayerIsFromALaterFormat,
+  canvasLayerIsUnreadable,
   canvasLayerPathOf,
   captureRegionVisuals,
   captureVisuals,
@@ -132,6 +134,33 @@ describe('parse and serialize', () => {
     expect(edgeColorOf(layer, 'k')).toBeNull();
     setEdgeColor(layer, 'k', '#12ab9f');
     expect(edgeColorOf(layer, 'k')).toBe('#12ab9f');
+  });
+});
+
+describe('a layer this editor must leave alone', () => {
+  it('is one written in a later format, which may not mean what this editor would read', () => {
+    expect(canvasLayerIsFromALaterFormat('{"format":"grafd-canvas/2","nodes":{}}')).toBe(true);
+    expect(canvasLayerIsUnreadable('{"format":"grafd-canvas/2","nodes":{}}')).toBe(true);
+    expect(canvasLayerIsUnreadable('{"format":"grafd-canvas/12"}')).toBe(true);
+  });
+
+  it('is not one in this editor\'s format, in none, or in a format named some other way', () => {
+    for (const text of ['{"format":"grafd-canvas/1"}', '{"nodes":{}}', '{"format":"my own notes"}', '{"format":2}']) {
+      expect(canvasLayerIsUnreadable(text), text).toBe(false);
+    }
+  });
+
+  it('is one that is not a JSON object, but never a missing or empty file', () => {
+    expect(canvasLayerIsUnreadable('{ nope')).toBe(true);
+    expect(canvasLayerIsUnreadable('[]')).toBe(true);
+    expect(canvasLayerIsUnreadable(null)).toBe(false);
+    expect(canvasLayerIsUnreadable('  \n')).toBe(false);
+  });
+
+  it('writes its own format on what it saves', () => {
+    const layer = emptyCanvasLayer();
+    setNodeShape(layer, 'a-node', 'diamond');
+    expect(JSON.parse(serializeCanvasLayer(layer)!).format).toBe('grafd-canvas/1');
   });
 });
 

@@ -24,7 +24,12 @@ import {
 } from './flow-format.js';
 import { pruneGroups, type Group } from './canvas-groups.js';
 
-export const CANVAS_LAYER_FORMAT = 'grafd-canvas/1';
+// Counted up when a layer starts to mean something an earlier editor would misread — not when it
+// only gains a field, which an earlier editor carries through untouched.
+const CANVAS_LAYER_FORMAT_NUMBER = 1;
+const CANVAS_LAYER_FORMAT_NAME = 'grafd-canvas';
+export const CANVAS_LAYER_FORMAT = `${CANVAS_LAYER_FORMAT_NAME}/${CANVAS_LAYER_FORMAT_NUMBER}`;
+const NUMBERED_LAYER_FORMAT = new RegExp(`^${CANVAS_LAYER_FORMAT_NAME}/(\\d+)$`);
 export const CANVAS_LAYER_SUFFIX = '.canvas.json';
 
 export const NODE_SHAPES = ['rectangle', 'rounded', 'ellipse', 'diamond', 'hexagon', 'parallelogram', 'cylinder'] as const;
@@ -146,7 +151,19 @@ function isEntryListKey(key: string): key is EntryListKey {
 // be treated as an empty layer by anything that writes: the next edit would replace the file
 // with that one edit, discarding everything a hand fix of the JSON would have recovered.
 export function canvasLayerIsUnreadable(text: string | null | undefined): boolean {
-  return text != null && text.trim() !== '' && parseJsonObject(text) == null;
+  if (text == null || text.trim() === '') return false;
+  return parseJsonObject(text) == null || canvasLayerIsFromALaterFormat(text);
+}
+
+// A layer written by a later editor in a format this one does not know. What it holds may not
+// mean what this editor would take it to, and saving it would stamp it with this editor's own
+// format, so it is left alone exactly as a file that cannot be read is. A layer that names no
+// format, or names one in some other way, is read as this editor's: a hand-written file says
+// what it likes there.
+export function canvasLayerIsFromALaterFormat(text: string | null | undefined): boolean {
+  const format = parseJsonObject(text)?.format;
+  const formatNumber = typeof format === 'string' ? NUMBERED_LAYER_FORMAT.exec(format)?.[1] : undefined;
+  return formatNumber != null && Number(formatNumber) > CANVAS_LAYER_FORMAT_NUMBER;
 }
 
 export function parseJsonObject(text: string | null | undefined): Record<string, unknown> | null {

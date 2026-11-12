@@ -67,7 +67,10 @@ may not. Never add style properties to the .flow grammar; new visual features ex
 Backends move and delete a layer with its .flow (`companionLayerOf` is the one rule; a failed
 layer move never fails the .flow's rename), never list it, and report its removal through
 `WorkspaceDelegate.fileDeleted`. A layer that exists but cannot be read is never treated as
-absent: the editor draws defaults and refuses visual edits rather than overwrite it.
+absent: the editor draws defaults and refuses visual edits rather than overwrite it. A layer
+written in a later `grafd-canvas/<n>` than this version's is left alone the same way
+(`canvasLayerIsFromALaterFormat`) — the number goes up only when a layer starts to mean something
+an earlier editor would misread, never for a new field, which is carried through.
 
 Everything else follows the spec. `src/shared/flow-format.ts` is the single
 parser/serializer, used by both the server and the browser, and defines the shared domain
@@ -357,6 +360,8 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   expansion layer's documents; an external document is published only once its layer loaded),
   and the commit observer that keeps them in step: each flow commit compares the document's
   identities with those at its previous commit and moves or drops the entries an edit re-keyed.
+  A commit writes the layer only when it has something of it to carry — an entry it re-keyed, or
+  a copy's visuals — since a layer is serialized whole, images and all, just to be compared.
   Mutations edit node and edge objects in place, so no mutation site re-keys by hand; copies
   (duplicate, paste, extraction to a file) carry visuals explicitly by position. The sync is
   also main.ts's one door to the layers: shape/colour reads and edits, and watcher pushes. The

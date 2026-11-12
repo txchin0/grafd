@@ -4,6 +4,8 @@
 // exists are reported as info, since any edit to the .flow made outside the editor leaves some behind.
 
 import {
+  CANVAS_LAYER_FORMAT,
+  canvasLayerIsFromALaterFormat,
   documentIdentities,
   isLayerColor,
   isNodeShape,
@@ -57,6 +59,9 @@ const ARROWHEAD_DESCRIPTIONS: Record<Arrowhead, string> = {
 export function lintCanvasLayer(layerText: string, flowText: string | null): Diagnostic[] {
   if (!parseJsonObject(layerText)) {
     return [warning('canvas-layer-unreadable', FIRST_LINE, 'The canvas layer is not a JSON object, so the editor ignores it and draws every node and edge in its default look.')];
+  }
+  if (canvasLayerIsFromALaterFormat(layerText)) {
+    return [warning('canvas-layer-later-format', FIRST_LINE, `This canvas layer was written in a later format than ${CANVAS_LAYER_FORMAT}, the one this version reads, so the editor draws every node and edge in its default look and leaves the file as it is. Update grafd to read it.`)];
   }
   const diagnostics: Diagnostic[] = [];
   if (flowText == null) {
