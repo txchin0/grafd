@@ -26,6 +26,10 @@ import { IMAGE_KIND, imageDrawingOf, imageDrawingRecord, type ImageDrawing } fro
 import {
   ARROWHEAD_REACH,
   ARROW_KIND,
+  DEFAULT_ARROW_END_HEAD,
+  DEFAULT_ARROW_LINE,
+  DEFAULT_ARROW_START_HEAD,
+  DEFAULT_ARROW_WIDTH,
   arrowDrawingOf,
   arrowDrawingRecord,
   arrowPointsOf,
@@ -33,7 +37,7 @@ import {
   withArrowEnd,
   type ArrowDrawing,
 } from './canvas-arrow.js';
-import type { EdgeEnd } from './canvas-edge-style.js';
+import type { Arrowhead, EdgeEnd, LineStyle } from './canvas-edge-style.js';
 import {
   applyDrawingTransform,
   isFiniteNumber,
@@ -270,27 +274,74 @@ function withTransformedGeometry(drawing: Drawing, transform: DrawingTransform):
   }
 }
 
-// An image is drawn in its own pixels, so it has no colour to change.
-export function hasDrawingColor(drawing: CanvasDrawing): boolean {
-  switch (drawing.kind) {
-    case STROKE_KIND:
-    case TEXT_KIND:
-    case ARROW_KIND: return true;
-    case IMAGE_KIND: return false;
-    default: return unknownDrawingKind(drawing);
-  }
+// Everything of a drawing's look that can be chosen: the pen a drawing is made with, and what a
+// pick changes on one already made. Which of it a kind of drawing has is `DRAWING_STYLE_DEFAULTS`.
+export interface DrawingStyle {
+  // A colour slot or `#rrggbb`; null draws in the theme's own colour for the kind.
+  color: string | null;
+  width: StrokeWidth;
+  line: LineStyle;
+  startHead: Arrowhead;
+  endHead: Arrowhead;
 }
 
-export function setDrawingColor(layer: CanvasLayer, ids: ReadonlySet<string>, color: string | null): void {
+export type DrawingStyleField = keyof DrawingStyle;
+export type DrawingStylePatch = Partial<DrawingStyle>;
+
+export const DRAWING_STYLE_FIELDS = ['color', 'width', 'line', 'startHead', 'endHead'] as const satisfies readonly DrawingStyleField[];
+
+export const DEFAULT_DRAWING_STYLE: DrawingStyle = {
+  color: null,
+  width: DEFAULT_STROKE_WIDTH,
+  line: DEFAULT_ARROW_LINE,
+  startHead: DEFAULT_ARROW_START_HEAD,
+  endHead: DEFAULT_ARROW_END_HEAD,
+};
+
+// The fields of its look each kind of drawing has, each with the value it is drawn with when the
+// layer says nothing — which is never written. A stroke has no heads, a text no line at all, and
+// an image, drawn in its own pixels, nothing to choose. A kind added to `CanvasDrawing` does not
+// compile until it has a row.
+const DRAWING_STYLE_DEFAULTS: { [Kind in CanvasDrawing['kind']]: DrawingStylePatch } = {
+  [STROKE_KIND]: { color: null, width: DEFAULT_STROKE_WIDTH },
+  [TEXT_KIND]: { color: null },
+  [IMAGE_KIND]: {},
+  [ARROW_KIND]: {
+    color: null,
+    width: DEFAULT_ARROW_WIDTH,
+    line: DEFAULT_ARROW_LINE,
+    startHead: DEFAULT_ARROW_START_HEAD,
+    endHead: DEFAULT_ARROW_END_HEAD,
+  },
+};
+
+export function drawingStyleFieldsOf(kind: CanvasDrawing['kind']): DrawingStyleField[] {
+  return DRAWING_STYLE_FIELDS.filter((field) => field in DRAWING_STYLE_DEFAULTS[kind]);
+}
+
+export function hasDrawingColor(drawing: CanvasDrawing): boolean {
+  return drawingStyleFieldsOf(drawing.kind).includes('color');
+}
+
+// Changes the look of the drawings with these ids: each takes the fields of the patch its kind
+// has and is untouched by the rest, so one pick restyles a mixed selection as far as it applies.
+// A drawing this editor cannot read is left exactly as it is.
+export function setDrawingStyle(layer: CanvasLayer, ids: ReadonlySet<string>, patch: DrawingStylePatch): void {
   layer.drawings = layer.drawings.map((drawing) => {
-    if (!hasIdIn(drawing, ids)) return drawing;
-    const readable = drawingOf(drawing);
-    if (readable && !hasDrawingColor(readable)) return drawing;
-    const recolored = { ...drawing };
-    if (color == null) delete recolored.color;
-    else recolored.color = color;
-    return recolored;
+    const readable = hasIdIn(drawing, ids) ? drawingOf(drawing) : null;
+    return readable ? restyledDrawing(drawing, DRAWING_STYLE_DEFAULTS[readable.kind], patch) : drawing;
   });
+}
+
+function restyledDrawing(drawing: Drawing, defaults: DrawingStylePatch, patch: DrawingStylePatch): Drawing {
+  const restyled: Drawing = { ...drawing };
+  for (const field of DRAWING_STYLE_FIELDS) {
+    const picked = patch[field];
+    if (picked === undefined || !(field in defaults)) continue;
+    if (picked === defaults[field]) delete restyled[field];
+    else restyled[field] = picked;
+  }
+  return restyled;
 }
 
 // Rewrites a text's words and layout in place, keeping every other field it was read with.

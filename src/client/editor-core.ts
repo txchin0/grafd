@@ -75,12 +75,11 @@ import {
   type NodeShape,
   type NodeTextSize,
 } from '../shared/canvas-layer.js';
-import { drawingsForExtractedDocument } from '../shared/canvas-drawings.js';
+import { drawingsForExtractedDocument, type CanvasDrawing, type DrawingStylePatch } from '../shared/canvas-drawings.js';
 import { CanvasLayerStore } from './canvas-layer-store.js';
 import { createCanvasLayerSync } from './canvas-layer-sync.js';
 import { angleFieldOf, type EdgeEnd, type EdgeStyle, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
 import type { RegionStyle, RegionStylePatch } from '../shared/canvas-region-style.js';
-import { DEFAULT_ARROW_END_HEAD, DEFAULT_ARROW_LINE, DEFAULT_ARROW_START_HEAD } from '../shared/canvas-arrow.js';
 import { detachedArrowStyle } from './canvas/edge-end-gesture.js';
 import { dressModel } from './model-visuals.js';
 import type { Workspace, WorkspaceDelegate } from './workspace.js';
@@ -1673,8 +1672,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     detachEdge: (edge, points, frameHost) => detachEdgeToArrow(edge, points, frameHost),
     createArrow: (points, frameHost, style) => {
       if (!openFlow) return;
-      const arrowStyle = { ...style, line: DEFAULT_ARROW_LINE, startHead: DEFAULT_ARROW_START_HEAD, endHead: DEFAULT_ARROW_END_HEAD };
-      drawingOps.createArrow({ points, frameHost, style: arrowStyle });
+      drawingOps.createArrow({ points, frameHost, style });
     },
     moveArrowEnd: (drawing, end, point) => drawingOps.moveArrowEnd(drawing, end, point),
     editNodeTitle: (node) => editors.openTitleEditor(node),
@@ -1880,6 +1878,23 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
 
   function hasCopyableSelection(): boolean {
     return selectionIsCopyable(view.selected);
+  }
+
+  // The selected drawings as they are drawn, for whatever asks how the selection looks.
+  function selectedCanvasDrawings(): CanvasDrawing[] {
+    return view.selected.drawings().flatMap(({ model, id }) => {
+      const drawing = model.visuals?.drawings().find((candidate) => candidate.id === id);
+      return drawing ? [drawing] : [];
+    });
+  }
+
+  // A pick from the pen's style rows. It sets the pen, and restyles the selected drawings with it
+  // — each as far as its kind has the field picked — unless the pen or the arrow tool is in hand,
+  // when the drawings still selected from before are not what the pick is for.
+  function pickDrawingStyle(patch: DrawingStylePatch): void {
+    view.drawStyle = { ...view.drawStyle, ...patch };
+    const selected = view.selected.drawings();
+    if (selected.length > 0 && !view.drawsOverEverything()) drawingOps.restyleDrawings(selected, patch);
   }
 
   function groupSelectedDrawings(): void {
@@ -2179,6 +2194,8 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     pasteTargetAt,
     groupSelectedDrawings,
     ungroupSelectedDrawings,
+    selectedCanvasDrawings,
+    pickDrawingStyle,
     commitText,
     runCommand,
     pasteImage,

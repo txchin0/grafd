@@ -370,10 +370,17 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
 - `src/client/model-visuals.ts` — dresses a `FlowModel` in its layer (`model.visuals`: shape
   per node, colour per edge) for painting and edge layout.
 - `src/client/visual-pickers.ts` — the shape buttons and colour swatches in the node and edge
-  editors, and the draw tool's colour and width.
+  editors, and the rows of the pen's style.
+- `src/client/draw-style-panel.ts` — what the pen's style rows offer and show, apart from the page:
+  the fields of what the tool in hand draws and of the drawings a pick would restyle, and each
+  row's chosen value. Which fields a kind of drawing has is `DRAWING_STYLE_DEFAULTS` in
+  canvas-drawings.ts (a stroke: colour and width; text: colour; an arrow: those and its line and
+  heads; an image: none), which is also what `setDrawingStyle` restyles by, so one pick restyles a
+  mixed selection as far as it applies. A pick is `pickDrawingStyle` on the editor core: it sets
+  the pen and restyles the selected drawings, unless the pen or the arrow tool is in hand.
 - `src/client/drawing-ops.ts` — what the draw and text tools write: a stroke or text lands in the
   layer of the file that owns the graph it was made in (an unfolded frame's subgraph, whichever
-  file that is), a text rewritten keeps where it starts and its size, and moves, recolours and
+  file that is), a text rewritten keeps where it starts and its size, and moves, restyles and
   deletes join whatever action is open.
 - `src/client/clipboard.ts` / `paste-transplant.ts` — copy, cut, paste and duplicate. A copy is
   detached and grouped by the graph it came from; a paste goes into whichever graph is under the

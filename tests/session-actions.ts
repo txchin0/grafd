@@ -16,7 +16,16 @@ import { rectContains, type Point } from '../src/client/geometry.js';
 import type { MenuItem } from '../src/client/context-menu.js';
 import { nodeBadges } from '../src/client/canvas/node-badges.js';
 import { EDITOR_COMMANDS, type EditorCommand } from '../src/client/editor-commands.js';
-import { STROKE_KIND, type Stroke } from '../src/shared/canvas-drawings.js';
+import {
+  DEFAULT_DRAWING_STYLE,
+  STROKE_KIND,
+  STROKE_WIDTHS,
+  drawingStyleFieldsOf,
+  type CanvasDrawing,
+  type DrawingStyle,
+  type DrawingStylePatch,
+  type Stroke,
+} from '../src/shared/canvas-drawings.js';
 import { TEXT_KIND, type TextDrawing } from '../src/shared/canvas-text.js';
 import { IMAGE_KIND, type ImageDrawing } from '../src/shared/canvas-image.js';
 import type { PreparedImage } from '../src/client/pasted-image.js';
@@ -143,6 +152,16 @@ export const EDGE_STYLE_PATCHES: readonly EdgeStylePatch[] = [
   { startAngle: null, endAngle: null },
 ];
 
+// One pick from each of the pen's style rows: a colour, a width, and for an arrow its line and the
+// head at each end.
+export const DRAWING_STYLE_PATCHES: readonly DrawingStylePatch[] = [
+  ...COLOR_CHOICES.map((color) => ({ color })),
+  ...STROKE_WIDTHS.map((width) => ({ width })),
+  ...LINE_STYLES.map((line) => ({ line })),
+  ...ARROWHEADS.map((startHead) => ({ startHead })),
+  ...ARROWHEADS.map((endHead) => ({ endHead })),
+];
+
 // One pick from each row of the region editor.
 export const REGION_STYLE_PATCHES: readonly RegionStylePatch[] = [
   ...COLOR_CHOICES.map((color) => ({ color })),
@@ -179,8 +198,8 @@ export type SessionAction =
   | { type: 'style-node'; target: TargetPick; edit: number }
   | { type: 'style-edge'; edge: number; edit: number }
   | { type: 'style-region'; region: number; edit: number }
-  // A swatch picked while drawings are selected, which recolours them.
-  | { type: 'recolor-drawings'; color: number }
+  // A pick from the pen's style rows, which sets the pen and restyles the drawings selected.
+  | { type: 'restyle-drawings'; edit: number }
   // Typed into the edge editor's label box.
   | { type: 'relabel-edge'; edge: number; label: number }
   | { type: 'command'; command: Command };
@@ -189,7 +208,7 @@ export const STYLE_ACTIONS: ReadonlySet<SessionAction['type']> = new Set<Session
   'style-node',
   'style-edge',
   'style-region',
-  'recolor-drawings',
+  'restyle-drawings',
 ]);
 
 // An edge as the files name it: the file declaring it, its source node's id, and its place among
@@ -293,7 +312,7 @@ export const sessionAction: fc.Arbitrary<SessionAction> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ type: fc.constant('style-node' as const), target: targetPick, edit: fc.nat(NODE_STYLE_EDITS.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('style-edge' as const), edge: fc.nat(MAX_PICK_INDEX), edit: fc.nat(EDGE_STYLE_PATCHES.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('style-region' as const), region: fc.nat(MAX_PICK_INDEX), edit: fc.nat(REGION_STYLE_PATCHES.length - 1) }) },
-  { weight: 1, arbitrary: fc.record({ type: fc.constant('recolor-drawings' as const), color: fc.nat(COLOR_CHOICES.length - 1) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('restyle-drawings' as const), edit: fc.nat(DRAWING_STYLE_PATCHES.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('relabel-edge' as const), edge: fc.nat(MAX_PICK_INDEX), label: fc.nat(TYPED_LABELS.length - 1) }) },
   { weight: 3, arbitrary: fc.record({ type: fc.constant('command' as const), command: fc.constantFrom(...COMMANDS) }) },
 );
@@ -438,6 +457,12 @@ function addressOfEdge(editor: HeadlessEditor, edge: ModelEdge): EdgeAddress | n
 
 function itemAt<T>(items: readonly T[], index: number): T | null {
   return items.length === 0 ? null : items[index % items.length];
+}
+
+// Whether a drawing is drawn as a pick asked, in every field of the pick its kind has.
+function drawingShowsPatch(drawing: CanvasDrawing, patch: DrawingStylePatch): boolean {
+  const look = drawing as Partial<DrawingStyle>;
+  return drawingStyleFieldsOf(drawing.kind).every((field) => patch[field] === undefined || look[field] === patch[field]);
 }
 
 // Whether a look reads as a patch asked: every field the patch names at the value picked, or back
@@ -650,12 +675,15 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       trace.styleTook = showsPatch(core.regionStyleOf(region), defaultRegionStyle(), patch);
       return trace;
     }
-    case 'recolor-drawings': {
+    case 'restyle-drawings': {
       const { core } = editor;
-      const selected = core.view.selected.drawings();
-      if (selected.length === 0) return trace;
-      core.drawingOps.recolorDrawings(selected, COLOR_CHOICES[action.color]);
+      const patch = DRAWING_STYLE_PATCHES[action.edit];
+      const restylesSelection = !core.view.drawsOverEverything() && core.view.selected.countOf('drawing') > 0;
+      core.pickDrawingStyle(patch);
       await editor.settle();
+      const tookOnThePen = showsPatch(core.view.drawStyle, DEFAULT_DRAWING_STYLE, patch);
+      const tookOnTheSelection = !restylesSelection || core.selectedCanvasDrawings().every((drawing) => drawingShowsPatch(drawing, patch));
+      trace.styleTook = tookOnThePen && tookOnTheSelection;
       return trace;
     }
     case 'relabel-edge': {

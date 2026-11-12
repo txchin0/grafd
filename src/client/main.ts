@@ -14,8 +14,9 @@ import { quoteDescription, readDescription } from '../shared/flow-format.js';
 import * as FlowDoc from './flow-doc.js';
 import type { DrawStyle, Tool } from './canvas/canvas-view.js';
 import type { Point } from './geometry.js';
-import { hasDrawingColor } from '../shared/canvas-drawings.js';
-import { createColorSwatches, createStrokeWidthPicker } from './visual-pickers.js';
+import type { DrawingStylePatch } from '../shared/canvas-drawings.js';
+import { createArrowheadPicker, createColorSwatches, createLineStylePicker, createStrokeWidthPicker } from './visual-pickers.js';
+import { styleFieldsOffered, styleShown } from './draw-style-panel.js';
 import { createContextMenu, type MenuItem } from './context-menu.js';
 import type { Modal } from './modal.js';
 import { createPreferencesDialog } from './preferences-dialog.js';
@@ -72,6 +73,10 @@ const elements = {
   drawStyle: elementById<HTMLDivElement>('draw-style'),
   drawColor: elementById<HTMLDivElement>('draw-color'),
   drawWidth: elementById<HTMLDivElement>('draw-width'),
+  drawArrowStyle: elementById<HTMLDivElement>('draw-arrow-style'),
+  drawLine: elementById<HTMLDivElement>('draw-line'),
+  drawStartHead: elementById<HTMLDivElement>('draw-start-head'),
+  drawEndHead: elementById<HTMLDivElement>('draw-end-head'),
   zoomIn: elementById<HTMLButtonElement>('zoom-in-button'),
   zoomOut: elementById<HTMLButtonElement>('zoom-out-button'),
   zoomLevel: elementById<HTMLButtonElement>('zoom-level-button'),
@@ -130,7 +135,7 @@ const core = createEditorCore({
     workspaceEmpty: () => showEmptyWorkspace(),
     canvasRendered: () => {
       editors.reposition();
-      showDrawStyleWhenRelevant();
+      refreshDrawStylePanel();
       elements.zoomLevel.textContent = `${Math.round(view.view.scale * 100)}%`;
     },
     applyWorkspaceDisplay: () => applyWorkspaceDisplay(),
@@ -279,7 +284,8 @@ function applyPreferences(preferences: Preferences): void {
   view.doubleClickOpensSubgraph = preferences.openSubgraphOnDoubleClick;
   applyTheme(preferences.theme);
   applySidebarVisibility(preferences.sidebarCollapsed);
-  setDrawStyle({ color: preferences.drawColor, width: preferences.drawWidth });
+  view.drawStyle = penFrom(preferences);
+  refreshDrawStylePanel();
   view.requestRender();
 }
 
@@ -331,48 +337,75 @@ function setTool(tool: Tool): void {
   elements.toolDrawButton.classList.toggle('active', tool === 'draw');
   elements.toolTextButton.classList.toggle('active', tool === 'text');
   elements.toolArrowButton.classList.toggle('active', tool === 'arrow');
-  showDrawStyleWhenRelevant();
+  refreshDrawStylePanel();
 }
 
-// The pen's colour and width show while drawing, writing or drawing arrows (an arrow is inked with
-// the pen), and while drawings are selected — a
-// swatch picked outside the draw tool then recolours them as well. With the pen in hand it only
-// sets the pen: drawings still selected from before are not what the user is choosing a colour
-// for. Text has a colour but no line, so the width row stays out of the text tool's way, and an
-// image has neither, so a selection of images alone shows no pen at all.
-function showDrawStyleWhenRelevant(): void {
-  const relevant = isInkingTool(currentTool) || currentTool === 'text' || anySelectedDrawingHasColor();
-  if (elements.drawStyle.hidden === relevant) elements.drawStyle.hidden = !relevant;
-  const widthRelevant = currentTool !== 'text';
-  if (elements.drawWidth.hidden === widthRelevant) elements.drawWidth.hidden = !widthRelevant;
+// The pen's style rows show whatever there is something to choose for (draw-style-panel.ts): the
+// fields of what the tool in hand draws, and those of the drawings a pick would restyle. A pick
+// sets the pen, and restyles those drawings with it. An arrow's line and heads hang in a strip of
+// their own, and a selection of images alone, which have nothing to choose, shows no rows at all.
+function refreshDrawStylePanel(): void {
+  const selected = core.selectedCanvasDrawings();
+  const offered = styleFieldsOffered(currentTool, selected);
+  showOnlyWhen(elements.drawStyle, offered.size > 0);
+  showOnlyWhen(elements.drawColor, offered.has('color'));
+  showOnlyWhen(elements.drawWidth, offered.has('width'));
+  showOnlyWhen(elements.drawArrowStyle, offered.has('line'));
+  fillDrawStyleRows(styleShown(view.drawStyle, currentTool, selected));
 }
 
-function isInkingTool(tool: Tool): boolean {
-  return tool === 'draw' || tool === 'arrow';
+function showOnlyWhen(element: HTMLElement, shown: boolean): void {
+  if (element.hidden === shown) element.hidden = !shown;
 }
 
-function anySelectedDrawingHasColor(): boolean {
-  return view.selected.drawings().some(({ model, id }) => {
-    const drawing = model.visuals?.drawings().find((candidate) => candidate.id === id);
-    return drawing != null && hasDrawingColor(drawing);
-  });
-}
+const drawColorPicker = createColorSwatches(elements.drawColor, (color) => pickDrawStyle({ color }));
+const drawWidthPicker = createStrokeWidthPicker(elements.drawWidth, (width) => pickDrawStyle({ width }));
+const drawLinePicker = createLineStylePicker(elements.drawLine, (line) => pickDrawStyle({ line }));
+const drawStartHeadPicker = createArrowheadPicker(elements.drawStartHead, 'start', (startHead) => pickDrawStyle({ startHead }));
+const drawEndHeadPicker = createArrowheadPicker(elements.drawEndHead, 'end', (endHead) => pickDrawStyle({ endHead }));
 
-const drawColorPicker = createColorSwatches(elements.drawColor, (color) => {
-  const selected = view.selected.drawings();
-  if (selected.length > 0 && !isInkingTool(currentTool)) core.drawingOps.recolorDrawings(selected, color);
-  setDrawStyle({ ...view.drawStyle, color });
-});
-const drawWidthPicker = createStrokeWidthPicker(elements.drawWidth, (width) => setDrawStyle({ ...view.drawStyle, width }));
+// The rows are refilled on every render, so they are left alone while they already say this.
+let drawStyleRowsShow = '';
 
-function setDrawStyle(style: DrawStyle): void {
-  view.drawStyle = style;
+function fillDrawStyleRows(style: DrawStyle): void {
+  const shown = JSON.stringify(style);
+  if (shown === drawStyleRowsShow) return;
+  drawStyleRowsShow = shown;
   drawColorPicker.fill(style.color);
   drawWidthPicker.fill(style.width);
-  if (style.color === currentPreferences.drawColor && style.width === currentPreferences.drawWidth) return;
-  const preferences = { ...currentPreferences, drawColor: style.color, drawWidth: style.width };
+  drawLinePicker.fill(style.line);
+  drawStartHeadPicker.fill(style.startHead);
+  drawEndHeadPicker.fill(style.endHead);
+}
+
+function pickDrawStyle(patch: DrawingStylePatch): void {
+  core.pickDrawingStyle(patch);
+  rememberPen(view.drawStyle);
+  refreshDrawStylePanel();
+}
+
+function rememberPen(pen: DrawStyle): void {
+  const preferences: Preferences = {
+    ...currentPreferences,
+    drawColor: pen.color,
+    drawWidth: pen.width,
+    drawLine: pen.line,
+    drawStartHead: pen.startHead,
+    drawEndHead: pen.endHead,
+  };
+  if (JSON.stringify(preferences) === JSON.stringify(currentPreferences)) return;
   savePreferences(preferences);
   currentPreferences = preferences;
+}
+
+function penFrom(preferences: Preferences): DrawStyle {
+  return {
+    color: preferences.drawColor,
+    width: preferences.drawWidth,
+    line: preferences.drawLine,
+    startHead: preferences.drawStartHead,
+    endHead: preferences.drawEndHead,
+  };
 }
 
 function wireViewControls(): void {

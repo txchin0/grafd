@@ -5,7 +5,7 @@ import {
   drawingsInScope,
   drawingsToCopy,
   pasteDrawings,
-  setDrawingColor,
+  setDrawingStyle,
   setTextDrawing,
   transformDrawings,
 } from '../src/shared/canvas-drawings.js';
@@ -83,7 +83,7 @@ describe('text edits', () => {
     addTextDrawing(layer, text('t'));
     layer.drawings = [...layer.drawings, { id: 's', kind: 'stroke', points: [[0, 0], [10, 0]] }];
     groupDrawings(layer, new Set(['t', 's']));
-    setDrawingColor(layer, new Set(['t']), 'red');
+    setDrawingStyle(layer, new Set(['t']), { color: 'red' });
     expect(layer.drawings[0].color).toBe('red');
 
     const pastedIds = pasteDrawings(layer, drawingsToCopy(layer, new Set(['t', 's'])), 'Steps', { x: 100, y: 0 });

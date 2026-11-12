@@ -16,13 +16,13 @@ import rough from 'roughjs';
 import type { ContextBlock, FlowDocument, FlowNode, Rect } from '../../shared/flow-format.js';
 import { DEFAULT_ROUGHNESS } from '../../shared/manifest.js';
 import {
-  DEFAULT_STROKE_WIDTH,
+  DEFAULT_DRAWING_STYLE,
   STROKE_LINE_WIDTHS,
   drawingBounds,
   drawingGeometryBox,
   transformedDrawing,
   type CanvasDrawing,
-  type StrokeWidth,
+  type DrawingStyle,
 } from '../../shared/canvas-drawings.js';
 import {
   IDENTITY_TRANSFORM,
@@ -81,7 +81,7 @@ import {
   type ArrowEndGesture,
   type ArrowGesture,
 } from './arrow-gesture.js';
-import { ARROW_KIND, DEFAULT_ARROW_END_HEAD, DEFAULT_ARROW_LINE, DEFAULT_ARROW_START_HEAD, withArrowEnd, type ArrowDrawing } from '../../shared/canvas-arrow.js';
+import { ARROW_KIND, withArrowEnd, type ArrowDrawing } from '../../shared/canvas-arrow.js';
 import {
   beginEdgeBend,
   bendOverridesOf,
@@ -192,11 +192,8 @@ export { childViewLinkedTo, interpolateView, parentViewLinkedTo } from './camera
 
 export type Tool = 'select' | 'node' | 'context' | 'draw' | 'text' | 'arrow';
 
-// What the pen draws with: a colour slot or `#rrggbb` (null for the theme's ink) and a width.
-export interface DrawStyle {
-  color: string | null;
-  width: StrokeWidth;
-}
+// What the pen draws with. A stroke takes its colour and width; an arrow takes all of it.
+export type DrawStyle = DrawingStyle;
 
 // The drawings on screen as the view lays them out: a model, where it sits in the world, and the
 // frame host it is unfolded under (null for the top-level graph).
@@ -696,7 +693,7 @@ export class CanvasView {
   // Drawings to select once laid out: written by an edit whose models are rebuilt before the next
   // render. Tried once, at that render.
   private drawingsToHold: StoredDrawing[] = [];
-  drawStyle: DrawStyle = { color: null, width: DEFAULT_STROKE_WIDTH };
+  drawStyle: DrawStyle = { ...DEFAULT_DRAWING_STYLE };
   readonly expansionLayer: ExpansionLayer;
   gridIsVisible = true;
   // How many levels the open graph sits below the top of the dive trail; the grid resolves
@@ -3039,14 +3036,7 @@ export class CanvasView {
       this.drawEdgeInFlight(gesture.fromNode, transformPoint(gesture.end, gesture.transform), gesture.edgeTarget, painter);
       return;
     }
-    this.drawArrowPreview(painter, gesture.transform, {
-      color: this.drawStyle.color,
-      width: this.drawStyle.width,
-      line: DEFAULT_ARROW_LINE,
-      startHead: DEFAULT_ARROW_START_HEAD,
-      endHead: DEFAULT_ARROW_END_HEAD,
-      points: [gesture.start, gesture.end],
-    });
+    this.drawArrowPreview(painter, gesture.transform, { ...this.drawStyle, points: [gesture.start, gesture.end] });
   }
 
   // The free arrow an edge pulled off its node would become, drawn where the edge was.
@@ -3293,7 +3283,7 @@ export class CanvasView {
     return resizable.members.length > 1 ? handleFrameAround(bounds, GROUP_OUTLINE_INFLATE) : this.selectionOutlineAround(bounds);
   }
   // The pen and the arrow tool lay ink over whatever is under them, so neither grabs anything.
-  private drawsOverEverything(): boolean {
+  drawsOverEverything(): boolean {
     return this.tool === 'draw' || this.tool === 'arrow';
   }
 

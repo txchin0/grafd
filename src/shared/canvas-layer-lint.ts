@@ -36,7 +36,7 @@ import {
   isArrowWidth,
 } from './canvas-arrow.js';
 import { REGION_FILL_PATTERNS, isRegionFillPattern } from './canvas-region-style.js';
-import { STROKE_KIND, STROKE_WIDTHS, isStrokeWidth, strokePointsOf } from './canvas-drawings.js';
+import { STROKE_KIND, STROKE_WIDTHS, isStrokeWidth, strokePointsOf, type CanvasDrawing } from './canvas-drawings.js';
 import { TEXT_KIND, isDrawableText, isTextSize } from './canvas-text.js';
 import { IMAGE_KIND, isImageSource } from './canvas-image.js';
 import { drawingBoxOf } from './drawing-geometry.js';
@@ -154,12 +154,28 @@ function drawingDiagnostics(layerText: string, flow: FlowDocument | null): Diagn
       if (seenIds.has(entry.id)) diagnostics.push(warning('duplicate-drawing-id', line, `Another drawing already has id ${entry.id}; editing one of them edits both.`));
       seenIds.add(entry.id);
     }
-    if (entry.kind === STROKE_KIND) diagnostics.push(...strokeDiagnostics(entry, line, blockNames));
-    if (entry.kind === TEXT_KIND) diagnostics.push(...textDiagnostics(entry, line, blockNames));
-    if (entry.kind === IMAGE_KIND) diagnostics.push(...imageDiagnostics(entry, line, blockNames));
-    if (entry.kind === ARROW_KIND) diagnostics.push(...arrowDiagnostics(entry, line, blockNames));
+    const lintOfItsKind = drawingKindLintFor(entry.kind);
+    if (lintOfItsKind) diagnostics.push(...lintOfItsKind(entry, line, blockNames));
   });
   return diagnostics;
+}
+
+type DrawingKindLint = (drawing: Record<string, unknown>, line: number, blockNames: Set<string> | null) => Diagnostic[];
+
+// What each kind of drawing this editor draws is checked for. A kind added to `CanvasDrawing` does
+// not compile until it has a check here.
+const DRAWING_KIND_LINTS: { [Kind in CanvasDrawing['kind']]: DrawingKindLint } = {
+  [STROKE_KIND]: strokeDiagnostics,
+  [TEXT_KIND]: textDiagnostics,
+  [IMAGE_KIND]: imageDiagnostics,
+  [ARROW_KIND]: arrowDiagnostics,
+};
+
+// Null for a kind this editor does not draw: a later editor wrote it, and it is carried through as
+// it is, so there is nothing here to say about it.
+function drawingKindLintFor(kind: unknown): DrawingKindLint | null {
+  if (typeof kind !== 'string' || !Object.hasOwn(DRAWING_KIND_LINTS, kind)) return null;
+  return DRAWING_KIND_LINTS[kind as CanvasDrawing['kind']];
 }
 
 // A group names its members by id, so it is checked against the drawings the layer holds.

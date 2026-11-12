@@ -15,7 +15,9 @@ import { createHeadlessEditor, disposeHeadlessEditor, type HeadlessEditor } from
 import { SESSION_FLOW_PATH, sessionWorkspaceFiles } from './session-fixtures.js';
 import { defaultEdgeStyle } from '../src/shared/canvas-edge-style.js';
 import { defaultRegionStyle } from '../src/shared/canvas-region-style.js';
+import { DRAWING_STYLE_FIELDS } from '../src/shared/canvas-drawings.js';
 import {
+  DRAWING_STYLE_PATCHES,
   EDGE_STYLE_PATCHES,
   REGION_STYLE_PATCHES,
   gesturesIn,
@@ -349,9 +351,10 @@ describe('the session targets', () => {
 });
 
 describe('the session style picks', () => {
-  // A session sets only the fields these lists name, so a field added to an edge's or a region's
-  // look is one no session styles — and this fails — until a pick for it is listed.
-  it('reach every field of an edge\'s and a region\'s look', () => {
+  // A session sets only the fields these lists name, so a field added to an edge's, a region's or a
+  // drawing's look is one no session styles — and this fails — until a pick for it is listed.
+  it('reach every field of an edge\'s, a region\'s and a drawing\'s look', () => {
+    expect(fieldsNamedBy(DRAWING_STYLE_PATCHES)).toEqual([...DRAWING_STYLE_FIELDS].sort());
     expect(fieldsNamedBy(EDGE_STYLE_PATCHES)).toEqual(Object.keys(defaultEdgeStyle('flow')).sort());
     expect(fieldsNamedBy(REGION_STYLE_PATCHES)).toEqual(Object.keys(defaultRegionStyle()).sort());
   });

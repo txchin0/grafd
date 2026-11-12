@@ -648,8 +648,24 @@ html, body {
 .swatch.chosen { background: transparent; border-width: 2px; }
 
 /* The draw tool's pen: its colour and width, shown while drawing or while strokes are selected. */
-#draw-style { display: flex; gap: 8px; align-items: center; }
+#draw-style { position: relative; display: flex; gap: 8px; align-items: center; }
 #draw-style[hidden] { display: none; }
+/* An arrow has a line and two heads to choose as well, too many rows for the bar: they hang in a
+   strip of their own just under it, only while an arrow is being drawn or is selected. */
+#draw-arrow-style {
+  position: absolute;
+  top: calc(100% + 14px);
+  right: 0;
+  z-index: 5;
+  display: flex;
+  gap: 10px;
+  padding: 6px 8px;
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+}
+#draw-arrow-style[hidden] { display: none; }
+#draw-arrow-style .choice-row { flex-wrap: nowrap; }
 #draw-style .swatch-default::after { background: var(--canvas-ink); }
 
 /* A region's default colour is the theme's; its default background follows the region's colour,

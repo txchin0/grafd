@@ -387,7 +387,7 @@ describe('drawing selections', () => {
     harness.drawIn(null);
     const [kept, removed] = strokesIn(layerOf(harness), null);
     const model = harness.modelOf(null);
-    harness.ops.recolorDrawings([{ model, id: kept.id }], 'blue');
+    harness.ops.restyleDrawings([{ model, id: kept.id }], { color: 'blue' });
     harness.ops.deleteDrawings([{ model, id: removed.id }]);
     expect(strokesIn(layerOf(harness), null)).toEqual([{ ...kept, color: 'blue' }]);
   });
