@@ -111,9 +111,9 @@ The canvas layer means nothing to you and its content is not part of the format.
 - **Rename or move** `X.flow` → also rename `X.flow.canvas.json` → `Y.flow.canvas.json` when it exists.
 - **Delete** `X.flow` → also delete `X.flow.canvas.json`.
 - **Create** `X.flow` where an `X.flow.canvas.json` already sits with no `.flow` beside it → delete that leftover first; it belongs to a graph that no longer exists.
-- Keeping node `id`s keeps node styling. Relabelling or retargeting an edge drops its look (colour, line style, arrowheads, bend, pinned ends) — expected; the linter lists the leftover entry as `info`, which needs no action.
+- Keeping node `id`s keeps node styling. Relabelling an edge keeps its look (colour, line style, arrowheads, bend, pinned ends) as long as it is the one edge between its two nodes whose label changed; retargeting an edge drops it — expected; the linter lists the leftover entry as `info`, which needs no action.
 - A free arrow drawn on the canvas is decoration in the layer, not an edge: it joins no nodes and means nothing to the graph. Only an edge line in the `.flow` connects two nodes.
-- A region's look (colour and background) is filed under its `context:` block's name. Renaming or removing the block drops it — also expected, also reported as `info`.
+- A region's look (colour and background) is filed under its `context:` block's name. Removing the block drops it, and so does renaming it unless the editor has the file open at the time — also expected, also reported as `info`.
 - Drawings (freehand strokes, free text, free arrows and images) made inside a `graph:` block are filed under the block's name. Renaming or removing the block leaves them unshown — also expected, also reported as `info`.
 
 ### Inference Rules

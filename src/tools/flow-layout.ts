@@ -7,6 +7,7 @@
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { listFlowFiles, readFileIfPresent, UNREADABLE_FILE } from '../server/flow-files.js';
+import { adoptOrphanedEdgeLooks } from '../shared/canvas-layer-reconcile.js';
 import {
   canvasLayerIsUnreadable,
   canvasLayerPathOf,
@@ -111,6 +112,8 @@ async function arrangeFile(flowPath: string, doc: FlowDocument, direction?: Layo
   const layerPath = canvasLayerPathOf(flowPath);
   const { text: layerText, layer } = await layerAt(layerPath);
   const idsAssigned = layer !== null && graphScopesOf(doc).map(assignMissingNodeIds).some((assigned) => assigned);
+  // An edge relabelled since its look was given keeps it, and with it the bend this may replace.
+  if (layer !== null) adoptOrphanedEdgeLooks(layer, doc);
   const { moved, bends } = arrangeDocument(doc, layerReadingOf(doc, layer), direction);
   if (layer === null) return moved;
   setPlannedBends(layer, doc, bends);

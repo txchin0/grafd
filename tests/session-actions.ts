@@ -7,8 +7,8 @@
 import fc from 'fast-check';
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
 import type { SelectedKind } from '../src/client/canvas/canvas-selection.js';
-import { regionRectOf, type ModelEdge } from '../src/client/flow-doc.js';
-import { collapseToSingleLine, type FlowNode, type Rect } from '../src/shared/flow-format.js';
+import { allContextBlocks, allNodes, regionRectOf, renameContextBlock, renameGraphBlock, type ModelEdge } from '../src/client/flow-doc.js';
+import { collapseToSingleLine, parseFlow, serializeFlow, type FlowDocument, type FlowNode, type Rect } from '../src/shared/flow-format.js';
 import { LAYER_COLOR_SLOTS, NODE_SHAPES, NODE_TEXT_SIZES, type NodeShape, type NodeTextSize } from '../src/shared/canvas-layer.js';
 import { ARROWHEADS, LINE_STYLES, defaultEdgeStyle, type EdgeStylePatch } from '../src/shared/canvas-edge-style.js';
 import { REGION_FILL_PATTERNS, defaultRegionStyle, type RegionStylePatch } from '../src/shared/canvas-region-style.js';
@@ -202,6 +202,9 @@ export type SessionAction =
   | { type: 'restyle-drawings'; edit: number }
   // Typed into the edge editor's label box.
   | { type: 'relabel-edge'; edge: number; label: number }
+  // Another tool rewrites the open file on disk: it relabels an edge, or renames a region or a
+  // `graph:` block — the edits that change what a look is filed under.
+  | { type: 'outside-edit'; edit: number; target: number }
   | { type: 'command'; command: Command };
 
 export const STYLE_ACTIONS: ReadonlySet<SessionAction['type']> = new Set<SessionAction['type']>([
@@ -281,6 +284,32 @@ const EMPTY_SPACING = 37;
 // Along an edge, well clear of both ends and of the grip at its middle.
 const EDGE_LINE_FRACTION = 0.3;
 
+// What another tool does to a file that changes what a look is filed under. Each edits a parsed
+// copy of the file and says whether there was anything of its kind to edit. The name it gives is
+// one nothing in the file has, so the file stays valid and the edit can be told for what it is.
+type OutsideEdit = (doc: FlowDocument, target: number, path: string) => boolean;
+
+const OUTSIDE_EDITS: readonly OutsideEdit[] = [
+  function relabelAnEdge(doc, target) {
+    const edge = itemAt(allNodes(doc).flatMap((node) => node.edges), target);
+    if (!edge) return false;
+    edge.label = unusedNameIn(doc, 'relabelled outside');
+    return true;
+  },
+  function renameARegion(doc, target) {
+    const block = itemAt(allContextBlocks(doc), target);
+    if (!block) return false;
+    renameContextBlock(doc, block, unusedNameIn(doc, 'Renamed Outside'));
+    return true;
+  },
+  function renameAGraphBlock(doc, target, path) {
+    const block = itemAt(doc.items.flatMap((item) => (item.kind === 'graph' ? [item] : [])), target);
+    if (!block) return false;
+    renameGraphBlock(doc, block, unusedNameIn(doc, 'Renamed Block'), { path });
+    return true;
+  },
+];
+
 export const targetPick: fc.Arbitrary<TargetPick> = fc.record({
   kind: fc.constantFrom(...TARGET_KINDS),
   index: fc.nat(MAX_PICK_INDEX),
@@ -314,6 +343,7 @@ export const sessionAction: fc.Arbitrary<SessionAction> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ type: fc.constant('style-region' as const), region: fc.nat(MAX_PICK_INDEX), edit: fc.nat(REGION_STYLE_PATCHES.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('restyle-drawings' as const), edit: fc.nat(DRAWING_STYLE_PATCHES.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('relabel-edge' as const), edge: fc.nat(MAX_PICK_INDEX), label: fc.nat(TYPED_LABELS.length - 1) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('outside-edit' as const), edit: fc.nat(OUTSIDE_EDITS.length - 1), target: fc.nat(MAX_PICK_INDEX) }) },
   { weight: 3, arbitrary: fc.record({ type: fc.constant('command' as const), command: fc.constantFrom(...COMMANDS) }) },
 );
 
@@ -721,6 +751,16 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       await editor.pasteImage(PASTED_IMAGES[action.image], point);
       return trace;
     }
+    case 'outside-edit': {
+      const openPath = editor.core.openFlow()?.path;
+      const text = openPath ? editor.workspace.file(openPath) : null;
+      if (!openPath || text == null) return trace;
+      const doc = parseFlow(text);
+      if (!OUTSIDE_EDITS[action.edit](doc, action.target, openPath)) return trace;
+      editor.workspace.writeExternally(openPath, serializeFlow(doc));
+      await editor.settle();
+      return trace;
+    }
     case 'command':
       if (action.command === 'paste') trace.pastedInto = pasteDestinationAt(editor, editor.core.view.pointerOrViewportCenter());
       const menusBeforeCommand = editor.menus.length;
@@ -755,6 +795,20 @@ export function pathBetween(from: Point, to: Point): Point[] {
     x: from.x + ((to.x - from.x) * step) / steps,
     y: from.y + ((to.y - from.y) * step) / steps,
   }));
+}
+
+function unusedNameIn(doc: FlowDocument, stem: string): string {
+  const text = serializeFlow(doc);
+  for (let count = 1; ; count++) {
+    const name = `${stem} ${count}`;
+    if (!text.includes(name)) return name;
+  }
+}
+
+// An edit that is not the editor's own leaves no undo step: a step back or forward through
+// history, and another tool's edit to the file.
+export function leavesNoUndoStep(action: SessionAction): boolean {
+  return isHistoryAction(action) || action.type === 'outside-edit';
 }
 
 export function gesturesIn(action: SessionAction): number {

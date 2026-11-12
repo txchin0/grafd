@@ -834,10 +834,10 @@ A canvas layer is entirely editor-owned. Its content is not part of this format 
 - **Never** put styling into a `.flow`. The format has nowhere to put it.
 - **Rename or move** a canvas layer together with its `.flow`, keeping the `.canvas.json` suffix on the new name. **Delete** it together with its `.flow`.
 - When creating a `.flow` at a path where a canvas layer already sits with no `.flow` beside it, **delete** that leftover first — it belongs to a graph that no longer exists.
-- Preserving node `id`s ([Section 11.2](#112-rules-for-agents)) is all it takes to preserve the styling of the nodes you keep. Edge styling is keyed by what the edge says, so an edge you relabel or retarget loses its style; that is expected, and the editor reports the leftover entry as unused rather than as an error.
-- A region's look is filed under its `context:` block's name, so a block you rename or remove loses it. That is expected, and reported as an unused entry like an edge's.
+- Preserving node `id`s ([Section 11.2](#112-rules-for-agents)) is all it takes to preserve the styling of the nodes you keep. Edge styling is keyed by what the edge says. An edge you only relabel keeps its style when it can still be told apart — it is the one edge between its two nodes whose label changed. An edge you retarget loses its style; that is expected, and the editor reports the leftover entry as unused rather than as an error.
+- A region's look is filed under its `context:` block's name. A block you rename keeps its look only if the editor has the file open as you rename it, where it can see which block became which; otherwise, and when you remove a block, the look is lost. That is expected, and reported as an unused entry like an edge's.
 - A free arrow in the canvas layer joins nothing and means nothing: only an edge in the `.flow` connects two nodes. An arrow on the canvas that no `.flow` line declares is a free arrow, and is never part of the graph.
-- Drawings (including free text, free arrows and images) made inside a `graph:` block are filed under the block's name, so a block you rename or remove leaves its drawings behind, unshown. That is expected too, and reported the same way.
+- Drawings (including free text, free arrows and images) made inside a `graph:` block are filed under the block's name, so a block you remove leaves its drawings behind, unshown — as does one you rename, unless the editor has the file open as you rename it. That is expected too, and reported the same way.
 
 ---
 

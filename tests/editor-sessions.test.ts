@@ -21,7 +21,7 @@ import {
   EDGE_STYLE_PATCHES,
   REGION_STYLE_PATCHES,
   gesturesIn,
-  isHistoryAction,
+  leavesNoUndoStep,
   MAX_AFFORDANCE_INDEX,
   MAX_PICK_INDEX,
   pathBetween,
@@ -86,6 +86,10 @@ const RIGHT_PORT_OF_A_SELECTED_NODE = CORNER_HANDLES + SIDE_HANDLES + 1;
 // A lone selected edge's affordances: the dot at its start, the dot at its end, then its grip.
 const START_DOT_OF_A_SELECTED_EDGE = 0;
 const END_DOT_OF_A_SELECTED_EDGE = 1;
+// What another tool does to the open file, by its place in the sessions' table of outside edits.
+const RELABEL_AN_EDGE_OUTSIDE = 0;
+const RENAME_A_REGION_OUTSIDE = 1;
+const RENAME_A_GRAPH_BLOCK_OUTSIDE = 2;
 // The fixture's edge with an end pinned, by its place among the edges the canvas draws.
 const PINNED_EDGE = 2;
 const RELABEL_THE_PINNED_EDGE: SessionAction = { type: 'relabel-edge', edge: PINNED_EDGE, label: TYPED_LABELS.indexOf('yes') };
@@ -251,6 +255,19 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
     { type: 'click', target: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, shift: false },
     { type: 'command', command: 'delete' },
   ]],
+  // Another tool relabelling a styled edge, renaming a styled region or renaming a `graph:` block
+  // with drawings in it stranded the look or the drawings: each is filed under the label or name
+  // that tool changed, and only the editor's own edits were followed.
+  [[{ type: 'outside-edit', edit: RELABEL_AN_EDGE_OUTSIDE, target: 0 }]],
+  [[{ type: 'outside-edit', edit: RENAME_A_REGION_OUTSIDE, target: 0 }]],
+  [[{ type: 'outside-edit', edit: RENAME_A_GRAPH_BLOCK_OUTSIDE, target: 0 }]],
+  // Undoing a look given before another tool's rename put it back under the name that tool took
+  // away: the history from before a followed outside edit is dropped.
+  [[
+    { type: 'style-region', region: 0, edit: 1 },
+    { type: 'outside-edit', edit: RENAME_A_REGION_OUTSIDE, target: 0 },
+    { type: 'command', command: 'undo' },
+  ]],
   // A `"` typed into an edge's label was written into the .flow, where it ends the label early.
   [[{ type: 'relabel-edge', edge: 0, label: TYPED_LABELS.indexOf('say "hi"') }]],
   // A relabelled edge was drawn without its look until the relabel's commit landed: its look is
@@ -415,7 +432,7 @@ describe('a random session', () => {
               ...repeatedPasteViolations(sessionStep),
             ];
             if (isTopLevelDrag(editor, action)) violations.push(...dropMembershipViolations(before, after, SESSION_FLOW_PATH, selectedRegionNames(editor)));
-            if (contentChanged(before, after) && !isHistoryAction(action)) {
+            if (contentChanged(before, after) && !leavesNoUndoStep(action)) {
               const growth = { stepsAdded, gestures: gesturesIn(action) };
               violations.push(...(await undoViolations(editor, before, after, growth)));
             }

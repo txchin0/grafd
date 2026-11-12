@@ -122,7 +122,14 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   `followIdentityChanges` re-files them when their `graph:` block is renamed and drops them when
   it is removed. `canvas-groups.ts` holds groups: grouping merges rather than nests, a group left
   with fewer than two members dissolves, and members of kinds the editor does not know are kept.
-  `canvas-layer-lint.ts` lints a layer against its .flow. `canvas-edge-style.ts` owns an edge
+  `canvas-layer-lint.ts` lints a layer against its .flow. `canvas-layer-reconcile.ts` keeps looks
+  with what they were given to when another tool edits a .flow, wherever that can be told without
+  doubt: an edge that was only relabelled is recognised from the layer and the edited file alone
+  (`adoptOrphanedEdgeLooks`, run wherever a layer is read — the editor on first dressing a model,
+  `grafd style`, `layout`, `score` and `render`), and a renamed region or `graph:` block when the
+  editor saw the file before the edit (`followOutsideEdit`, on a watcher push, which writes the
+  layer at once and drops the undo history that held it under the old names). What cannot be told
+  apart is left where it is, for the linter to report. `canvas-edge-style.ts` owns an edge
   entry — colour, line style, a head at each end, a `bend` stored as `[along, across]`
   fractions of the chord between the endpoint centres, so it keeps its shape as nodes move, and a
   `startAngle`/`endAngle` pinning where an end meets its node: whole degrees clockwise from the

@@ -40,6 +40,7 @@ import {
   type NodeShape,
   type NodeTextSize,
 } from '../shared/canvas-layer.js';
+import { adoptOrphanedEdgeLooks, followOutsideEdit } from '../shared/canvas-layer-reconcile.js';
 import { edgeStyleOf, setEdgeStyle, type EdgeBend, type EdgeStyle, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
 import { regionStyleOf, setRegionStyle, type RegionStyle, type RegionStylePatch } from '../shared/canvas-region-style.js';
 import type { CarriedDrawings } from '../shared/canvas-drawings.js';
@@ -53,6 +54,16 @@ import { edgeLayerKey } from './model-visuals.js';
 export interface CanvasLayerSync {
   // Handed to the edit session as its FlowCommitObserver.
   readonly observer: FlowCommitObserver;
+  // The layer a model of `doc` is dressed in, or null as `CanvasLayerStore.layerFor` gives. The
+  // first time a layer is handed out it adopts the looks an edit made while the editor was not
+  // watching left behind — an edge relabelled by another tool (canvas-layer-reconcile.ts). Nothing
+  // is written for it: the layer goes to disk as adopted with its next edit.
+  layerDressing(path: string | null, doc: FlowDocument | null): CanvasLayer | null;
+  // Another tool replaced the document at `path`. The layer follows what that edit renamed and
+  // relabelled, as far as it can be told, and is written at once — outside the undo history, as
+  // the edit it follows is; the history before it, which holds the layer under the names the edit
+  // took away, is dropped. Returns whether the layer changed.
+  followOutsideEdit(path: string, before: FlowDocument, after: FlowDocument): boolean;
   // Whether the document holds an edit, not yet committed, that re-keys something its layer holds.
   // Until that commit the layer files a look under a key the document no longer gives it, so
   // whatever is drawn from the two together is drawn without that look.
@@ -110,6 +121,10 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
   // Layers a copy has written visuals to from inside a document's mutation, to be committed with
   // that document so the copy and its look are one undo step.
   const layersAwaitingACommit = new WeakSet<CanvasLayer>();
+  // Layers that have been looked over once beside their document for looks an earlier outside
+  // edit stranded. A layer read again — an undo, a watcher push — is a new object and looked over
+  // again.
+  const layersReadWithTheirDocument = new WeakSet<CanvasLayer>();
 
   const observer: FlowCommitObserver = {
     tracked(_path, doc) {
@@ -134,6 +149,25 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
       else session().commitWithoutUndo(layerPath);
     },
   };
+
+  function layerDressing(path: string | null, doc: FlowDocument | null): CanvasLayer | null {
+    const layer = layers.layerFor(path);
+    if (layer && doc && !layersReadWithTheirDocument.has(layer)) {
+      layersReadWithTheirDocument.add(layer);
+      adoptOrphanedEdgeLooks(layer, doc);
+    }
+    return layer;
+  }
+
+  function followOutsideEditOf(path: string, before: FlowDocument, after: FlowDocument): boolean {
+    const layer = layers.layerFor(path);
+    if (!layer) return false;
+    session().trackLayerWithBaseline(path, layer);
+    if (!followOutsideEdit(layer, before, after)) return false;
+    session().commitWithoutUndo(canvasLayerPathOf(path));
+    session().forgetHistory();
+    return true;
+  }
 
   function layerAwaitsCommitOf(owner: DocumentOwner): boolean {
     const committed = baselines.get(owner.doc);
@@ -273,6 +307,8 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
 
   return {
     observer,
+    layerDressing,
+    followOutsideEdit: followOutsideEditOf,
     layerAwaitsCommitOf,
     shapeOf: (owner, node) => nodeShapeOf(layers.layerFor(owner.path), node.id),
     textSizeOf: (owner, node) => nodeTextSizeOf(layers.layerFor(owner.path), node.id),

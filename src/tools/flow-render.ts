@@ -16,6 +16,7 @@ import { paintSceneSnapshot, snapshotFrameOf, type SnapshotCanvas } from '../cli
 import { buildModel, graphBlockNames, type FlowModel } from '../client/flow-doc.js';
 import { dressModel } from '../client/model-visuals.js';
 import { canvasPaletteFromTokens, DEFAULT_THEME_ID, isThemeId, PAGE_BACKGROUND_TOKEN, THEMES, themeTokensFromCss, useCanvasPalette, type ThemeId } from '../client/theme.js';
+import { adoptOrphanedEdgeLooks } from '../shared/canvas-layer-reconcile.js';
 import { canvasLayerIsUnreadable, canvasLayerPathOf, parseCanvasLayer } from '../shared/canvas-layer.js';
 import { IMAGE_KIND } from '../shared/canvas-image.js';
 import { getProp, parseFlow, resolvedExpandPath } from '../shared/flow-format.js';
@@ -125,7 +126,9 @@ export async function renderFlowFile(
   const model = buildModel(doc, options.graph);
   model.sourcePath = flowPath;
   const layerText = await readFile(path.join(root, canvasLayerPathOf(flowPath)), 'utf8').catch(() => null);
-  dressModel(model, layerText === null || canvasLayerIsUnreadable(layerText) ? null : parseCanvasLayer(layerText));
+  const layer = layerText === null || canvasLayerIsUnreadable(layerText) ? null : parseCanvasLayer(layerText);
+  if (layer) adoptOrphanedEdgeLooks(layer, doc);
+  dressModel(model, layer);
 
   const display = (parseManifest(await readFile(path.join(root, MANIFEST_FILE_NAME), 'utf8').catch(() => null)) ?? emptyManifest()).display;
   selectCanvasFont(fontToDrawIn(canvasLibrary, display.font));

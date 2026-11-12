@@ -246,7 +246,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function modelFor(flow: Omit<OpenFlow, 'model'>): FlowModel {
     const model = FlowDoc.buildModel(flow.doc, flow.scope);
     model.sourcePath = flow.path;
-    return dressModel(model, layers.layerFor(flow.path));
+    return dressModel(model, layerSync.layerDressing(flow.path, flow.doc));
   }
 
   function refresh(): void {
@@ -362,7 +362,10 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   // through objects no file holds any more — so it is abandoned, as Escape abandons it.
   function adoptWatchedText(path: string, text: string): void {
     if (view.cancelGesture()) view.flashNotice('Drag cancelled: the file changed on disk');
+    const replaced = loadedDocumentAt(path);
     const doc = session.adoptText(path, text);
+    // What the other tool renamed or relabelled takes its look along (canvas-layer-reconcile.ts).
+    if (replaced) layerSync.followOutsideEdit(path, replaced, doc);
     if (path === openFlow?.path) {
       adoptOpenDocument(doc);
       refresh();
@@ -1176,6 +1179,12 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     applyToDoc(ownerOf(node), mutation, options);
   }
 
+  // The document held for a path, whichever way it came to be loaded: edited through the session,
+  // open on the canvas, or unfolded in a frame.
+  function loadedDocumentAt(path: string): FlowDocument | null {
+    return session.documentAt(path) ?? expandTargetDoc(path);
+  }
+
   function expandTargetDoc(path: string): FlowDocument | null {
     if (openFlow && path === openFlow.path) return openFlow.doc;
     return expansions.documentAt(path);
@@ -1640,7 +1649,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       editors.refreshFromDoc();
     },
     readExternalFile: (path) => workspace?.readFile(path) ?? Promise.resolve(null),
-    layerFor: (path) => layers.layerFor(path),
+    layerFor: (path) => layerSync.layerDressing(path, path ? loadedDocumentAt(path) : null),
     loadCanvasLayer: (path) => layers.ensure(path),
   });
 

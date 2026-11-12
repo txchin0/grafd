@@ -6,6 +6,7 @@
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { readFileIfPresent, UNREADABLE_FILE } from '../server/flow-files.js';
+import { adoptOrphanedEdgeLooks } from '../shared/canvas-layer-reconcile.js';
 import { canvasLayerIsUnreadable, canvasLayerPathOf, emptyCanvasLayer, parseCanvasLayer, serializeCanvasLayer } from '../shared/canvas-layer.js';
 import { layerReadingOf, placeMissingPositions, settleNewlyPlacedNodes } from '../shared/document-layout.js';
 import { parseFlow, serializeFlow, type FlowItem, type FlowNode, type GraphItem } from '../shared/flow-format.js';
@@ -90,6 +91,7 @@ export async function styleFlowFile(options: Options): Promise<string[] | string
     return `${path.basename(layerFile)} cannot be read, so it is left as it is: fix or delete it, then style again.`;
   }
   const layer = layerText === null ? emptyCanvasLayer() : parseCanvasLayer(layerText);
+  adoptOrphanedEdgeLooks(layer, doc);
 
   const named = await namedRoles(options, items);
   if (typeof named === 'string') return named;
