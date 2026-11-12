@@ -258,8 +258,9 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     through a few verbs that never name a kind — `selectOnly`, `addToSelection`,
     `removeFromSelection`, and `selectForMenu` for a right-click — so a press, a shift-click and a
     right-click mean the same on everything; a grouped drawing brings its group
-    (`selectedWith`). Every gesture that drags
-    starts as a press and becomes a drag only past one threshold (`hasBecomeDrag`); until then
+    (`selectedWith`). The view settles a press and hands whatever drag it starts to a gesture
+    object (`gestures/`, below), holding at most one and never asking which kind. Every gesture
+    that drags starts as a press and becomes a drag only past one threshold (`hasBecomeDrag`); until then
     nothing moves or is written, and letting go is a click on what was pressed — a handle's or
     port's owner included, and a ghost, which a click makes real. Dragging an edge's grip (its
     label, or the handle at its middle) bends it; the bend is painted as an override (keyed by
@@ -307,6 +308,20 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     go through here — both laying out in the shape's text box — or an overlay drifts off the ink.
   - `node-badges.ts` — where the expand/collapse affordances sit and what they show. The
     contract between painting and hit-testing, so neither owns it.
+  - `gestures/` — one object per kind of gesture (`CanvasGesture`, gesture.ts): what a pointer
+    move does to it (`extend`), what letting go means (`finish`), what abandoning it puts back
+    (`abandon`), and what of the scene it paints differently while under way — region frames,
+    drawings carried or replaced, edge routes, an overlay of its own, the cursor, whether ports
+    stay shown. The view asks those and nothing else, so no reader in it names a kind of gesture.
+    A gesture reaches the canvas only through `GestureHost`, the one list of what a gesture may
+    ask of the view. Moving the selection is move-gesture.ts; the three resizes
+    resize-gestures.ts; a port drag, a bend and an edge's end edge-gestures.ts (what letting go
+    of an edge being drawn means is edge-drop.ts, shared with the arrow tool); the pen, the arrow
+    tool and an arrow's end ink-gestures.ts; creating, the marquee and a ghost press
+    canvas-gestures.ts; pan and pinch camera-gestures.ts. The pure modules beside the view
+    (`edge-bend-gesture.ts`, `edge-end-gesture.ts`, `arrow-gesture.ts`, `stroke-gesture.ts`,
+    `region-gestures.ts`) still settle what each drag means; a gesture object hands them the
+    pointer and writes what they settle.
   - `region-hit-test.ts` / `region-gestures.ts` / `resize-handles.ts` — what a press lands on in
     a context region (border band and name label only — the interior belongs to the marquee), the
     move/resize math once it has (including the combined node+region move a mixed selection
@@ -510,9 +525,12 @@ done until they do, and the tests say so rather than leaving it to memory:
 - A new cursor does not compile until `CURSOR_GRABS` says whether it promises a drag.
 - A new keyboard command goes in `editor-commands.ts` and `runCommand`; the sessions press every
   command in that table.
-- A new gesture is a variant of `Gesture` in canvas-view.ts. It does not compile until
-  `extendGesture` says what a pointer move does to it, `finishGesture` what letting go of it
-  means, and `abandonGesture` what dropping it has to put back.
+- A new gesture is a class in `canvas/gestures/` implementing `CanvasGesture`. It does not
+  compile until it says what a pointer move does to it (`extend`), what letting go of it means
+  (`finish`) and what dropping it has to put back (`abandon`); what it paints while under way
+  it adds through the optional members. The view only constructs it, from the press that starts
+  it. Whatever it needs of the view it asks through `GestureHost` — add to that interface rather
+  than reach into the view.
 - A new gesture needs an action in `tests/session-actions.ts`, and usually an expectation in
   `tests/session-expectations.ts` for what it should do. The existing ones skip any step that
   reshapes something rather than moving it, so a new transform is unchecked there until it has
