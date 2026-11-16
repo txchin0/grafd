@@ -24,9 +24,9 @@ export function resolveWorkspacePath(projectRoot: string, relativePath: unknown)
 
 // A file in the workspace's image folder, which is reached only by a path of the one shape an
 // image's `src` may have — so nothing else under the root can be read or written as an image.
-export function resolveImagePath(workspaceRoot: string, relativePath: unknown): string | null {
+export function resolveImagePath(workspaceRoot: string, relativePath: unknown): { imagePath: string; absolute: string } | null {
   if (!isImageFilePath(relativePath)) return null;
-  return path.resolve(workspaceRoot, relativePath);
+  return { imagePath: relativePath, absolute: path.resolve(workspaceRoot, relativePath) };
 }
 
 function isWorkspaceFilePath(relativePath: string): boolean {

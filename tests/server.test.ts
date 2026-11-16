@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { startServer, type StartedServer } from '../src/server/server.js';
+import { imageFilePathFor, inlineImageSourceOf } from '../src/shared/canvas-image.js';
 
 const servers: StartedServer[] = [];
 const tempDirectories: string[] = [];
@@ -137,9 +138,11 @@ describe('startServer', () => {
   });
 });
 
+const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+// A picture is filed only under the name its bytes give it.
+const IMAGE_PATH = (await imageFilePathFor(inlineImageSourceOf(PNG_BYTES, 'image/png')))!;
+
 describe('the image folder', () => {
-  const IMAGE_PATH = 'grafd.images/0123456789abcdef0123456789abcdef.png';
-  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
 
   async function startedServer(): Promise<{ server: StartedServer; workspace: string }> {
     const workspace = await makeWorkspace();
@@ -166,12 +169,34 @@ describe('the image folder', () => {
     expect((await fetch(imageUrl(server, IMAGE_PATH), { method: 'HEAD' })).ok).toBe(true);
   });
 
-  it('leaves a picture already there as it is', async () => {
+  it('refuses bytes that are not the picture the path names', async () => {
     const { server, workspace } = await startedServer();
     await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: PNG_BYTES });
-    const again = await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: new Uint8Array([9, 9, 9]) });
-    expect(again.ok).toBe(true);
+    for (const notThePicture of [new Uint8Array([9, 9, 9]), new Uint8Array(0)]) {
+      expect((await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: notThePicture })).status).toBe(400);
+    }
     expect(new Uint8Array(await readFile(path.join(workspace, IMAGE_PATH)))).toEqual(PNG_BYTES);
+  });
+
+  it('neither serves nor keeps a file that is not the picture its name says', async () => {
+    const { server, workspace } = await startedServer();
+    const cutShort = path.join(workspace, IMAGE_PATH);
+    await mkdir(path.dirname(cutShort), { recursive: true });
+    await writeFile(cutShort, PNG_BYTES.subarray(0, 4));
+
+    const served = await fetch(imageUrl(server, IMAGE_PATH));
+    expect(served.status).toBe(404);
+    expect(served.headers.get('cache-control') ?? '').not.toContain('immutable');
+
+    expect((await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: PNG_BYTES })).ok).toBe(true);
+    expect(new Uint8Array(await readFile(cutShort))).toEqual(PNG_BYTES);
+    expect(new Uint8Array(await (await fetch(imageUrl(server, IMAGE_PATH))).arrayBuffer())).toEqual(PNG_BYTES);
+  });
+
+  it('leaves nothing but the picture behind once it is written', async () => {
+    const { server, workspace } = await startedServer();
+    await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: PNG_BYTES });
+    expect(await readdir(path.join(workspace, path.dirname(IMAGE_PATH)))).toEqual([path.basename(IMAGE_PATH)]);
   });
 
   it('reads and writes nothing but pictures in the image folder', async () => {

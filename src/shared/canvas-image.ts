@@ -35,7 +35,7 @@ const IMAGE_MIME_TYPES: Record<string, string> = Object.fromEntries(
 // pictures in one workspace sharing a name, and short enough to read in a layer.
 const IMAGE_HASH_LENGTH = 32;
 const INLINE_IMAGE_SOURCE = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/;
-const IMAGE_FILE_PATH = new RegExp(`^${IMAGE_FOLDER.replace('.', '\\.')}/[0-9a-f]{${IMAGE_HASH_LENGTH}}\\.(png|jpg|webp|gif)$`);
+const IMAGE_FILE_PATH = new RegExp(`^${IMAGE_FOLDER.replace('.', '\\.')}/([0-9a-f]{${IMAGE_HASH_LENGTH}})\\.(?:png|jpg|webp|gif)$`);
 
 export interface ImageDrawing {
   kind: typeof IMAGE_KIND;
@@ -101,11 +101,27 @@ export function inlineImageSourceOf(bytes: Uint8Array, mimeType: string): string
 // another machine has none) — the picture then stays inline, which always works.
 export async function imageFilePathFor(inlineSource: string): Promise<string | null> {
   const image = decodedInlineImage(inlineSource);
-  const subtle = globalThis.crypto?.subtle;
-  if (!image || !subtle) return null;
-  const digest = new Uint8Array(await subtle.digest('SHA-256', image.bytes as BufferSource));
-  const hash = [...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, IMAGE_HASH_LENGTH);
+  const hash = image ? await imageHashOf(image.bytes) : null;
+  if (!image || !hash) return null;
   return `${IMAGE_FOLDER}/${hash}.${IMAGE_FILE_EXTENSIONS[image.mimeType]}`;
+}
+
+// Whether `bytes` are the picture a path in the image folder names. A file is trusted to hold its
+// picture on that alone, and served as never changing, so whatever else turns up at a path — a
+// write cut short, bytes sent under another picture's name — is no picture, and is never kept or
+// served as one. False also where there is no hashing to tell with.
+export async function isPictureNamedBy(path: string, bytes: Uint8Array): Promise<boolean> {
+  const named = IMAGE_FILE_PATH.exec(path)?.[1];
+  return named != null && named === (await imageHashOf(bytes));
+}
+
+// The name a picture's bytes give it: the start of their SHA-256, in hex. Null where the page has
+// no hashing.
+async function imageHashOf(bytes: Uint8Array): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  const digest = new Uint8Array(await subtle.digest('SHA-256', bytes as BufferSource));
+  return [...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, IMAGE_HASH_LENGTH);
 }
 
 // The image files a layer's drawings are drawn from, each once.

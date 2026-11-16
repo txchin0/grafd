@@ -13,6 +13,7 @@ import {
   inlineImageSourceOf,
   isImageFilePath,
   isImageSource,
+  isPictureNamedBy,
   mimeTypeOfImageFile,
 } from '../src/shared/canvas-image.js';
 import { lintCanvasLayer } from '../src/shared/canvas-layer-lint.js';
@@ -51,6 +52,16 @@ describe('a picture in the image folder', () => {
     expect(await imageFilePathFor(ANOTHER_PNG)).not.toBe(path);
     expect((await imageFilePathFor(A_JPEG))!.endsWith('.jpg')).toBe(true);
     expect(mimeTypeOfImageFile(path)).toBe('image/png');
+  });
+
+  it('is the picture its path names only when its bytes give that name', async () => {
+    const path = (await imageFilePathFor(ONE_PIXEL_PNG))!;
+    const bytes = decodedInlineImage(ONE_PIXEL_PNG)!.bytes;
+    expect(await isPictureNamedBy(path, bytes)).toBe(true);
+    expect(await isPictureNamedBy(path, bytes.subarray(0, bytes.length - 1))).toBe(false);
+    expect(await isPictureNamedBy(path, decodedInlineImage(ANOTHER_PNG)!.bytes)).toBe(false);
+    expect(await isPictureNamedBy(FILED, bytes)).toBe(false);
+    expect(await isPictureNamedBy('main.flow', bytes)).toBe(false);
   });
 
   it('is not named when the source is not a picture', async () => {

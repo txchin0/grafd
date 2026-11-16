@@ -88,7 +88,11 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
 - `src/server/flow-files.ts` — path safety (`.flow`, canvas layers and the manifest only,
   root-confined; a picture only by a path of the one shape `isImageFilePath` allows), portable
   path conversion, recursive `.flow` and canvas-layer discovery, content hashing. The server
-  serves and stores pictures over `/api/image`, never listing or watching them.
+  serves and stores pictures over `/api/image`, never listing or watching them. A file there is
+  the picture only when its bytes hash to its name (`isPictureNamedBy`): the server refuses bytes
+  that do not, neither serves nor keeps a file that does not, and writes beside the file and
+  renames, so a write cut short never leaves part of a picture at its path. The opened-folder
+  backend holds to the same rule.
 - `src/shared/flow-format.ts` — parse/serialize `.flow` text, format helpers. No DOM, no
   Node APIs. A `description` is the one value that may span lines (`\n` escaped, flow/1.8):
   every read goes through `readDescription` and every write through `quoteDescription`, and the

@@ -3,7 +3,7 @@
 // a .flow file, another editor saving — are picked up by a polling watcher that compares
 // modification times and file text, so editing stays synchronized without a server.
 
-import { decodedInlineImage, inlineImageSourceOf, isImageFilePath, mimeTypeOfImageFile } from '../shared/canvas-image.js';
+import { decodedInlineImage, inlineImageSourceOf, isImageFilePath, isPictureNamedBy, mimeTypeOfImageFile } from '../shared/canvas-image.js';
 import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
 import type { Workspace, WorkspaceDelegate } from './workspace.js';
 
@@ -110,25 +110,20 @@ export class FolderWorkspace implements Workspace {
   }
 
   async readImage(path: string): Promise<string | null> {
-    const handle = isImageFilePath(path) ? await this.locateFile(path, { create: false }) : null;
-    if (!handle) return null;
-    try {
-      const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
-      return inlineImageSourceOf(bytes, mimeTypeOfImageFile(path));
-    } catch {
-      return null;
-    }
+    const bytes = await this.readPicture(path);
+    return bytes ? inlineImageSourceOf(bytes, mimeTypeOfImageFile(path)) : null;
   }
 
   // Written in turn with every other change to the folder, so it never races the directory a
-  // rename or delete is tidying away. A file already there holds the same bytes and is kept.
+  // rename or delete is tidying away. A file already there that is the picture is kept; anything
+  // else there is replaced. A writable lands whole on close, so the path never holds part of one.
   async writeImage(path: string, inlineSource: string): Promise<boolean> {
     const image = isImageFilePath(path) ? decodedInlineImage(inlineSource) : null;
-    if (!image) return false;
+    if (!image || !(await isPictureNamedBy(path, image.bytes))) return false;
     let written = false;
     await this.enqueueMutation(async () => {
       try {
-        if (!(await this.locateFile(path, { create: false }))) {
+        if (!(await this.readPicture(path))) {
           const handle = (await this.locateFile(path, { create: true }))!;
           const writable = await handle.createWritable();
           await writable.write(image.bytes as FileSystemWriteChunkType);
@@ -140,6 +135,19 @@ export class FolderWorkspace implements Workspace {
       }
     });
     return written;
+  }
+
+  // The picture at `path`, or null when there is none — including a file there that is not the
+  // picture its name says.
+  private async readPicture(path: string): Promise<Uint8Array | null> {
+    const handle = isImageFilePath(path) ? await this.locateFile(path, { create: false }) : null;
+    if (!handle) return null;
+    try {
+      const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+      return (await isPictureNamedBy(path, bytes)) ? bytes : null;
+    } catch {
+      return null;
+    }
   }
 
   private enqueueMutation(mutation: () => Promise<void>): Promise<void> {
