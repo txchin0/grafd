@@ -40,6 +40,14 @@ unterminated preamble, for instance, discards the entire body. The linter exists
 that before it happens: `error` means content is dropped or misread, `warning` means the
 file parses but probably does not say what was meant.
 
+## Releasing
+
+A release is a commit on main whose whole message is the version (`npm version <x.y.z>`), tagged
+`v<x.y.z>`. Pushing the tag runs `publish.yaml`: it tests, builds, stages the package on npm
+(`npm stage publish`, which waits for approval on npmjs.com) and drafts a GitHub release listing
+the commits since the previous tag (`scripts/release-notes.sh`). npm reports no approval, so
+`publish-approved-releases.yaml` checks hourly and publishes each draft whose version npm lists.
+
 ## Deviation from FLOW-SPEC.md
 
 Layout lives inside the `.flow` file itself, via the editor-owned properties `id: <uuid>`
