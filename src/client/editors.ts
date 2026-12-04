@@ -10,7 +10,7 @@ import {
   getProp,
   setProp,
   quoteValue,
-  collapseToSingleLine,
+  tidyDescription,
   parseListValue,
   formatListValue,
   type EdgeDataField,
@@ -23,6 +23,7 @@ import * as FlowDoc from './flow-doc.js';
 import type { ModelEdge } from './flow-doc.js';
 import type { CanvasView, RegionTarget } from './canvas/canvas-view.js';
 import { createTitleEditor } from './title-editor.js';
+import { createDescriptionEditor } from './description-editor.js';
 import { createTextDrawingEditor, type TextEditRequest } from './text-drawing-editor.js';
 import { createRegionNameEditor, type RenameRegion } from './region-name-editor.js';
 import { createReferenceRows } from './reference-rows.js';
@@ -37,7 +38,7 @@ import {
 } from './visual-pickers.js';
 import type { EdgeStyle, EdgeStylePatch } from '../shared/canvas-edge-style.js';
 import type { RegionStyle, RegionStylePatch } from '../shared/canvas-region-style.js';
-import { refuseReservedNameCharacters } from './name-input.js';
+import { refuseEdgeLabelQuotes, refuseReservedNameCharacters } from './name-input.js';
 import { COMMANDS_PAST_EDITOR_CONTROLS, commandForKey } from './editor-commands.js';
 
 export interface EditorContext {
@@ -82,6 +83,7 @@ export interface EditorContext {
   applyTextSizeEdit(node: FlowNode, textSize: NodeTextSize): void;
   edgeStyleOf(edge: ModelEdge): EdgeStyle;
   applyEdgeStyleEdit(edge: ModelEdge, patch: EdgeStylePatch): void;
+  applyEdgeLabelEdit(edge: ModelEdge, label: string): void;
   regionStyleOf(region: RegionTarget): RegionStyle;
   applyRegionStyleEdit(region: RegionTarget, patch: RegionStylePatch): void;
   commitText(request: TextEditRequest, text: string): void;
@@ -92,6 +94,7 @@ export interface Editors {
   openEdgeEditor(edge: ModelEdge): void;
   openRegionEditor(region: RegionTarget): void;
   openTitleEditor(node: FlowNode): void;
+  openDescriptionEditor(node: FlowNode): void;
   openRegionNameEditor(region: RegionTarget, rename?: RenameRegion): void;
   openTextEditor(request: TextEditRequest): void;
   closeAll(): void;
@@ -154,7 +157,9 @@ export function createEditors(context: EditorContext): Editors {
   };
 
   refuseReservedNameCharacters(elements.title);
+  refuseEdgeLabelQuotes(elements.edgeLabel);
   const titleEditor = createTitleEditor(context);
+  const descriptionEditor = createDescriptionEditor(context);
   const regionNameEditor = createRegionNameEditor(context);
   const textEditor = createTextDrawingEditor(context);
 
@@ -255,10 +260,21 @@ export function createEditors(context: EditorContext): Editors {
   function openTitleEditor(node: FlowNode): void {
     regionNameEditor.close();
     textEditor.close();
+    descriptionEditor.close();
     closeNodeEditor();
     closeEdgeEditor();
     closeRegionEditor();
     titleEditor.open(node);
+  }
+
+  function openDescriptionEditor(node: FlowNode): void {
+    regionNameEditor.close();
+    textEditor.close();
+    titleEditor.close();
+    closeNodeEditor();
+    closeEdgeEditor();
+    closeRegionEditor();
+    descriptionEditor.open(node);
   }
 
   function openRegionNameEditor(region: RegionTarget, rename?: RenameRegion): void {
@@ -266,12 +282,14 @@ export function createEditors(context: EditorContext): Editors {
     closeEdgeEditor();
     closeRegionEditor();
     titleEditor.close();
+    descriptionEditor.close();
     textEditor.close();
     regionNameEditor.open(region, rename);
   }
 
   function openNodeEditor(node: FlowNode, { focusTitle = false }: { focusTitle?: boolean } = {}): void {
     titleEditor.close();
+    descriptionEditor.close();
     regionNameEditor.close();
     closeEdgeEditor();
     closeRegionEditor();
@@ -358,6 +376,7 @@ export function createEditors(context: EditorContext): Editors {
   // is not a field at all — an area is what the user drew, not a number to type (R36).
   function openRegionEditor(region: RegionTarget): void {
     titleEditor.close();
+    descriptionEditor.close();
     regionNameEditor.close();
     closeNodeEditor();
     closeEdgeEditor();
@@ -408,6 +427,7 @@ export function createEditors(context: EditorContext): Editors {
 
   function openEdgeEditor(edge: ModelEdge): void {
     titleEditor.close();
+    descriptionEditor.close();
     regionNameEditor.close();
     closeNodeEditor();
     closeRegionEditor();
@@ -570,7 +590,7 @@ export function createEditors(context: EditorContext): Editors {
   function closeEdgeEditor(): void {
     const edge = editingEdge();
     if (edge && (elements.edgeLabel.value.trim() || null) !== (edge.spec.label ?? null)) {
-      context.applyEdit(edge.from, () => FlowDoc.setEdgeLabel(edge, elements.edgeLabel.value));
+      context.applyEdgeLabelEdit(edge, elements.edgeLabel.value);
     }
     if (edge) commitPendingDataFields(edge);
     editingEdgeReference = null;
@@ -586,6 +606,7 @@ export function createEditors(context: EditorContext): Editors {
   // inline editors must commit here or the blur that would have committed never runs.
   function closeAll(): void {
     titleEditor.close();
+    descriptionEditor.close();
     textEditor.close();
     regionNameEditor.close();
     closeNodeEditor();
@@ -595,6 +616,7 @@ export function createEditors(context: EditorContext): Editors {
 
   function reposition(): void {
     titleEditor.reposition();
+    descriptionEditor.reposition();
     textEditor.reposition();
     regionNameEditor.reposition();
     if (editingRegion) {
@@ -628,6 +650,7 @@ export function createEditors(context: EditorContext): Editors {
 
   function refreshFromDoc(): void {
     titleEditor.refreshFromDoc();
+    descriptionEditor.refreshFromDoc();
     regionNameEditor.refreshFromDoc();
     textEditor.refreshFromDoc();
     if (editingRegion) fillRegionFields(editingRegion);
@@ -666,7 +689,7 @@ export function createEditors(context: EditorContext): Editors {
   elements.description.addEventListener('input', () => {
     const node = editingNode();
     if (!node) return;
-    context.applyDescriptionEdit(node, collapseToSingleLine(elements.description.value));
+    context.applyDescriptionEdit(node, tidyDescription(elements.description.value));
   });
 
   elements.expand.addEventListener('change', () => {
@@ -722,7 +745,7 @@ export function createEditors(context: EditorContext): Editors {
   function commitEdgeLabel(): void {
     const edge = editingEdge();
     if (!edge) return;
-    context.applyEdit(edge.from, () => FlowDoc.setEdgeLabel(edge, elements.edgeLabel.value));
+    context.applyEdgeLabelEdit(edge, elements.edgeLabel.value);
   }
 
   elements.edgeLabel.addEventListener('change', commitEdgeLabel);
@@ -771,7 +794,7 @@ export function createEditors(context: EditorContext): Editors {
 
   elements.regionDescription.addEventListener('input', () => {
     if (editingRegion) {
-      context.applyRegionDescriptionEdit(editingRegion, collapseToSingleLine(elements.regionDescription.value));
+      context.applyRegionDescriptionEdit(editingRegion, tidyDescription(elements.regionDescription.value));
     }
   });
 
@@ -787,6 +810,7 @@ export function createEditors(context: EditorContext): Editors {
     openEdgeEditor,
     openRegionEditor,
     openTitleEditor,
+    openDescriptionEditor,
     openRegionNameEditor,
     openTextEditor,
     closeAll,

@@ -7,9 +7,10 @@
 // that width and grows downward. Scaling a text evenly scales its size with its box; stretching it
 // sideways gives it a width to wrap to and keeps its size.
 
-import { isLayerColor, type Drawing } from './canvas-layer.js';
+import { colorField, type Drawing } from './canvas-layer.js';
 import { drawingBoxOf, isFiniteNumber, storedDrawingBox } from './drawing-geometry.js';
 import type { Rect } from './flow-format.js';
+import { readStyle, storedStyle, type StyleSchema } from './style-schema.js';
 
 export const TEXT_KIND = 'text';
 // In the scope's own units, as stroke widths are, so text written inside a scaled-down frame
@@ -21,12 +22,22 @@ export const TEXT_LINE_HEIGHT_RATIO = 1.25;
 // hundredth, which keeps even a text shrunk to almost nothing in proportion with its box.
 const SIZE_PRECISION = 100;
 
-export interface TextDrawing {
+// What of a text is a look, to be picked: its size and wrap are layout, settled by resizing it.
+export interface TextStyle {
+  // A colour slot or `#rrggbb`; null draws in the theme's ink.
+  color: string | null;
+}
+
+export const DEFAULT_TEXT_STYLE: TextStyle = { color: null };
+
+export const TEXT_STYLE: StyleSchema<TextStyle> = {
+  color: colorField({ code: 'invalid-text-color', called: 'colour', drawnInstead: 'the text is drawn in the default ink' }),
+};
+
+export interface TextDrawing extends TextStyle {
   kind: typeof TEXT_KIND;
   id: string;
   graph: string | null;
-  // A colour slot or `#rrggbb`; null draws in the theme's ink.
-  color: string | null;
   text: string;
   box: Rect;
   size: number;
@@ -47,7 +58,7 @@ export function textDrawingOf(drawing: Drawing): TextDrawing | null {
     kind: TEXT_KIND,
     id: drawing.id,
     graph: drawing.graph ?? null,
-    color: isLayerColor(drawing.color) ? drawing.color : null,
+    ...readStyle(TEXT_STYLE, drawing, DEFAULT_TEXT_STYLE),
     text: drawing.text,
     box,
     size: isTextSize(drawing.size) ? drawing.size : box.h / (textLinesOf(drawing.text).length * TEXT_LINE_HEIGHT_RATIO),
@@ -73,9 +84,7 @@ export function storedTextLayout(text: Pick<TextDrawing, 'box' | 'size' | 'wrap'
 export function textDrawingRecord(text: TextDrawing): Drawing {
   const drawing: Drawing = { id: text.id, kind: TEXT_KIND };
   if (text.graph != null) drawing.graph = text.graph;
-  if (text.color != null) drawing.color = text.color;
-  drawing.text = text.text;
-  return { ...drawing, ...storedTextLayout(text) };
+  return { ...drawing, ...storedStyle(TEXT_STYLE, text, DEFAULT_TEXT_STYLE), text: text.text, ...storedTextLayout(text) };
 }
 
 export function textLinesOf(text: string): string[] {

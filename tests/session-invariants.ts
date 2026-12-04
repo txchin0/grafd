@@ -5,6 +5,8 @@
 import { parseFlow, serializeFlow, type FlowDocument, type FlowNode } from '../src/shared/flow-format.js';
 import { allNodes, buildModel, contextBlockNamed, regionRectOf } from '../src/client/flow-doc.js';
 import { movingRegionGroupFor } from '../src/client/canvas/region-gestures.js';
+import { layOutModelEdges, type EdgeGeometryMap } from '../src/client/canvas/edge-layout.js';
+import type { Selected } from '../src/client/canvas/canvas-selection.js';
 import { rectContainsRect } from '../src/shared/rect-math.js';
 import { lintFlowFile } from '../src/shared/flow-lint.js';
 import { lintCanvasLayer } from '../src/shared/canvas-layer-lint.js';
@@ -36,12 +38,14 @@ export function differingPaths(expected: FileSnapshot, actual: FileSnapshot): st
 
 // Every file the editor leaves behind is one it can read back without losing anything: a .flow
 // lints without errors (content dropped or misread) and is a fixed point of parse → serialize,
-// and a canvas layer lints without errors against its graph.
-export function fileViolations(snapshot: FileSnapshot): Violation[] {
+// and a canvas layer lints without warnings against its graph, with no entry left behind.
+// `imageFiles` is every picture the workspace's image folder holds: a layer that names one that is
+// not there would draw an empty box where the user put a picture.
+export function fileViolations(snapshot: FileSnapshot, imageFiles: ReadonlySet<string>): Violation[] {
   const violations: Violation[] = [];
   for (const [path, text] of snapshot) {
     if (isFlowPath(path)) violations.push(...flowFileViolations(path, text));
-    else if (isCanvasLayerPath(path)) violations.push(...layerFileViolations(path, text, snapshot.get(flowPathOfCanvasLayer(path)) ?? null));
+    else if (isCanvasLayerPath(path)) violations.push(...layerFileViolations(path, text, snapshot.get(flowPathOfCanvasLayer(path)) ?? null, imageFiles));
   }
   return violations;
 }
@@ -64,9 +68,16 @@ function flowFileViolations(path: string, text: string): Violation[] {
   return violations;
 }
 
-function layerFileViolations(path: string, text: string, flowText: string | null): Violation[] {
-  return lintCanvasLayer(text, flowText)
-    .filter((diagnostic) => diagnostic.severity === 'error')
+// What the layer linter only mentions, as info, because an edit made outside the editor always
+// leaves some behind: an entry whose node, edge, region, drawing or `graph:` block is gone. The
+// editor's own edits move or drop those entries, so one left behind is a look lost or a leak.
+const LEFT_BEHIND_BY_AN_EDIT: ReadonlySet<string> = new Set(['stale-canvas-entry', 'stale-group-member', 'unknown-drawing-graph']);
+
+// The layer linter reports nothing as an error — a broken layer only costs looks — so the editor
+// is held to its warnings too: it never writes what it would itself flag as probably a mistake.
+function layerFileViolations(path: string, text: string, flowText: string | null, imageFiles: ReadonlySet<string>): Violation[] {
+  return lintCanvasLayer(text, flowText, imageFiles)
+    .filter((diagnostic) => diagnostic.severity !== 'info' || LEFT_BEHIND_BY_AN_EDIT.has(diagnostic.rule))
     .map((diagnostic) => ({ invariant: 'written canvas layer lints clean', detail: `${path} ${diagnostic.rule} — ${diagnostic.message}` }));
 }
 
@@ -145,34 +156,52 @@ function regionsResized(beforeDoc: FlowDocument, afterDoc: FlowDocument): boolea
 // The selection only ever holds things that exist: nodes some loaded document still contains,
 // regions of the model on screen, strokes still in their file's layer.
 export function selectionViolations(editor: HeadlessEditor): Violation[] {
+  return editor.core.view.selected.all().flatMap((item) => {
+    const gone = whyNoLongerLive(editor, item);
+    return gone ? [{ invariant: 'selection holds only live objects', detail: gone }] : [];
+  });
+}
+
+// Why a selected thing is not there to be selected, or null while it is. One answer per kind of
+// thing a selection can hold, so a kind added to it does not compile until it has one here.
+function whyNoLongerLive(editor: HeadlessEditor, item: Selected): string | null {
   const { core } = editor;
-  const view = core.view;
-  const violations: Violation[] = [];
-  for (const node of view.selection) {
-    const live = node.id ? core.findNode(node.id) : null;
-    if (live !== node) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `node ${node.name} (${node.id}) is selected but no document holds it` });
+  switch (item.kind) {
+    case 'node': {
+      const { node } = item;
+      const live = node.id ? core.findNode(node.id) : null;
+      return live === node ? null : `node ${node.name} (${node.id}) is selected but no document holds it`;
+    }
+    case 'edge': {
+      const { edge } = item;
+      const drawn = core.findEdgeWhere((candidate) => candidate === edge);
+      return drawn ? null : `edge ${edge.from.name} -> ${edge.spec.target} is selected but not on the canvas`;
+    }
+    case 'region':
+      return core.view.model.contexts.includes(item.context) ? null : `region ${item.context.block.name} is selected but not in the model`;
+    case 'drawing': {
+      const flowPath = item.drawing.model.sourcePath;
+      const layerText = flowPath ? editor.workspace.file(canvasLayerPathOf(flowPath)) : null;
+      const stored = parseCanvasLayer(layerText).drawings.some((entry) => entry.id === item.drawing.id);
+      return stored ? null : `stroke ${item.drawing.id} is selected but not in ${flowPath}'s layer`;
     }
   }
-  for (const edge of view.selectedEdges) {
-    if (!core.findEdgeWhere((candidate) => candidate === edge)) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `edge ${edge.from.name} -> ${edge.spec.target} is selected but not on the canvas` });
-    }
-  }
-  for (const region of view.selectedRegions) {
-    if (!view.model.contexts.includes(region)) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `region ${region.block.name} is selected but not in the model` });
-    }
-  }
-  for (const drawing of view.selectedDrawings) {
-    const flowPath = drawing.model.sourcePath;
-    const layerText = flowPath ? editor.workspace.file(canvasLayerPathOf(flowPath)) : null;
-    const stored = parseCanvasLayer(layerText).drawings.some((entry) => entry.id === drawing.id);
-    if (!stored) {
-      violations.push({ invariant: 'selection holds only live objects', detail: `stroke ${drawing.id} is selected but not in ${flowPath}'s layer` });
-    }
-  }
-  return violations;
+}
+
+// What the canvas last painted is what its model says now: every edge of the graph on screen runs
+// where laying it out afresh puts it. A change that reaches an edge's route without a repaint —
+// its look re-keyed under it, a layer swapped in — leaves it painted, and answering presses, where
+// it no longer runs.
+export function stalePaintViolations(editor: HeadlessEditor): Violation[] {
+  const { view } = editor.core;
+  const laidOutAfresh: EdgeGeometryMap = new Map();
+  layOutModelEdges(view.model, laidOutAfresh);
+  return view.model.edges.flatMap((edge) => {
+    const painted = JSON.stringify(view.edgeGeometryOf(edge)?.path ?? null);
+    const expected = JSON.stringify(laidOutAfresh.get(edge)?.path ?? null);
+    if (painted === expected) return [];
+    return [{ invariant: 'the canvas paints every edge where it runs', detail: `edge ${edge.from.name} -> ${edge.spec.target} is painted somewhere its model no longer puts it` }];
+  });
 }
 
 export interface HistoryGrowth {

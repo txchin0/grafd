@@ -1,4 +1,4 @@
-import type { CanvasView, TitlePlacement } from './canvas/canvas-view.js';
+import type { CanvasView, DescriptionPlacement, TitlePlacement } from './canvas/canvas-view.js';
 import { handFontAt } from './canvas/node-metrics.js';
 
 // Deeply nested or zoomed-out titles are drawn far too small to type into, so the overlay stops
@@ -74,4 +74,26 @@ export function positionInlineTitlePanel(
   placement: TitlePlacement,
 ): void {
   positionInlineTitle(panel, input, view, placement);
+}
+
+// A description wraps over as many lines as it is given, so its overlay starts where the drawn
+// lines start and grows downward to fit what has been typed, rather than centring on one line.
+export function positionInlineDescription(
+  textarea: HTMLTextAreaElement,
+  view: CanvasView,
+  placement: DescriptionPlacement,
+): void {
+  const band = view.worldRectToScreen(placement.rect);
+  const typingScale = Math.max(1, MIN_FONT_PX / (placement.fontPx * placement.screenScale));
+  const fontPx = placement.fontPx * placement.screenScale * typingScale;
+  const width = Math.max(band.w * typingScale, MIN_WIDTH_PX);
+  textarea.style.left = `${Math.round(band.x + band.w / 2 - width / 2)}px`;
+  textarea.style.top = `${Math.round(band.y)}px`;
+  textarea.style.width = `${Math.round(width)}px`;
+  textarea.style.font = handFontAt(fontPx);
+  textarea.style.lineHeight = `${placement.lineHeight * placement.screenScale * typingScale}px`;
+  textarea.style.textAlign = placement.align;
+  textarea.style.color = placement.color;
+  textarea.style.height = '0px';
+  textarea.style.height = `${Math.max(textarea.scrollHeight, Math.round(band.h * typingScale))}px`;
 }

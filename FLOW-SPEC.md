@@ -1,6 +1,6 @@
 # .flow Format Specification
 
-**Version:** flow/1.7
+**Version:** flow/1.8
 **Status:** Draft
 
 ## Revision History
@@ -15,6 +15,7 @@
 | flow/1.5 | The root `SPEC.flow` file is removed from the format. The workspace manifest (`grafd.manifest.json`) declares the format version in its `flowVersion` field, which agents read alongside the `entrypoint`; the manifest is the single source of truth for which version applies to the whole workspace. |
 | flow/1.6 | A `context:` block may be an item of a local `graph:` block, indented one level under the `graph:` header, so an inline subgraph can declare its own regions. Membership is per graph scope; provider names stay unique in the file. Nested `graph:` blocks remain illegal. |
 | flow/1.7 | All visual styling — node shapes, edge colours, and any later decoration — lives in a separate editor-owned file beside each graph, its canvas layer (`<file>.flow.canvas.json`), and never in the `.flow` itself. Layout (`id`, `pos`) stays in the `.flow`. Agents never read or write a canvas layer; they rename, move, and delete it together with its `.flow`. The `.flow` grammar is unchanged. |
+| flow/1.8 | A `description` value may span lines: inside it, `\n` is a line break and `\\` a backslash ([Section 3.2](#32-syntax-rules)). The property itself stays on one line of the file. Any other backslash is literal, so a description written for an earlier version reads the same. |
 
 ---
 
@@ -59,6 +60,7 @@ project/
   grafd.manifest.json     # Workspace manifest (format version + entrypoint)
   main.flow              # Root graph (entry point)
   main.flow.canvas.json  # Optional canvas layer: main.flow's styling (editor-owned)
+  grafd.images/          # Optional: pictures pasted onto canvases (editor-owned)
   auth/
     login.flow           # Referenced graph
     logout.flow
@@ -132,7 +134,8 @@ The `expand` property does not appear in the preamble — the file itself *is* t
 - **Graph-body items:** Items of a `graph:` block are indented one level under the `graph:` header. Those items are nodes and `context:` blocks — the same kinds the file body holds, except another `graph:`. A `context:` line at that indent belongs to the `graph:` header, not to the node above it. Write the `context:` block immediately under the header, then the nodes, the same order a file body typically uses.
 - **Encoding:** UTF-8.
 - **Comments:** Lines starting with `#` are comments. The LLM ignores them.
-- **Node names:** Cannot contain `:`  (colon followed by space). Enforced by the frontend. Node names must not contain a double quote `"` — the format has no escapes, and a quote would end a labelled edge's label early wherever the name is its target — and must not start with `#`, which would turn the node's own line into a comment. Node names must also not contain `{` or `}` — braces appear only on edges: a trailing `{Inner Node}` on an edge target names a node inside the target subgraph (see [Section 5.7](#57-targeting-a-node-inside-a-subgraph)), and a leading `{Inner Source}` prefix names a node inside the owning subgraph that the edge leaves from (see [Section 5.8](#58-originating-an-edge-from-a-node-inside-a-subgraph)).
+- **Node names:** Cannot contain `:`  (colon followed by space). Enforced by the frontend. Node names must not contain a double quote `"` — the format has no way to escape one, and a quote would end a labelled edge's label early wherever the name is its target — and must not start with `#`, which would turn the node's own line into a comment. Node names must also not contain `{` or `}` — braces appear only on edges: a trailing `{Inner Node}` on an edge target names a node inside the target subgraph (see [Section 5.7](#57-targeting-a-node-inside-a-subgraph)), and a leading `{Inner Source}` prefix names a node inside the owning subgraph that the edge leaves from (see [Section 5.8](#58-originating-an-edge-from-a-node-inside-a-subgraph)).
+- **Multi-line descriptions:** Every property sits on one line of the file, but a `description` (on a node, in a preamble, or on a `context:` block) may say more than one line: inside its value, `\n` stands for a line break and `\\` for a backslash. A backslash followed by anything else is an ordinary character. `description: "Charges the card\nRetries twice on timeout"` is two lines of description.
 - **Node uniqueness:** Node names must be unique within a single graph. Enforced by the frontend.
 - **Blank lines:** Optional. Used for visual separation between nodes. No semantic meaning.
 
@@ -162,7 +165,7 @@ All properties are optional. A node can have any combination:
 
 | Property      | Description                                                                                                                                                 |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `description` | Free-form text providing detail, constraints, or guidance for the LLM                                                                                       |
+| `description` | Free-form text providing detail, constraints, or guidance for the LLM. `\n` breaks a line ([Section 3.2](#32-syntax-rules))                                 |
 | `expand`      | References another graph that defines this node's internals. See [Section 6: Expansion](#6-expansion)                                                       |
 | `on_error`    | Error handler for this specific node. See [Section 7: Error Handling](#7-error-handling)                                                                    |
 | `updates`     | Lists context providers this node modifies. See [Section 8: Context](#8-context-providers)                                                                  |
@@ -824,6 +827,8 @@ Editor-owned properties are the one part of a `.flow` file that a future version
 
 Every visual style the editor offers is stored outside the `.flow`, in the graph's canvas layer: a JSON file named after its graph with `.canvas.json` appended (`auth/login.flow` → `auth/login.flow.canvas.json`). The editor writes it only while it holds something; a graph with no styling has no canvas layer.
 
+A picture pasted onto a canvas is not kept inside the layer. It is a file in the workspace's image folder, `grafd.images/` at the workspace root beside the manifest, named by a hash of its own bytes (`grafd.images/3f2a…c1.png`), and the layer names that path. One folder serves every graph in the workspace, so a picture used by several graphs is stored once, and renaming, moving or copying a `.flow` moves no picture. A layer may instead hold a picture inline, as a `data:` URL; the editor reads both and writes the file form.
+
 A canvas layer is entirely editor-owned. Its content is not part of this format — it records node shapes and text sizes and how each edge is drawn (its colour, line style, arrowheads, bend, and the angle either end is pinned to on its node), keyed by node `id` and by a key derived from each edge, each region's colour and background, keyed by its `context:` block's name, free drawings, free text, free arrows and pasted images, filed under the graph scope they were made in (the file body, or a `graph:` block by name), groups of drawings the editor moves as one, and whatever decoration later editor versions add — and nothing in it changes what a graph means. There is no style property in the `.flow` grammar: a `shape:` or `color:` line in a `.flow` is an unknown property, not a style.
 
 **Rules for agents:**
@@ -832,10 +837,11 @@ A canvas layer is entirely editor-owned. Its content is not part of this format 
 - **Never** put styling into a `.flow`. The format has nowhere to put it.
 - **Rename or move** a canvas layer together with its `.flow`, keeping the `.canvas.json` suffix on the new name. **Delete** it together with its `.flow`.
 - When creating a `.flow` at a path where a canvas layer already sits with no `.flow` beside it, **delete** that leftover first — it belongs to a graph that no longer exists.
-- Preserving node `id`s ([Section 11.2](#112-rules-for-agents)) is all it takes to preserve the styling of the nodes you keep. Edge styling is keyed by what the edge says, so an edge you relabel or retarget loses its style; that is expected, and the editor reports the leftover entry as unused rather than as an error.
-- A region's look is filed under its `context:` block's name, so a block you rename or remove loses it. That is expected, and reported as an unused entry like an edge's.
+- **Leave `grafd.images/` alone.** Never rename, edit or delete a file in it, and move the folder only together with the whole workspace: a layer finds its pictures by their names there. A picture no graph uses any more is harmless, and the editor's export leaves it behind.
+- Preserving node `id`s ([Section 11.2](#112-rules-for-agents)) is all it takes to preserve the styling of the nodes you keep. Edge styling is keyed by what the edge says. An edge you only relabel keeps its style when it can still be told apart — it is the one edge between its two nodes whose label changed. An edge you retarget loses its style; that is expected, and the editor reports the leftover entry as unused rather than as an error.
+- A region's look is filed under its `context:` block's name. A block you rename keeps its look only if the editor has the file open as you rename it, where it can see which block became which; otherwise, and when you remove a block, the look is lost. That is expected, and reported as an unused entry like an edge's.
 - A free arrow in the canvas layer joins nothing and means nothing: only an edge in the `.flow` connects two nodes. An arrow on the canvas that no `.flow` line declares is a free arrow, and is never part of the graph.
-- Drawings (including free text, free arrows and images) made inside a `graph:` block are filed under the block's name, so a block you rename or remove leaves its drawings behind, unshown. That is expected too, and reported the same way.
+- Drawings (including free text, free arrows and images) made inside a `graph:` block are filed under the block's name, so a block you remove leaves its drawings behind, unshown — as does one you rename, unless the editor has the file open as you rename it. That is expected too, and reported the same way.
 
 ---
 

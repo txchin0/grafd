@@ -4,14 +4,16 @@
 // node never moves it. It is drawn with the line and heads an edge can have.
 
 import {
-  isArrowhead,
-  isLineStyle,
+  arrowheadField,
+  lineStyleField,
   type Arrowhead,
   type EdgeEnd,
   type LineStyle,
+  type LineWording,
 } from './canvas-edge-style.js';
-import { isLayerColor, type Drawing } from './canvas-layer.js';
+import { colorField, type Drawing } from './canvas-layer.js';
 import { roundCoordinate, isFiniteNumber, type DrawingPoint } from './drawing-geometry.js';
+import { choiceField, readStyle, storedStyle, type StyleSchema } from './style-schema.js';
 
 export const ARROW_KIND = 'arrow';
 
@@ -31,23 +33,49 @@ export const EDGE_ARROW_WIDTH: ArrowWidth = 'thin';
 // drawn with (client/canvas/arrowheads.ts), which a test holds to this.
 export const ARROWHEAD_REACH = 14;
 
-export interface ArrowDrawing {
-  kind: typeof ARROW_KIND;
-  id: string;
-  graph: string | null;
+export interface ArrowStyle {
   // A colour slot or `#rrggbb`; null draws in the theme's edge colour, as an edge with none is.
   color: string | null;
   width: ArrowWidth;
   line: LineStyle;
   startHead: Arrowhead;
   endHead: Arrowhead;
+}
+
+export interface ArrowDrawing extends ArrowStyle {
+  kind: typeof ARROW_KIND;
+  id: string;
+  graph: string | null;
   // Where it starts, then where it points.
   points: [DrawingPoint, DrawingPoint];
 }
 
-export function isArrowWidth(value: unknown): value is ArrowWidth {
-  return (ARROW_WIDTHS as readonly unknown[]).includes(value);
-}
+export const DEFAULT_ARROW_STYLE: ArrowStyle = {
+  color: null,
+  width: DEFAULT_ARROW_WIDTH,
+  line: DEFAULT_ARROW_LINE,
+  startHead: DEFAULT_ARROW_START_HEAD,
+  endHead: DEFAULT_ARROW_END_HEAD,
+};
+
+const ARROW_LINE_WORDING: LineWording = {
+  drawn: 'arrow',
+  lineCode: 'unknown-arrow-line',
+  lineDrawnInstead: 'the arrow is drawn solid',
+};
+
+export const ARROW_STYLE: StyleSchema<ArrowStyle> = {
+  color: colorField({ code: 'invalid-arrow-color', called: 'colour', drawnInstead: 'the arrow is drawn in the default ink' }),
+  width: choiceField(ARROW_WIDTHS, {
+    code: 'unknown-arrow-width',
+    called: 'width',
+    drawnInstead: 'the arrow is drawn medium',
+    choicesCalled: 'Widths',
+  }),
+  line: lineStyleField(ARROW_LINE_WORDING),
+  startHead: arrowheadField('start', DEFAULT_ARROW_START_HEAD, ARROW_LINE_WORDING),
+  endHead: arrowheadField('end', DEFAULT_ARROW_END_HEAD, ARROW_LINE_WORDING),
+};
 
 // Null for anything that is not a drawable arrow. A bad colour, width, line or head only costs the
 // arrow that styling; without exactly two points there is nothing to draw.
@@ -60,11 +88,7 @@ export function arrowDrawingOf(drawing: Drawing): ArrowDrawing | null {
     kind: ARROW_KIND,
     id: drawing.id,
     graph: drawing.graph ?? null,
-    color: isLayerColor(drawing.color) ? drawing.color : null,
-    width: isArrowWidth(drawing.width) ? drawing.width : DEFAULT_ARROW_WIDTH,
-    line: isLineStyle(drawing.line) ? drawing.line : DEFAULT_ARROW_LINE,
-    startHead: isArrowhead(drawing.startHead) ? drawing.startHead : DEFAULT_ARROW_START_HEAD,
-    endHead: isArrowhead(drawing.endHead) ? drawing.endHead : DEFAULT_ARROW_END_HEAD,
+    ...readStyle(ARROW_STYLE, drawing, DEFAULT_ARROW_STYLE),
     points,
   };
 }
@@ -79,17 +103,10 @@ function isCoordinatePair(value: unknown): value is [number, number] {
   return Array.isArray(value) && value.length === 2 && value.every(isFiniteNumber);
 }
 
-// Defaults are never written, as a stroke's default width is not.
 export function arrowDrawingRecord(arrow: ArrowDrawing): Drawing {
   const drawing: Drawing = { id: arrow.id, kind: ARROW_KIND };
   if (arrow.graph != null) drawing.graph = arrow.graph;
-  if (arrow.color != null) drawing.color = arrow.color;
-  if (arrow.width !== DEFAULT_ARROW_WIDTH) drawing.width = arrow.width;
-  if (arrow.line !== DEFAULT_ARROW_LINE) drawing.line = arrow.line;
-  if (arrow.startHead !== DEFAULT_ARROW_START_HEAD) drawing.startHead = arrow.startHead;
-  if (arrow.endHead !== DEFAULT_ARROW_END_HEAD) drawing.endHead = arrow.endHead;
-  drawing.points = storedArrowPoints(arrow.points);
-  return drawing;
+  return { ...drawing, ...storedStyle(ARROW_STYLE, arrow, DEFAULT_ARROW_STYLE), points: storedArrowPoints(arrow.points) };
 }
 
 export function storedArrowPoints(points: readonly DrawingPoint[]): [number, number][] {

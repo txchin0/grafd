@@ -4,6 +4,7 @@
 
 import { placeNodes } from './auto-layout.js';
 import type { CanvasLayer, NodeShape } from './canvas-layer.js';
+import { adoptOrphanedEdgeLooks } from './canvas-layer-reconcile.js';
 import type { EdgeBend } from './canvas-edge-style.js';
 import {
   arrangeGraphScope,
@@ -24,8 +25,11 @@ export interface ScopeScore {
   arranged: number;
 }
 
-export function scoreDocumentText(text: string, layer: CanvasLayer | null): ScopeScore[] {
+export function scoreDocumentText(text: string, layerAsRead: CanvasLayer | null): ScopeScore[] {
   const doc = parseFlow(text);
+  // Scored as the canvas draws it: an edge relabelled since its look was given still has it.
+  const layer = layerAsRead ? { ...layerAsRead } : null;
+  if (layer) adoptOrphanedEdgeLooks(layer, doc);
   const arrangedCopy = parseFlow(text);
   const scopes = graphScopesOf(doc);
   const copies = graphScopesOf(arrangedCopy);

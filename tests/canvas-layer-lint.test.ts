@@ -40,6 +40,11 @@ describe('lintCanvasLayer', () => {
     expect(rulesOf('{ nope')).toEqual(['warning canvas-layer-unreadable']);
   });
 
+  it('warns about a layer written in a later format, and says nothing more about what it cannot read', () => {
+    const later = JSON.stringify({ format: 'grafd-canvas/2', nodes: { anything: { shape: 'a shape of the future' } } });
+    expect(rulesOf(later)).toEqual(['warning canvas-layer-later-format']);
+  });
+
   it('warns about a layer with no .flow beside it', () => {
     expect(rulesOf(layerText({}), null)).toEqual(['warning canvas-layer-without-flow']);
   });

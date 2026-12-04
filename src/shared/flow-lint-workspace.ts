@@ -29,6 +29,9 @@ export interface WorkspaceLintInput {
   files: WorkspaceFile[];
   // The `<file>.flow.canvas.json` sidecars found in the workspace.
   canvasLayers?: WorkspaceFile[];
+  // Every path in the workspace's image folder, where it can be listed; an image drawn from a file
+  // that is not among them is then reported.
+  imageFiles?: string[];
   manifest?: WorkspaceManifest | null;
 }
 
@@ -64,9 +67,10 @@ export function lintWorkspace(input: WorkspaceLintInput): FileDiagnostics[] {
 
 function lintCanvasLayers(input: WorkspaceLintInput): FileDiagnostics[] {
   const flowTexts = new Map(input.files.map((file) => [file.path, file.text]));
+  const imageFiles = input.imageFiles ? new Set(input.imageFiles) : null;
   return (input.canvasLayers ?? []).map((layer) => ({
     path: layer.path,
-    diagnostics: lintCanvasLayer(layer.text, flowTexts.get(flowPathOfCanvasLayer(layer.path)) ?? null),
+    diagnostics: lintCanvasLayer(layer.text, flowTexts.get(flowPathOfCanvasLayer(layer.path)) ?? null, imageFiles),
   }));
 }
 

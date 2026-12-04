@@ -111,10 +111,109 @@ describe('deleting a node from its context menu', () => {
     const a = nodeOnDisk(editor, 'A')!;
 
     await editor.rightClick(centerOf(a));
-    await editor.chooseMenuItem('Delete');
+    await editor.chooseMenuItem('Delete node');
 
     expect(nodeOnDisk(editor, 'A')).toBeUndefined();
     expect(membersOnDisk(editor, 'Auth')).toEqual([]);
+  });
+});
+
+// The region's one member declares that it updates it, which deleting the region strips (R33).
+const UPDATED_REGION_FLOW = `---
+name: Regions
+---
+
+context: Auth
+  nodes:
+    - A
+
+A
+  id: a-1
+  pos: 200, 200, 200, 88
+  updates: [Auth]
+
+B
+  id: b-1
+  pos: 800, 200, 200, 88
+`;
+
+describe('deleting a region that a node updates', () => {
+  async function openWithAuthSelected(): Promise<HeadlessEditor> {
+    const editor = await createHeadlessEditor({ [FLOW_PATH]: UPDATED_REGION_FLOW }, { open: FLOW_PATH });
+    editor.core.view.selectRegion('Auth');
+    return editor;
+  }
+
+  function regionsOnDiskNamed(editor: HeadlessEditor): string[] {
+    return parseFlow(editor.workspace.file(FLOW_PATH)!).items.flatMap((item) => (item.kind === 'context' ? [item.block.name] : []));
+  }
+
+  function lastMenuLabels(editor: HeadlessEditor): string[] {
+    return (editor.menus[editor.menus.length - 1] ?? []).flatMap((item) => ('label' in item ? [item.label] : []));
+  }
+
+  it('warns before the Delete key takes it, and takes it and the update in one undo step once told to', async () => {
+    const editor = await openWithAuthSelected();
+    const before = editor.workspace.file(FLOW_PATH);
+
+    editor.core.runCommand('delete');
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+    const [warning] = lastMenuLabels(editor);
+    expect(warning).toContain('A updates Auth');
+
+    await editor.chooseMenuItem(warning);
+    expect(regionsOnDiskNamed(editor)).toEqual([]);
+    expect(nodeOnDisk(editor, 'A')!.props.some((prop) => prop.key === 'updates')).toBe(false);
+
+    editor.core.undo();
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+  });
+
+  it('deletes nothing when the warning is turned down', async () => {
+    const editor = await openWithAuthSelected();
+    const before = editor.workspace.file(FLOW_PATH);
+
+    editor.core.runCommand('delete');
+    await editor.settle();
+    await editor.chooseMenuItem('Cancel');
+
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+    expect(editor.core.session.undoDepth).toBe(0);
+  });
+
+  it('warns alike from the region editor\'s delete button, a cut and the region\'s own menu', async () => {
+    const deletesAskedFor: [string, (editor: HeadlessEditor) => Promise<void>][] = [
+      ['the region editor', async (editor) => editor.core.deleteRegionsAction([regionTarget(editor, 'Auth')])],
+      ['a cut', async (editor) => { editor.core.runCommand('cut'); }],
+      ['its menu', async (editor) => {
+        await editor.rightClick({ x: 200 + 60, y: 200 - 24 });
+        await editor.chooseMenuItem('Delete region (keeps its nodes)');
+      }],
+    ];
+    for (const [asker, askToDelete] of deletesAskedFor) {
+      const editor = await openWithAuthSelected();
+      const menusBefore = editor.menus.length;
+      await askToDelete(editor);
+      await editor.settle();
+      expect(regionsOnDiskNamed(editor), asker).toEqual(['Auth']);
+      expect(editor.menus.length, asker).toBeGreaterThan(menusBefore);
+      expect(lastMenuLabels(editor)[0], asker).toContain('A updates Auth');
+      disposeHeadlessEditor();
+    }
+  });
+
+  it('does not stop to warn when no node updates what goes', async () => {
+    const editor = await openRegionedFlow();
+    editor.core.view.selectRegion('Auth');
+    const menusBefore = editor.menus.length;
+
+    editor.core.runCommand('delete');
+    await editor.settle();
+
+    expect(editor.menus.length).toBe(menusBefore);
+    expect(parseFlow(editor.workspace.file(FLOW_PATH)!).items.some((item) => item.kind === 'context')).toBe(false);
   });
 });
 
@@ -124,9 +223,7 @@ function regionTarget(editor: HeadlessEditor, name: string): RegionTarget {
 }
 
 function styleRegion(editor: HeadlessEditor, name: string, patch: RegionStylePatch): void {
-  const region = regionTarget(editor, name);
-  const owner = editor.core.contextOps.ownerOfRegion(region);
-  editor.core.applyLayerEdit(owner, () => editor.core.layerSync.setRegionStyle(owner, region.block, patch));
+  editor.core.applyRegionStyleEdit(regionTarget(editor, name), patch);
 }
 
 function regionsOnDisk(editor: HeadlessEditor, flowPath = FLOW_PATH): Record<string, unknown> | undefined {
@@ -166,9 +263,7 @@ describe('styling a region', () => {
   it('takes the looks of a graph block\'s regions along when the block is extracted into a file', async () => {
     const editor = await createHeadlessEditor({ [FLOW_PATH]: NESTED_REGION_FLOW }, { open: FLOW_PATH });
     const host = nodeOnDisk(editor, 'Checkout')!;
-    const owner = { doc: editor.core.openFlow()!.doc, path: FLOW_PATH };
-    const session = contextBlockNamed(owner.doc, 'Session')!;
-    editor.core.applyLayerEdit(owner, () => editor.core.layerSync.setRegionStyle(owner, session, { color: 'green' }));
+    styleRegion(editor, 'Session', { color: 'green' });
     await editor.settle();
 
     await editor.rightClick(centerOf(host));
@@ -185,8 +280,7 @@ describe('styling a region', () => {
 describe('sizing a node\'s text', () => {
   function sizeText(editor: HeadlessEditor, name: string, textSize: NodeTextSize): void {
     const node = allNodes(editor.core.openFlow()!.doc).find((candidate) => candidate.name === name)!;
-    const owner = editor.core.ownerOf(node);
-    editor.core.applyLayerEdit(owner, () => editor.core.layerSync.setTextSize(owner, node, textSize));
+    editor.core.applyTextSizeEdit(node, textSize);
   }
 
   function titleFontPxOf(editor: HeadlessEditor, name: string): number {
@@ -262,7 +356,7 @@ describe('writing with the text tool', () => {
     const [text] = textsOnDisk(editor);
     expect(text).toMatchObject({ kind: 'text', text: 'Hello\nworld' });
     expect((text.box as number[]).slice(0, 2)).toEqual([PLACED_AT.x, PLACED_AT.y]);
-    expect(editor.core.view.selectedDrawings.map((drawing) => drawing.id)).toEqual([text.id]);
+    expect(editor.core.view.selected.drawings().map((drawing) => drawing.id)).toEqual([text.id]);
 
     editor.core.undo();
     await editor.settle();
@@ -334,5 +428,33 @@ A
     const { editor, ghostCenter } = await openWithGhost();
     await editor.drag([ghostCenter, { x: ghostCenter.x + 40, y: ghostCenter.y + 30 }]);
     expect(nodeOnDisk(editor, 'Missing')).toBeUndefined();
+  });
+});
+
+describe('a description with line breaks', () => {
+  it('is written to the .flow on one line, and one undo step takes it back', async () => {
+    const editor = await openRegionedFlow();
+    const before = editor.workspace.file(FLOW_PATH);
+    editor.core.applyDescriptionEdit(editor.core.findNode('a-1')!, 'Charges the card\nRetries twice');
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toContain('  description: "Charges the card\\nRetries twice"\n');
+    expect(editor.core.descriptionOf(editor.core.findNode('a-1')!)).toBe('Charges the card\nRetries twice');
+
+    editor.core.undo();
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toBe(before);
+  });
+
+  it('lands in the preamble of the file a node expands into', async () => {
+    const editor = await createHeadlessEditor({
+      [FLOW_PATH]: 'Checkout\n  id: checkout-1\n  pos: 200, 200, 200, 88\n  expand: [Checkout](checkout.flow)\n',
+      'checkout.flow': '---\nname: Checkout\n---\n\nPay\n  id: pay-1\n  pos: 0, 0, 200, 88\n',
+    }, { open: FLOW_PATH });
+    const checkout = editor.core.findNode('checkout-1')!;
+    await editor.core.ensureExpandTarget(checkout);
+    editor.core.applyDescriptionEdit(checkout, 'Cart\nPayment');
+    await editor.settle();
+    expect(editor.workspace.file('checkout.flow')).toContain('description: "Cart\\nPayment"');
+    expect(editor.workspace.file(FLOW_PATH)).not.toContain('description');
   });
 });

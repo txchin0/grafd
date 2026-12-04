@@ -448,6 +448,22 @@ html, body {
   line-height: 1;
 }
 
+/* Edits a node's description in place, over the lines the canvas draws; it grows downward with
+   what is typed and takes its font, size, colour and line height from the canvas. */
+#description-editor {
+  position: absolute;
+  z-index: 11;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  outline: 1px dashed var(--canvas-select, currentColor);
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
 /* Writes free text in place, over the text the canvas draws; it grows with what is typed and
    takes its font, size and colour from the canvas at the current zoom. */
 #text-drawing-editor {
@@ -632,8 +648,24 @@ html, body {
 .swatch.chosen { background: transparent; border-width: 2px; }
 
 /* The draw tool's pen: its colour and width, shown while drawing or while strokes are selected. */
-#draw-style { display: flex; gap: 8px; align-items: center; }
+#draw-style { position: relative; display: flex; gap: 8px; align-items: center; }
 #draw-style[hidden] { display: none; }
+/* An arrow has a line and two heads to choose as well, too many rows for the bar: they hang in a
+   strip of their own just under it, only while an arrow is being drawn or is selected. */
+#draw-arrow-style {
+  position: absolute;
+  top: calc(100% + 14px);
+  right: 0;
+  z-index: 5;
+  display: flex;
+  gap: 10px;
+  padding: 6px 8px;
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+}
+#draw-arrow-style[hidden] { display: none; }
+#draw-arrow-style .choice-row { flex-wrap: nowrap; }
 #draw-style .swatch-default::after { background: var(--canvas-ink); }
 
 /* A region's default colour is the theme's; its default background follows the region's colour,

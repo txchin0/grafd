@@ -22,7 +22,7 @@ import {
   setPreambleField,
   getProp,
   setProp,
-  quoteValue,
+  quoteDescription,
   collapseToSingleLine,
   parseExpandLink,
   resolvedExpandPath,
@@ -43,13 +43,15 @@ import { arrangeGraphScope, type DocumentEdge, type LayerReading, type PlannedBe
 import * as FlowDoc from './flow-doc.js';
 import type { FlowModel, MembershipChange, ModelContext, ModelEdge } from './flow-doc.js';
 import type { Point } from './geometry.js';
-import { CanvasView, type ContextTarget, type EdgeDrop } from './canvas/canvas-view.js';
-import { storedDrawingOf, type DrawingMove, type StoredDrawing } from './canvas/drawing-selection.js';
+import { CanvasView, type ContextTarget, type EdgeDrop, type RegionTarget } from './canvas/canvas-view.js';
+import { storedDrawingOf, type DrawingMove, type DrawingSelection, type StoredDrawing } from './canvas/drawing-selection.js';
+import { copiedCountsOf, deleteLabelFor, duplicateLabelFor, kindCountsOf, selectionIsCopyable } from './selectable-kinds.js';
 import type { TextEditRequest } from './text-drawing-editor.js';
 import { DEFAULT_TEXT_FONT_SIZE, isDrawableText } from '../shared/canvas-text.js';
 import { createDrawingOps, type CreationTarget } from './drawing-ops.js';
 import { pastedImageBox, type PreparedImage } from './pasted-image.js';
-import type { ImageDecoder } from './canvas/image-cache.js';
+import { decodeImageInBrowser, type ImageDecoder } from './canvas/image-cache.js';
+import { decodedInlineImage, imageFilePathFor, inlineImageSourceOf, isImageFilePath, mimeTypeOfImageFile } from '../shared/canvas-image.js';
 import type { MenuItem } from './context-menu.js';
 import type { EditorCommand } from './editor-commands.js';
 import {
@@ -71,12 +73,14 @@ import {
   isCanvasLayerPath,
   parseCanvasLayer,
   serializeCanvasLayer,
+  type NodeShape,
+  type NodeTextSize,
 } from '../shared/canvas-layer.js';
-import { drawingsForExtractedDocument } from '../shared/canvas-drawings.js';
+import { drawingsForExtractedDocument, type CanvasDrawing, type DrawingStylePatch } from '../shared/canvas-drawings.js';
 import { CanvasLayerStore } from './canvas-layer-store.js';
 import { createCanvasLayerSync } from './canvas-layer-sync.js';
-import { angleFieldOf, type EdgeEnd, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
-import { DEFAULT_ARROW_END_HEAD, DEFAULT_ARROW_LINE, DEFAULT_ARROW_START_HEAD } from '../shared/canvas-arrow.js';
+import { angleFieldOf, type EdgeEnd, type EdgeStyle, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
+import type { RegionStyle, RegionStylePatch } from '../shared/canvas-region-style.js';
 import { detachedArrowStyle } from './canvas/edge-end-gesture.js';
 import { dressModel } from './model-visuals.js';
 import type { Workspace, WorkspaceDelegate } from './workspace.js';
@@ -87,6 +91,17 @@ import { createContextOrchestration, type ContextOrchestration } from './context
 import { copyFlowPath, extractedFlowPath, findExistingFile } from './flow-paths.js';
 import { renameTargetPath, rewriteFileReferences, validateFlowRename } from './file-rename.js';
 
+// What one delete takes, by where each thing is written: nodes, edges and regions in .flow
+// documents, drawings in canvas layers.
+interface Deletion {
+  nodes: FlowNode[];
+  edges: ModelEdge[];
+  regions: RegionTarget[];
+  drawings: DrawingSelection[];
+}
+
+const NOTHING_TO_DELETE: Deletion = { nodes: [], edges: [], regions: [], drawings: [] };
+
 // The floating editors the core opens and closes as its commands require.
 export type EditorOverlays = Pick<
   Editors,
@@ -94,6 +109,7 @@ export type EditorOverlays = Pick<
   | 'openEdgeEditor'
   | 'openRegionEditor'
   | 'openTitleEditor'
+  | 'openDescriptionEditor'
   | 'openRegionNameEditor'
   | 'openTextEditor'
   | 'closeAll'
@@ -202,9 +218,9 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   // needs — the selection, the owning document of a node, the routed mutation — is reached
   // through callbacks, so nothing it depends on has to exist yet.
   const clipboard = createClipboard({
-    selection: () => [...view.selection],
+    selection: () => view.selected.nodes(),
     selectedRegions: () => view.selectedRegionTargets(),
-    selectedDrawings: () => view.selectedDrawings,
+    selectedDrawings: () => view.selected.drawings(),
     select: (nodes, regions, drawings) => {
       const contexts = regions
         .map((block) => view.model.contexts.find((context) => context.block === block))
@@ -231,7 +247,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function modelFor(flow: Omit<OpenFlow, 'model'>): FlowModel {
     const model = FlowDoc.buildModel(flow.doc, flow.scope);
     model.sourcePath = flow.path;
-    return dressModel(model, layers.layerFor(flow.path));
+    return dressModel(model, layerSync.layerDressing(flow.path, flow.doc));
   }
 
   function refresh(): void {
@@ -347,7 +363,10 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   // through objects no file holds any more — so it is abandoned, as Escape abandons it.
   function adoptWatchedText(path: string, text: string): void {
     if (view.cancelGesture()) view.flashNotice('Drag cancelled: the file changed on disk');
+    const replaced = loadedDocumentAt(path);
     const doc = session.adoptText(path, text);
+    // What the other tool renamed or relabelled takes its look along (canvas-layer-reconcile.ts).
+    if (replaced) layerSync.followOutsideEdit(path, replaced, doc);
     if (path === openFlow?.path) {
       adoptOpenDocument(doc);
       refresh();
@@ -625,7 +644,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   }
 
   function extractionTargetForSelection(): { owner: DocumentOwner; items: FlowItem[]; nodes: FlowNode[] } | null {
-    const nodes = [...view.selection];
+    const nodes = view.selected.nodes();
     if (nodes.length <= 1) return null;
     const owner = ownerOf(nodes[0]);
     const items = FlowDoc.containingItems(owner.doc, nodes[0]);
@@ -768,17 +787,9 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     refresh();
   }
 
-  // One delete, however many documents own the selection and however many others name what it
-  // removed — in `{Inner}` refinements or in a `nodes:` list (R42). The action boundary is the
-  // caller's: a mixed selection delete runs this and the region deletion in one step.
-  function deleteNodesAction(nodes: FlowNode[]): void {
-    session.runAction(() => writeNodesDeletion(nodes));
-    // A node inside a frame of another file is not looked for again when its frame redraws, so
-    // what was deleted is let go of here rather than left selected.
-    for (const node of nodes) view.selection.delete(node);
-    view.requestRender();
-  }
-
+  // However many documents own the nodes and however many others name what goes — in `{Inner}`
+  // refinements or in a `nodes:` list (R42) — this is one delete. The action boundary is the
+  // caller's (`writeDeletion`).
   function writeNodesDeletion(nodes: FlowNode[]): void {
     for (const { owner, itemGroups } of FlowDoc.groupNodesByOwner(nodes, ownerOf)) {
       // Captured before the delete, while the nodes are still resolvable in their document.
@@ -833,36 +844,56 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     return identities;
   }
 
-  function deleteSelection(): void {
-    const nodes = [...view.selection];
-    const edges = view.selectedEdges;
-    const regions = view.selectedRegionTargets();
-    const drawings = view.selectedDrawings;
-    const selectedKinds = [nodes.length, edges.length, regions.length, drawings.length].filter((count) => count > 0).length;
-    if (selectedKinds > 1) {
-      editors.closeAll();
-      // One mixed delete is one undo step: the edges, the nodes, the blocks, the strokes, the
-      // stripped `updates:` and the `inherits` rewrites all land together. Edges go first, while
-      // every node declaring one is still there to write it out of.
-      session.runAction(() => {
-        if (edges.length > 0) writeEdgeDeletions(edges);
-        if (nodes.length > 0) writeNodesDeletion(nodes);
-        if (regions.length > 0) contextOps.writeRegionDeletions(regions);
-        if (drawings.length > 0) drawingOps.deleteDrawings(drawings);
-      });
-      view.clearSelection();
-    } else if (drawings.length > 0) {
-      drawingOps.deleteDrawings(drawings);
-      view.clearSelection();
-    } else if (nodes.length > 0) {
-      editors.closeAll();
-      deleteNodesAction(nodes);
-    } else if (edges.length > 0) {
-      editors.closeAll();
-      session.runAction(() => writeEdgeDeletions(edges));
-    } else if (regions.length > 0) {
-      contextOps.deleteRegions(regions);
-    }
+  // Every way of deleting comes through here — the Delete key, a menu's Delete entry, a cut, an
+  // editor's delete button — so each of them warns alike before a region's deletion strips the
+  // `updates:` that named it (R33), once for everything a mixed delete takes (R53). `at` is where
+  // on the page the warning is shown. A warning waits on an answer, and is dropped if the
+  // documents it was asked about have been replaced by then.
+  function deleteAfterWarning(deletion: Deletion, at: Point = promptPoint()): void {
+    const continuation = session.suspendAction();
+    contextOps.confirmRegionDeletions(deletion.regions, at, () => {
+      continuation.resume(() => writeDeletion(deletion));
+    });
+  }
+
+  // One undo step whatever goes: the edges, the nodes, the blocks, the drawings, the stripped
+  // `updates:` and the `inherits` rewrites all land together (R53). Edges go first, while every
+  // node declaring one is still there to write it out of. Open editors close before anything
+  // goes, since one left open would be editing what is gone, and nothing stays selected: a node
+  // inside a frame of another file is not looked for again when its frame redraws.
+  function writeDeletion({ nodes, edges, regions, drawings }: Deletion): void {
+    editors.closeAll();
+    session.runAction(() => {
+      if (edges.length > 0) writeEdgeDeletions(edges);
+      if (nodes.length > 0) writeNodesDeletion(nodes);
+      if (regions.length > 0) contextOps.writeRegionDeletions(regions);
+      if (drawings.length > 0) drawingOps.deleteDrawings(drawings);
+    });
+    view.clearSelection();
+  }
+
+  function deleteSelection(at?: Point): void {
+    if (view.selected.isEmpty) return;
+    deleteAfterWarning({
+      nodes: view.selected.nodes(),
+      edges: view.selected.edges(),
+      regions: view.selectedRegionTargets(),
+      drawings: view.selected.drawings(),
+    }, at);
+  }
+
+  function deleteNodesAction(nodes: FlowNode[]): void {
+    deleteAfterWarning({ ...NOTHING_TO_DELETE, nodes });
+  }
+
+  function deleteRegionsAction(regions: RegionTarget[], at?: Point): void {
+    deleteAfterWarning({ ...NOTHING_TO_DELETE, regions }, at);
+  }
+
+  // Where something asked from the keyboard, or from a panel beside the canvas, is shown: at the
+  // pointer while it is over the canvas, otherwise in the middle of it.
+  function promptPoint(): Point {
+    return view.clientPointOf(view.pointerOrViewportCenter());
   }
 
   function writeEdgeDeletions(edges: readonly ModelEdge[]): void {
@@ -1027,8 +1058,17 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     // pre-edit text is recorded here — the baseline the first undo of this edit restores.
     session.trackWithBaseline(owner.path, owner.doc);
     mutation();
+    commitBeforePaintingIfLayerAwaitsIt(owner);
     rerenderAfterEditTo(owner);
     session.commitAfter(owner.path, commit);
+  }
+
+  // A look is filed under what its edge, region or `graph:` block says, and the layer follows a
+  // change to that only when the document is committed (canvas-layer-sync.ts). An edit that
+  // re-keys a look is therefore committed before it is painted, however long its commit was asked
+  // to wait: painted first, its edge would be drawn without its look for the length of a debounce.
+  function commitBeforePaintingIfLayerAwaitsIt(owner: DocumentOwner): void {
+    if (layerSync.layerAwaitsCommitOf(owner)) session.commit(owner.path);
   }
 
   // Applies a non-undoable rewrite to one document, mirroring applyToDoc's baseline capture and
@@ -1038,8 +1078,10 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function applyRippleToDoc(owner: DocumentOwner, mutation: () => boolean): void {
     session.trackWithBaseline(owner.path, owner.doc);
     if (!mutation()) return;
-    rerenderAfterEditTo(owner);
+    // Committed before it is painted, as an edit that re-keys a look always is: a ripple renames
+    // what other files' edges are filed under.
     session.commitWithoutUndo(owner.path);
+    rerenderAfterEditTo(owner);
   }
 
   // The open flow rebuilds its whole model; a frame's document only invalidates the sub-models
@@ -1059,11 +1101,49 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     if (edit()) rerenderAfterEditTo(owner);
   }
 
-  // The layer an edge's look is written to is that of the file declaring it — for an edge inside
-  // an unfolded frame, the subgraph's file.
+  // How a node, an edge or a region is drawn is read from, and written to, the layer of the file
+  // that declares it — for something inside an unfolded frame, the subgraph's file. Every style
+  // control the page offers goes through these, so the test sessions make the same edits it does.
+  function shapeOf(node: FlowNode): NodeShape {
+    return layerSync.shapeOf(ownerOf(node), node);
+  }
+
+  function applyShapeEdit(node: FlowNode, shape: NodeShape): void {
+    const owner = ownerOf(node);
+    applyLayerEdit(owner, () => layerSync.setShape(owner, node, shape));
+  }
+
+  function textSizeOf(node: FlowNode): NodeTextSize {
+    return layerSync.textSizeOf(ownerOf(node), node);
+  }
+
+  function applyTextSizeEdit(node: FlowNode, textSize: NodeTextSize): void {
+    const owner = ownerOf(node);
+    applyLayerEdit(owner, () => layerSync.setTextSize(owner, node, textSize));
+  }
+
+  function edgeStyleOf(edge: ModelEdge): EdgeStyle {
+    return layerSync.edgeStyleOf(ownerOf(edge.from), edge);
+  }
+
   function applyEdgeStyleEdit(edge: ModelEdge, patch: EdgeStylePatch): void {
     const owner = ownerOf(edge.from);
     applyLayerEdit(owner, () => layerSync.setEdgeStyle(owner, edge, patch));
+  }
+
+  function regionStyleOf(region: RegionTarget): RegionStyle {
+    return layerSync.regionStyleOf(contextOps.ownerOfRegion(region), region.block);
+  }
+
+  function applyRegionStyleEdit(region: RegionTarget, patch: RegionStylePatch): void {
+    const owner = contextOps.ownerOfRegion(region);
+    applyLayerEdit(owner, () => layerSync.setRegionStyle(owner, region.block, patch));
+  }
+
+  // An edge's look is filed under what the edge says, its label included, so the commit this
+  // schedules is also what moves the look to the relabelled edge's key (canvas-layer-sync.ts).
+  function applyEdgeLabelEdit(edge: ModelEdge, label: string): void {
+    applyEdit(edge.from, () => FlowDoc.setEdgeLabel(edge, label));
   }
 
   // A null angle frees the end again.
@@ -1072,7 +1152,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   }
 
   function hasPinnedEnd(edge: ModelEdge): boolean {
-    const style = layerSync.edgeStyleOf(ownerOf(edge.from), edge);
+    const style = edgeStyleOf(edge);
     return style.startAngle != null || style.endAngle != null;
   }
 
@@ -1086,7 +1166,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       view.flashNotice('Edge kept: its canvas layer cannot be edited until it is fixed');
       return;
     }
-    const style = layerSync.edgeStyleOf(ownerOf(edge.from), edge);
+    const style = edgeStyleOf(edge);
     editors.closeAll();
     session.runAction(() => {
       const stored = drawingOps.createArrow({ points, frameHost, style: detachedArrowStyle(edge, style) });
@@ -1098,6 +1178,12 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
 
   function applyEdit(node: FlowNode, mutation: () => void, options?: { commit?: CommitTiming }): void {
     applyToDoc(ownerOf(node), mutation, options);
+  }
+
+  // The document held for a path, whichever way it came to be loaded: edited through the session,
+  // open on the canvas, or unfolded in a frame.
+  function loadedDocumentAt(path: string): FlowDocument | null {
+    return session.documentAt(path) ?? expandTargetDoc(path);
   }
 
   function expandTargetDoc(path: string): FlowDocument | null {
@@ -1117,7 +1203,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   }
 
   function applyDescriptionEdit(node: FlowNode, text: string): void {
-    const quoted = text ? quoteValue(text) : null;
+    const quoted = text ? quoteDescription(text) : null;
     writeToNodeOrExpandTarget(node, {
       onNode: () => applyEdit(node, () => setProp(node, 'description', quoted)),
       onExpandTarget: (target) => writeExpandDescription(node, target, quoted),
@@ -1467,7 +1553,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function editCreatedEdge(spec: EdgeSpec | null): void {
     const createdEdge = spec ? findEdgeWhere((edge) => edge.spec === spec) : null;
     if (!createdEdge) return;
-    view.selectedEdge = createdEdge;
+    view.selectEdge(createdEdge);
     editors.openEdgeEditor(createdEdge);
   }
 
@@ -1564,9 +1650,17 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       editors.refreshFromDoc();
     },
     readExternalFile: (path) => workspace?.readFile(path) ?? Promise.resolve(null),
-    layerFor: (path) => layers.layerFor(path),
+    layerFor: (path) => layerSync.layerDressing(path, path ? loadedDocumentAt(path) : null),
     loadCanvasLayer: (path) => layers.ensure(path),
   });
+
+  // A picture filed in the workspace's image folder is drawn from wherever the backend serves it;
+  // an inline one is drawn from itself.
+  async function decodeDrawnImage(src: string): Promise<CanvasImageSource> {
+    const drawnFrom = isImageFilePath(src) ? await workspace?.readImage(src) : src;
+    if (drawnFrom == null) throw new Error(`The workspace has no image at ${src}`);
+    return (decodeImage ?? decodeImageInBrowser)(drawnFrom);
+  }
 
   const view = new CanvasView(canvas, {
     createNode: (rect, frameHost) => {
@@ -1587,7 +1681,6 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     resizeDrawings: (drawings, transform) => drawingOps.resizeDrawings(drawings, transform),
     regionResized: (region, membershipChanges) =>
       commitMovesFor([], membershipChanges, [contextOps.ownerOfRegion(region)]),
-    deleteRegion: (region) => contextOps.deleteRegion(region),
     createRegion: (rect, frameHost, memberNames) => contextOps.createRegionAndName(rect, frameHost, memberNames),
     regionClicked: (region) => editors.openRegionEditor(region),
     completeEdge,
@@ -1597,11 +1690,11 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     detachEdge: (edge, points, frameHost) => detachEdgeToArrow(edge, points, frameHost),
     createArrow: (points, frameHost, style) => {
       if (!openFlow) return;
-      const arrowStyle = { ...style, line: DEFAULT_ARROW_LINE, startHead: DEFAULT_ARROW_START_HEAD, endHead: DEFAULT_ARROW_END_HEAD };
-      drawingOps.createArrow({ points, frameHost, style: arrowStyle });
+      drawingOps.createArrow({ points, frameHost, style });
     },
     moveArrowEnd: (drawing, end, point) => drawingOps.moveArrowEnd(drawing, end, point),
     editNodeTitle: (node) => editors.openTitleEditor(node),
+    editNodeDescription: (node) => editors.openDescriptionEditor(node),
     placeText: (point, frameHost) => {
       if (!openFlow) return;
       editors.openTextEditor({ kind: 'new', frameHost, topLeft: point, fontPx: DEFAULT_TEXT_FONT_SIZE, color: view.drawStyle.color });
@@ -1619,7 +1712,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       if (openFlow) scheduleManifestSave();
     },
     afterRender: () => shell.canvasRendered(),
-  }, expansions, decodeImage);
+  }, expansions, decodeDrawnImage);
 
   contextOps = createContextOrchestration({
     openFlowDoc: () => openFlow ? { doc: openFlow.doc, path: openFlow.path } : null,
@@ -1630,7 +1723,6 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     runAction: (body) => session.runAction(body),
     suspendAction: () => session.suspendAction(),
     selectRegion: (name) => view.selectRegion(name),
-    clearSelection: () => view.clearSelection(),
     openRegionNameEditor: (region, rename) => editors.openRegionNameEditor(region, rename),
     openRegionEditor: (region) => editors.openRegionEditor(region),
     openConfirmMenu: (items, at) => shell.openMenu(items, at),
@@ -1655,18 +1747,45 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
 
   function menuItemsFor(target: ContextTarget, screenPoint: Point): MenuItem[] {
     return target.kind === 'node' ? nodeMenuItems(target.node, screenPoint, target.frameInterior)
-      : target.kind === 'edge' ? edgeMenuItems(target.edge)
-      : target.kind === 'region' ? contextOps.regionMenuItems(target.region, screenPoint)
-      : target.kind === 'drawing' ? drawingMenuItems()
+      : target.kind === 'edge' ? edgeMenuItems(target.edge, screenPoint)
+      : target.kind === 'region' ? regionMenuItems(target.region, screenPoint)
+      : target.kind === 'drawing' ? drawingMenuItems(screenPoint)
       : canvasMenuItems(target.world);
   }
 
+  // The entries every object's menu shares. They act on everything selected, whatever kinds of
+  // thing that is, so each menu places the same ones among its own and each says how much it will
+  // act on (selectable-kinds.ts). A selection a copy carries nothing of offers no copying.
+  function duplicateEntry(): MenuItem[] {
+    if (!selectionIsCopyable(view.selected)) return [];
+    return [{ label: duplicateLabelFor(copiedCountsOf(view.selected)), onSelect: clipboard.duplicateSelection }];
+  }
+
+  function copyAndCutEntries(): MenuItem[] {
+    if (!selectionIsCopyable(view.selected)) return [];
+    return [{ label: 'Copy', onSelect: clipboard.copy }, { label: 'Cut', onSelect: clipboard.cut }];
+  }
+
+  function deleteEntry(at: Point): MenuItem {
+    return { label: deleteLabelFor(kindCountsOf(view.selected)), danger: true, onSelect: () => deleteSelection(at) };
+  }
+
+  function regionMenuItems(region: RegionTarget, screenPoint: Point): MenuItem[] {
+    return [
+      ...contextOps.regionMenuItems(region),
+      ...duplicateEntry(),
+      ...copyAndCutEntries(),
+      { separator: true },
+      deleteEntry(screenPoint),
+    ];
+  }
+
   function nodeMenuItems(node: FlowNode, screenPoint: Point, frameInterior: Point | null): MenuItem[] {
-    const selectionCount = view.selection.size;
-    const regionCount = view.selectedRegions.size;
+    const selectionCount = view.selected.countOf('node');
+    const regionCount = view.selected.countOf('region');
     const items: MenuItem[] = [];
     if (selectionCount <= 1) items.push({ label: 'Edit', onSelect: () => editors.openNodeEditor(node) });
-    items.push({ label: selectionCount > 1 ? `Duplicate ${selectionCount} nodes` : 'Duplicate', onSelect: clipboard.duplicateSelection });
+    items.push(...duplicateEntry());
     if (selectionCount > 1) {
       items.push({
         label: `Convert ${selectionCount} nodes to subgraph`,
@@ -1679,8 +1798,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
         onSelect: () => contextOps.groupSelectionIntoContext(),
       });
     }
-    items.push({ label: 'Copy', onSelect: clipboard.copy });
-    items.push({ label: 'Cut', onSelect: clipboard.cut });
+    items.push(...copyAndCutEntries());
     if (isInGraphOnScreen(node)) items.push({ label: arrangeLabelFor(selectedNodesToArrange().size), onSelect: arrange });
     if (frameInterior) {
       items.push({ label: 'Paste', disabled: !clipboard.hasContent(), onSelect: () => pasteAt(frameInterior, 'at-point') });
@@ -1705,35 +1823,34 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       });
     }
     items.push({ separator: true });
-    items.push({ label: selectionCount > 1 ? `Delete ${selectionCount} nodes` : 'Delete', danger: true, onSelect: deleteSelection });
+    items.push(deleteEntry(screenPoint));
     if (regionCount > 0) {
+      // Beside deleting everything selected: taking only the regions away from around the nodes.
       items.push({
-        label: `Delete ${regionCount} ${regionCount === 1 ? 'region' : 'regions'} (keeps its nodes)`,
+        label: deleteLabelFor(new Map([['region', regionCount]])),
         danger: true,
-        onSelect: () => {
-          const regions = view.selectedRegionTargets();
-          contextOps.confirmRegionDeletions(regions, screenPoint, () => contextOps.deleteRegions(regions));
-        },
+        onSelect: () => deleteRegionsAction(view.selectedRegionTargets(), screenPoint),
       });
     }
     return items;
   }
 
-  function edgeMenuItems(edge: ModelEdge): MenuItem[] {
+  function edgeMenuItems(edge: ModelEdge, screenPoint: Point): MenuItem[] {
     const items: MenuItem[] = [{ label: 'Edit label', onSelect: () => editors.openEdgeEditor(edge) }];
-    if (layerSync.edgeStyleOf(ownerOf(edge.from), edge).bend) {
+    if (edgeStyleOf(edge).bend) {
       items.push({ label: 'Straighten', onSelect: () => applyEdgeStyleEdit(edge, { bend: null }) });
     }
     if (hasPinnedEnd(edge)) {
       items.push({ label: 'Reset ends', onSelect: () => applyEdgeStyleEdit(edge, { startAngle: null, endAngle: null }) });
     }
+    items.push(...duplicateEntry(), ...copyAndCutEntries());
     items.push({ separator: true });
-    items.push({ label: 'Delete edge', danger: true, onSelect: deleteSelection });
+    items.push(deleteEntry(screenPoint));
     return items;
   }
 
-  function drawingMenuItems(): MenuItem[] {
-    const drawings = view.selectedDrawings;
+  function drawingMenuItems(screenPoint: Point): MenuItem[] {
+    const drawings = view.selected.drawings();
     const count = drawings.length;
     const items: MenuItem[] = [];
     if (count > 1) {
@@ -1742,11 +1859,9 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     if (drawingOps.isAnyGrouped(drawings)) items.push({ label: 'Ungroup', onSelect: ungroupSelectedDrawings });
     const text = loneSelectedText();
     if (text) items.push({ label: 'Edit text', onSelect: () => editors.openTextEditor({ kind: 'existing', drawing: text }) });
-    items.push({ label: 'Duplicate', onSelect: clipboard.duplicateSelection });
-    items.push({ label: 'Copy', onSelect: clipboard.copy });
-    items.push({ label: 'Cut', onSelect: clipboard.cut });
+    items.push(...duplicateEntry(), ...copyAndCutEntries());
     items.push({ separator: true });
-    items.push({ label: count > 1 ? `Delete ${count} drawings` : 'Delete drawing', danger: true, onSelect: deleteSelection });
+    items.push(deleteEntry(screenPoint));
     return items;
   }
 
@@ -1773,23 +1888,40 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
 
   // The selected drawing when it is one lone text — what "Edit text" opens.
   function loneSelectedText(): StoredDrawing | null {
-    const [drawing, ...others] = view.selectedDrawings;
+    const [drawing, ...others] = view.selected.drawings();
     if (!drawing || others.length > 0) return null;
     const stored = storedDrawingOf(drawing);
     return view.laidOutText(stored) ? stored : null;
   }
 
   function hasCopyableSelection(): boolean {
-    return view.selection.size > 0 || view.selectedRegions.size > 0 || view.selectedDrawings.length > 0;
+    return selectionIsCopyable(view.selected);
+  }
+
+  // The selected drawings as they are drawn, for whatever asks how the selection looks.
+  function selectedCanvasDrawings(): CanvasDrawing[] {
+    return view.selected.drawings().flatMap(({ model, id }) => {
+      const drawing = model.visuals?.drawings().find((candidate) => candidate.id === id);
+      return drawing ? [drawing] : [];
+    });
+  }
+
+  // A pick from the pen's style rows. It sets the pen, and restyles the selected drawings with it
+  // — each as far as its kind has the field picked — unless the pen or the arrow tool is in hand,
+  // when the drawings still selected from before are not what the pick is for.
+  function pickDrawingStyle(patch: DrawingStylePatch): void {
+    view.drawStyle = { ...view.drawStyle, ...patch };
+    const selected = view.selected.drawings();
+    if (selected.length > 0 && !view.drawsOverEverything()) drawingOps.restyleDrawings(selected, patch);
   }
 
   function groupSelectedDrawings(): void {
-    drawingOps.groupDrawings(view.selectedDrawings);
+    drawingOps.groupDrawings(view.selected.drawings());
     view.holdWholeGroups();
   }
 
   function ungroupSelectedDrawings(): void {
-    drawingOps.ungroupDrawings(view.selectedDrawings);
+    drawingOps.ungroupDrawings(view.selected.drawings());
   }
 
   // Runs a keyboard command (editor-commands.ts). False when it had nothing to act on and left
@@ -1820,11 +1952,11 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
         clipboard.duplicateSelection();
         return true;
       case 'group':
-        if (view.selectedDrawings.length === 0) return false;
+        if (view.selected.countOf('drawing') === 0) return false;
         groupSelectedDrawings();
         return true;
       case 'ungroup':
-        if (view.selectedDrawings.length === 0) return false;
+        if (view.selected.countOf('drawing') === 0) return false;
         ungroupSelectedDrawings();
         return true;
       case 'delete':
@@ -1853,13 +1985,13 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
   function arrange(): boolean {
     if (!openFlow) return false;
     const chosen = selectedNodesToArrange();
-    if (view.selection.size > 0 && chosen.size === 0) return false;
+    if (view.selected.countOf('node') > 0 && chosen.size === 0) return false;
     arrangeGraphOnScreen(chosen.size > 0 ? chosen : undefined);
     return true;
   }
 
   function selectedNodesToArrange(): Set<FlowNode> {
-    return new Set([...view.selection].filter(isInGraphOnScreen));
+    return new Set(view.selected.nodes().filter(isInGraphOnScreen));
   }
 
   function arrangeGraphOnScreen(chosen?: Set<FlowNode>): void {
@@ -1930,6 +2062,16 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     if (destination) clipboard.paste({ ...destination, placement });
   }
 
+  // A picture about to be pasted, filed in the workspace's image folder so the layer holds only
+  // where it is. Where it cannot be filed — the backend cannot take it just now, or the page has
+  // nothing to name it with — it is handed back as it came and pasted inline, which always works.
+  async function withImageFiled(image: PreparedImage): Promise<PreparedImage> {
+    const filedIn = workspace;
+    const path = filedIn ? await imageFilePathFor(image.src) : null;
+    if (!filedIn || !path || !(await filedIn.writeImage(path, image.src))) return image;
+    return { ...image, src: path };
+  }
+
   // An image from the system clipboard lands centred where the user is looking, in the graph
   // under that point, and is selected — as any paste is.
   function pasteImage(image: PreparedImage, world: Point): void {
@@ -1986,9 +2128,33 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     openFlow = null;
   }
 
+  // A copy outlives the workspace it was made in, and a picture in it may be a file in that
+  // workspace's image folder. Those are read before the workspace is left, each as an inline
+  // source, and filed in the next one — so a paste there finds its pictures.
+  async function imagesTheClipboardHolds(leaving: Workspace): Promise<Map<string, string>> {
+    const held = new Map<string, string>();
+    await Promise.all(clipboard.imageFilePaths().map(async (path) => {
+      const inlineSource = await inlineImageAt(await leaving.readImage(path), path);
+      if (inlineSource) held.set(path, inlineSource);
+    }));
+    return held;
+  }
+
+  // A backend hands a picture over as a URL to draw from: the picture itself, or an address.
+  async function inlineImageAt(url: string | null, path: string): Promise<string | null> {
+    if (url == null || decodedInlineImage(url)) return url;
+    try {
+      const response = await fetch(url);
+      return response.ok ? inlineImageSourceOf(new Uint8Array(await response.arrayBuffer()), mimeTypeOfImageFile(path)) : null;
+    } catch {
+      return null;
+    }
+  }
+
   // `preferredPath` is the flow to open when the workspace has it — the one a reload was showing —
   // ahead of the manifest's choice.
   async function switchWorkspace(next: Workspace, { preferredPath = null }: { preferredPath?: string | null } = {}): Promise<void> {
+    const copiedImages = workspace ? await imagesTheClipboardHolds(workspace) : new Map<string, string>();
     if (workspace) {
       session.flush();
       uiState.saveNow();
@@ -1996,6 +2162,8 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     }
     workspace = null;
     resetSessionState();
+    // A path that drew nothing in the workspace being left may well be a picture in the next one.
+    view.forgetImages();
     workspace = next;
     try {
       workspaceFiles = await next.start(workspaceDelegate);
@@ -2003,6 +2171,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
       console.error('Failed to open workspace', error);
       workspaceFiles = [];
     }
+    await Promise.all([...copiedImages].map(([path, inlineSource]) => next.writeImage(path, inlineSource)));
     uiState.adopt(await next.readFile(MANIFEST_FILE_NAME), workspaceFiles);
     await shell.applyWorkspaceDisplay();
     shell.fileListChanged();
@@ -2048,8 +2217,15 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     ownerOf,
     applyToDoc,
     applyEdit,
-    applyLayerEdit,
+    shapeOf,
+    applyShapeEdit,
+    textSizeOf,
+    applyTextSizeEdit,
+    edgeStyleOf,
     applyEdgeStyleEdit,
+    regionStyleOf,
+    applyRegionStyleEdit,
+    applyEdgeLabelEdit,
     findNode,
     findEdgeWhere,
     renameNodeAction,
@@ -2063,6 +2239,7 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     ensureInnerDocument,
     innerOptions,
     deleteNodesAction,
+    deleteRegionsAction,
     deleteSelection,
     openExpand,
     navigateBackTo,
@@ -2072,8 +2249,11 @@ export function createEditorCore({ canvas, shell, decodeImage }: EditorCoreOptio
     pasteTargetAt,
     groupSelectedDrawings,
     ungroupSelectedDrawings,
+    selectedCanvasDrawings,
+    pickDrawingStyle,
     commitText,
     runCommand,
     pasteImage,
+    withImageFiled,
   };
 }

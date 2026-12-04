@@ -5,7 +5,8 @@
 
 export const PREFERENCES_STORAGE_KEY = 'grafd.preferences';
 
-import { DEFAULT_STROKE_WIDTH, isStrokeWidth, type StrokeWidth } from '../shared/canvas-drawings.js';
+import { DEFAULT_DRAWING_STYLE, isStrokeWidth, type StrokeWidth } from '../shared/canvas-drawings.js';
+import { isArrowhead, isLineStyle, type Arrowhead, type LineStyle } from '../shared/canvas-edge-style.js';
 import { isLayerColor } from '../shared/canvas-layer.js';
 import { EDITOR_LINK_SCHEMES, type EditorLinkScheme } from './reference-link.js';
 import { DEFAULT_THEME_ID, isThemeId, type ThemeId } from './theme.js';
@@ -16,9 +17,13 @@ export interface Preferences {
   editorLinkScheme: EditorLinkScheme;
   theme: ThemeId;
   sidebarCollapsed: boolean;
-  // The pen the draw tool picks up with: a colour slot or `#rrggbb` (null for ink), and a width.
+  // The pen the draw and arrow tools pick up with: a colour slot or `#rrggbb` (null for the
+  // theme's own colour) and a width, and for an arrow its line and the head at each end.
   drawColor: string | null;
   drawWidth: StrokeWidth;
+  drawLine: LineStyle;
+  drawStartHead: Arrowhead;
+  drawEndHead: Arrowhead;
 }
 
 export function defaultPreferences(): Preferences {
@@ -28,8 +33,11 @@ export function defaultPreferences(): Preferences {
     editorLinkScheme: 'vscode',
     theme: DEFAULT_THEME_ID,
     sidebarCollapsed: false,
-    drawColor: null,
-    drawWidth: DEFAULT_STROKE_WIDTH,
+    drawColor: DEFAULT_DRAWING_STYLE.color,
+    drawWidth: DEFAULT_DRAWING_STYLE.width,
+    drawLine: DEFAULT_DRAWING_STYLE.line,
+    drawStartHead: DEFAULT_DRAWING_STYLE.startHead,
+    drawEndHead: DEFAULT_DRAWING_STYLE.endHead,
   };
 }
 
@@ -60,6 +68,9 @@ export function parsePreferences(text: string | null | undefined): Preferences {
       : defaults.sidebarCollapsed,
     drawColor: isLayerColor(record.drawColor) ? record.drawColor : defaults.drawColor,
     drawWidth: isStrokeWidth(record.drawWidth) ? record.drawWidth : defaults.drawWidth,
+    drawLine: isLineStyle(record.drawLine) ? record.drawLine : defaults.drawLine,
+    drawStartHead: isArrowhead(record.drawStartHead) ? record.drawStartHead : defaults.drawStartHead,
+    drawEndHead: isArrowhead(record.drawEndHead) ? record.drawEndHead : defaults.drawEndHead,
   };
 }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { access, mkdir, readFile, readdir, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -6,13 +7,21 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import chokidar from 'chokidar';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { isPictureNamedBy, mimeTypeOfImageFile } from '../shared/canvas-image.js';
 import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
-import { contentHash, listFlowFiles, resolveWorkspacePath, toPortablePath } from './flow-files.js';
+import { contentHash, listFlowFiles, resolveImagePath, resolveWorkspacePath, toPortablePath } from './flow-files.js';
 
 export const DEFAULT_WORKSPACE = '.grafd';
 export const DEFAULT_PORT = 3103;
 export const DEFAULT_HOST = '127.0.0.1';
 const COMPILED_OUTPUT_SETTLE_MS = 120;
+// A pasted picture is scaled down before it is stored, so this is far more than one ever is; it
+// only keeps a stray request from filling the disk.
+const LARGEST_IMAGE_UPLOAD = '32mb';
+// A file is named by its bytes, so what a path serves never changes.
+const IMAGE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+// A picture being written is staged under a name no image path can have, so a reader never finds it.
+const STAGED_IMAGE_SUFFIX = '.partial';
 // This file runs from dist/server, two levels below the package root. Static assets stay
 // under the package; the .flow workspace defaults to .grafd/ relative to the package root
 // and can be overridden with a path argument (absolute, or relative to the package root).
@@ -37,6 +46,29 @@ export interface StartedServer {
   url: string;
   workspaceRoot: string;
   close(): Promise<void>;
+}
+
+// The picture at `imagePath`, or null when there is none — including a file there that is not the
+// picture its name says, which is no picture however it got there.
+async function readPicture(absolute: string, imagePath: string): Promise<Buffer | null> {
+  const bytes = await readFile(absolute).catch(() => null);
+  return bytes && (await isPictureNamedBy(imagePath, bytes)) ? bytes : null;
+}
+
+// Files a picture whose bytes are already known to be the one its path names. A file there that
+// already is that picture is left alone; anything else there is replaced. The bytes are written
+// beside the file and renamed over it, so the path never holds part of a picture, even when a
+// write is cut short.
+async function storePicture(absolute: string, imagePath: string, bytes: Buffer): Promise<void> {
+  if (await readPicture(absolute, imagePath)) return;
+  const staging = `${absolute}.${randomUUID()}${STAGED_IMAGE_SUFFIX}`;
+  try {
+    await writeFile(staging, bytes);
+    await rename(staging, absolute);
+  } catch (error) {
+    await rm(staging, { force: true });
+    throw error;
+  }
 }
 
 function normalizePort(value: number): number {
@@ -108,6 +140,34 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       // error — and a 404 for every graph opened would fill the browser console.
       if (isCanvasLayerPath(String(request.query.path))) response.json({ path: request.query.path, text: null });
       else response.status(404).json({ error: 'not found' });
+    }
+  });
+
+  app.get('/api/image', async (request, response) => {
+    const image = resolveImagePath(workspaceRoot, request.query.path);
+    if (!image) {
+      response.status(400).json({ error: 'invalid path' });
+      return;
+    }
+    const { absolute, imagePath } = image;
+    const bytes = await readPicture(absolute, imagePath);
+    if (bytes) response.set('Cache-Control', IMAGE_CACHE_CONTROL).type(mimeTypeOfImageFile(absolute)).send(bytes);
+    else response.status(404).json({ error: 'not found' });
+  });
+
+  app.put('/api/image', express.raw({ type: () => true, limit: LARGEST_IMAGE_UPLOAD }), async (request, response) => {
+    const image = resolveImagePath(workspaceRoot, request.query.path);
+    const bytes: unknown = request.body;
+    if (!image || !Buffer.isBuffer(bytes) || !(await isPictureNamedBy(image.imagePath, bytes))) {
+      response.status(400).json({ error: 'invalid image' });
+      return;
+    }
+    try {
+      await mkdir(path.dirname(image.absolute), { recursive: true });
+      await storePicture(image.absolute, image.imagePath, bytes);
+      response.status(204).end();
+    } catch {
+      response.status(500).json({ error: 'not written' });
     }
   });
 

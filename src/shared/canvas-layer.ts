@@ -23,8 +23,23 @@ import {
   type GraphItem,
 } from './flow-format.js';
 import { pruneGroups, type Group } from './canvas-groups.js';
+import {
+  choiceField,
+  readStyle,
+  withStylePatched,
+  type PartialStyleSchema,
+  type StoredFields,
+  type StyleField,
+  type StylePatch,
+  type StyleSchema,
+} from './style-schema.js';
 
-export const CANVAS_LAYER_FORMAT = 'grafd-canvas/1';
+// Counted up when a layer starts to mean something an earlier editor would misread — not when it
+// only gains a field, which an earlier editor carries through untouched.
+const CANVAS_LAYER_FORMAT_NUMBER = 1;
+const CANVAS_LAYER_FORMAT_NAME = 'grafd-canvas';
+export const CANVAS_LAYER_FORMAT = `${CANVAS_LAYER_FORMAT_NAME}/${CANVAS_LAYER_FORMAT_NUMBER}`;
+const NUMBERED_LAYER_FORMAT = new RegExp(`^${CANVAS_LAYER_FORMAT_NAME}/(\\d+)$`);
 export const CANVAS_LAYER_SUFFIX = '.canvas.json';
 
 export const NODE_SHAPES = ['rectangle', 'rounded', 'ellipse', 'diamond', 'hexagon', 'parallelogram', 'cylinder'] as const;
@@ -95,14 +110,6 @@ export function flowPathOfCanvasLayer(layerPath: string): string {
   return layerPath.slice(0, -CANVAS_LAYER_SUFFIX.length);
 }
 
-export function isNodeShape(value: unknown): value is NodeShape {
-  return (NODE_SHAPES as readonly unknown[]).includes(value);
-}
-
-export function isNodeTextSize(value: unknown): value is NodeTextSize {
-  return (NODE_TEXT_SIZES as readonly unknown[]).includes(value);
-}
-
 export function isLayerColorSlot(value: unknown): value is LayerColorSlot {
   return (LAYER_COLOR_SLOTS as readonly unknown[]).includes(value);
 }
@@ -110,6 +117,49 @@ export function isLayerColorSlot(value: unknown): value is LayerColorSlot {
 export function isLayerColor(value: unknown): value is string {
   return isLayerColorSlot(value) || (typeof value === 'string' && HEX_COLOR.test(value));
 }
+
+export interface ColorWording {
+  code: string;
+  // What the field is called in a sentence: "colour", or the field's own name where a kind has two.
+  called: string;
+  // What is drawn in place of a colour that is not one: "the edge keeps its default colour".
+  drawnInstead: string;
+}
+
+// A field that is a colour: a slot, or `#rrggbb`.
+export function colorField(wording: ColorWording): StyleField<string> {
+  return {
+    read: (raw) => (isLayerColor(raw) ? raw : null),
+    refusal: {
+      code: wording.code,
+      message: (written) => `Invalid ${wording.called} ${written}; ${wording.drawnInstead}. Use one of ${LAYER_COLOR_SLOTS.join(', ')}, or #rrggbb.`,
+    },
+  };
+}
+
+export interface NodeStyle {
+  shape: NodeShape;
+  textSize: NodeTextSize;
+}
+
+export type NodeStylePatch = StylePatch<NodeStyle>;
+
+export const DEFAULT_NODE_STYLE: NodeStyle = { shape: DEFAULT_NODE_SHAPE, textSize: DEFAULT_NODE_TEXT_SIZE };
+
+export const NODE_STYLE: StyleSchema<NodeStyle> = {
+  shape: choiceField(NODE_SHAPES, {
+    code: 'unknown-node-shape',
+    called: 'shape',
+    drawnInstead: 'the node is drawn as a rectangle',
+    choicesCalled: 'Shapes',
+  }),
+  textSize: choiceField(NODE_TEXT_SIZES, {
+    code: 'unknown-node-text-size',
+    called: 'text size',
+    drawnInstead: "the node's text is drawn at medium",
+    choicesCalled: 'Sizes',
+  }),
+};
 
 // Tolerant: unparseable text, or text that is not a JSON object, reads as an empty layer — the
 // layer is decoration, and a broken one must never stop a graph from opening. The linter is
@@ -146,7 +196,19 @@ function isEntryListKey(key: string): key is EntryListKey {
 // be treated as an empty layer by anything that writes: the next edit would replace the file
 // with that one edit, discarding everything a hand fix of the JSON would have recovered.
 export function canvasLayerIsUnreadable(text: string | null | undefined): boolean {
-  return text != null && text.trim() !== '' && parseJsonObject(text) == null;
+  if (text == null || text.trim() === '') return false;
+  return parseJsonObject(text) == null || canvasLayerIsFromALaterFormat(text);
+}
+
+// A layer written by a later editor in a format this one does not know. What it holds may not
+// mean what this editor would take it to, and saving it would stamp it with this editor's own
+// format, so it is left alone exactly as a file that cannot be read is. A layer that names no
+// format, or names one in some other way, is read as this editor's: a hand-written file says
+// what it likes there.
+export function canvasLayerIsFromALaterFormat(text: string | null | undefined): boolean {
+  const format = parseJsonObject(text)?.format;
+  const formatNumber = typeof format === 'string' ? NUMBERED_LAYER_FORMAT.exec(format)?.[1] : undefined;
+  return formatNumber != null && Number(formatNumber) > CANVAS_LAYER_FORMAT_NUMBER;
 }
 
 export function parseJsonObject(text: string | null | undefined): Record<string, unknown> | null {
@@ -220,34 +282,40 @@ function sortedEntries<T>(entries: Record<string, T>): Record<string, T> {
   return sorted;
 }
 
-export function nodeShapeOf(layer: CanvasLayer | null, nodeId: string | null): NodeShape {
-  if (!layer || nodeId == null) return DEFAULT_NODE_SHAPE;
-  const shape = layer.nodes[nodeId]?.shape;
-  return isNodeShape(shape) ? shape : DEFAULT_NODE_SHAPE;
+export function nodeStyleOf(layer: CanvasLayer | null, nodeId: string | null): NodeStyle {
+  return readStyle(NODE_STYLE, layer && nodeId != null ? layer.nodes[nodeId] : undefined, DEFAULT_NODE_STYLE);
 }
 
-// The default shape is never written; clearing the last field of an entry removes the entry.
+export function setNodeStyle(layer: CanvasLayer, nodeId: string, patch: NodeStylePatch): void {
+  patchEntryStyle(layer.nodes, nodeId, NODE_STYLE, patch, DEFAULT_NODE_STYLE);
+}
+
+export function nodeShapeOf(layer: CanvasLayer | null, nodeId: string | null): NodeShape {
+  return nodeStyleOf(layer, nodeId).shape;
+}
+
 export function setNodeShape(layer: CanvasLayer, nodeId: string, shape: NodeShape | null): void {
-  setEntryField(layer.nodes, nodeId, 'shape', shape === DEFAULT_NODE_SHAPE ? null : shape);
+  setNodeStyle(layer, nodeId, { shape });
 }
 
 export function nodeTextSizeOf(layer: CanvasLayer | null, nodeId: string | null): NodeTextSize {
-  if (!layer || nodeId == null) return DEFAULT_NODE_TEXT_SIZE;
-  const textSize = layer.nodes[nodeId]?.textSize;
-  return isNodeTextSize(textSize) ? textSize : DEFAULT_NODE_TEXT_SIZE;
+  return nodeStyleOf(layer, nodeId).textSize;
 }
 
-// Like the shape, the default size is never written.
 export function setNodeTextSize(layer: CanvasLayer, nodeId: string, textSize: NodeTextSize | null): void {
-  setEntryField(layer.nodes, nodeId, 'textSize', textSize === DEFAULT_NODE_TEXT_SIZE ? null : textSize);
+  setNodeStyle(layer, nodeId, { textSize });
 }
 
-// The one way an entry is edited, whichever module owns its fields: clearing its last field
+// The one way an entry's look is edited, whichever module owns its schema: clearing its last field
 // removes the entry, so the layer never holds an empty one.
-export function setEntryField(entries: Record<string, Record<string, unknown>>, key: string, field: string, value: unknown): void {
-  const entry = { ...(entries[key] ?? {}) };
-  if (value == null) delete entry[field];
-  else entry[field] = value;
+export function patchEntryStyle<Style>(
+  entries: Record<string, StoredFields>,
+  key: string,
+  schema: PartialStyleSchema<Style>,
+  patch: StylePatch<Style>,
+  defaults: Partial<Style>,
+): void {
+  const entry = withStylePatched(schema, entries[key] ?? {}, patch, defaults);
   if (Object.keys(entry).length > 0) entries[key] = entry;
   else delete entries[key];
 }
@@ -355,6 +423,13 @@ export function followIdentityChanges(layer: CanvasLayer, before: DocumentIdenti
   layer.drawings = drawings;
   pruneGroups(layer);
   return changed || layer.groups !== groupsBefore;
+}
+
+// Whether following an edit would move or drop anything the layer holds — whether, until it is
+// followed, something of the layer is filed under a key the document no longer gives it. The
+// layer itself is left as it is: following replaces its lists and never edits them in place.
+export function identityChangesReachLayer(layer: CanvasLayer, before: DocumentIdentities, after: DocumentIdentities): boolean {
+  return followIdentityChanges({ ...layer }, before, after);
 }
 
 function refileDrawings(

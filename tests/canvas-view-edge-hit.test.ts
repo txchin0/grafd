@@ -8,8 +8,8 @@ import {
   createEdgeGeometry,
   distanceToEdgePath,
   edgePathMidpoint,
-  flattenEdgePath,
 } from '../src/client/canvas/edge-path.js';
+import { flattenEdgePath } from '../src/shared/edge-spline.js';
 import { parseFlow } from '../src/shared/flow-format.js';
 import { assignMissingIds, buildModel } from '../src/client/flow-doc.js';
 import type { Point } from '../src/client/geometry.js';
@@ -126,6 +126,7 @@ function stubActions(): CanvasActions {
     createArrow: vi.fn(),
     moveArrowEnd: vi.fn(),
     editNodeTitle: vi.fn(),
+    editNodeDescription: vi.fn(),
     editRegionTitle: vi.fn(),
     openExpand: vi.fn(),
     toggleExpand: vi.fn(),
@@ -133,7 +134,6 @@ function stubActions(): CanvasActions {
     contextMenu: vi.fn(),
     regionMoved: vi.fn(),
     regionResized: vi.fn(),
-    deleteRegion: vi.fn(),
     createRegion: vi.fn(),
     regionClicked: vi.fn(),
   };

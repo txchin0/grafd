@@ -1,16 +1,22 @@
-// An edge drawn the way the canvas draws it, closely enough to judge a layout by: a curve from one
-// node to the other passing through its bend, cut off where it enters each node, and the point its
-// label sits on. An end pinned to an angle starts from where that angle leaves its node instead of
-// from the node's centre. The canvas itself runs a cardinal spline between the nodes' borders
-// (client/canvas/edge-path.ts); this runs a quadratic through the same three points, which differs
-// from it by a few pixels at most — far less than anything the score is looking for.
+// An edge as the canvas draws it, for judging a layout by where its lines run: the part of the
+// edge outside both of its nodes, and the point its label sits on. The score runs where there is
+// no model to lay out, so this routes one edge between two outlines on its own — the same way the
+// canvas routes a lone edge (client/canvas/edge-layout.ts), through the same spline
+// (edge-spline.ts): an end pinned to an angle leaves its node where that angle crosses the
+// outline, an end left free faces whatever comes next along the edge, and the curve passes through
+// the bend. A test holds this to the canvas's route. Two things it does not draw are the canvas's
+// own: the lanes that fan edges sharing both nodes apart, and self-loops, which the score leaves
+// out for that reason.
 
 import { anchorDirectionOf, bendPointOn, type EdgeBend } from './canvas-edge-style.js';
 import { DEFAULT_NODE_SHAPE, type NodeShape } from './canvas-layer.js';
+import { flattenEdgePath } from './edge-spline.js';
 import type { Rect } from './flow-format.js';
 import { rectCenter, type Point } from './rect-math.js';
 import { shapeContainsPoint } from './shape-text-box.js';
 
+// How many points the sketched line is given along its length. Whether it runs through a node is
+// judged point by point, so they are spaced evenly and closely enough that no node slips between.
 const SKETCH_STEPS = 64;
 // Halvings of the ray from a node's centre to its rectangle's corner distance: far finer than a
 // pixel on any node.
@@ -38,8 +44,12 @@ export interface EdgeSketch {
   grip: Point;
 }
 
-// `fromShape` and `toShape` cut the curve where the canvas does: at the outline each node is
-// drawn with, so an edge leaving a diamond's tip is not cut short at its bounding box.
+// The outline an end of the edge meets.
+interface Outline {
+  rect: Rect;
+  shape: NodeShape;
+}
+
 export function sketchEdge(
   fromRect: Rect,
   toRect: Rect,
@@ -48,31 +58,87 @@ export function sketchEdge(
   toShape: NodeShape = DEFAULT_NODE_SHAPE,
   pinned: PinnedEnds = NO_PINNED_ENDS,
 ): EdgeSketch {
-  const fromCenter = rectCenter(fromRect);
-  const toCenter = rectCenter(toRect);
-  const through = bend ? bendPointOn(bend, fromCenter, toCenter) : null;
-  const from = pinned.startAngle != null ? pinnedBorderPoint(fromShape, fromRect, pinned.startAngle) : fromCenter;
-  const to = pinned.endAngle != null ? pinnedBorderPoint(toShape, toRect, pinned.endAngle) : toCenter;
-  const curve = through ? quadraticThrough(from, through, to) : straightLine(from, to);
-  const points = curve.filter((point) => !shapeContainsPoint(fromShape, fromRect, point) && !shapeContainsPoint(toShape, toRect, point));
-  const grip = through ?? midpointOf(points, from, to);
-  return { points, polyline: through ? points : endsOf(points), bounds: boundsOfPoints(points), grip };
+  const from: Outline = { rect: fromRect, shape: fromShape };
+  const to: Outline = { rect: toRect, shape: toShape };
+  const bendPoint = bend ? bendPointOn(bend, rectCenter(fromRect), rectCenter(toRect)) : null;
+  const [start, middle, end] = routeThrough(from, to, bendPoint, pinned);
+  const drawn = evenlySpaced(flattenEdgePath([start, middle, end]), SKETCH_STEPS);
+  const points = drawn.filter((point) => !isInside(from, point) && !isInside(to, point));
+  return { points, polyline: bendPoint ? points : endsOf(points), bounds: boundsOfPoints(points), grip: middle };
 }
 
-// Where the ray from the node's centre at `angle` leaves its outline, found by halving the ray: the
-// outline is convex, so the ray crosses it once.
-function pinnedBorderPoint(shape: NodeShape, rect: Rect, angle: number): Point {
-  const center = rectCenter(rect);
-  const direction = anchorDirectionOf(angle);
+// Where the edge starts, the point it passes through and where it ends. The middle point is the
+// bend when there is one, and otherwise halfway between the ends, which is also where the label
+// sits either way.
+function routeThrough(from: Outline, to: Outline, bendPoint: Point | null, pinned: PinnedEnds): [Point, Point, Point] {
+  const fromCenter = rectCenter(from.rect);
+  const toCenter = rectCenter(to.rect);
+  const pinnedStart = pinned.startAngle != null ? borderPointAlong(from, anchorDirectionOf(pinned.startAngle)) : null;
+  const pinnedEnd = pinned.endAngle != null ? borderPointAlong(to, anchorDirectionOf(pinned.endAngle)) : null;
+  const start = pinnedStart ?? freeEndPoint(from, bendPoint ?? pinnedEnd, toCenter);
+  const end = pinnedEnd ?? freeEndPoint(to, bendPoint ?? pinnedStart, fromCenter);
+  return [start, bendPoint ?? midpointBetween(start, end), end];
+}
+
+// An end left free leaves its node facing what comes next along the edge — the bend, or the other
+// end's pinned point — unless that lies inside this node, where facing it would point the end back
+// into the node; it faces the other node instead, as it does when nothing comes next.
+function freeEndPoint(outline: Outline, nextPoint: Point | null, otherCenter: Point): Point {
+  const facing = nextPoint && !rectContains(outline.rect, nextPoint) ? nextPoint : otherCenter;
+  const center = rectCenter(outline.rect);
+  const distance = Math.hypot(facing.x - center.x, facing.y - center.y);
+  if (distance === 0) return center;
+  return borderPointAlong(outline, { x: (facing.x - center.x) / distance, y: (facing.y - center.y) / distance });
+}
+
+// Where the ray from the node's centre along `direction` leaves its outline, found by halving the
+// ray: the outline is convex, so the ray crosses it once.
+function borderPointAlong(outline: Outline, direction: Point): Point {
+  const center = rectCenter(outline.rect);
   const pointAt = (distance: number): Point => ({ x: center.x + direction.x * distance, y: center.y + direction.y * distance });
   let inside = 0;
-  let outside = Math.hypot(rect.w, rect.h);
+  let outside = Math.hypot(outline.rect.w, outline.rect.h);
   for (let step = 0; step < BORDER_SEARCH_STEPS; step += 1) {
     const middle = (inside + outside) / 2;
-    if (shapeContainsPoint(shape, rect, pointAt(middle))) inside = middle;
+    if (isInside(outline, pointAt(middle))) inside = middle;
     else outside = middle;
   }
   return pointAt(outside);
+}
+
+function isInside(outline: Outline, point: Point): boolean {
+  return shapeContainsPoint(outline.shape, outline.rect, point);
+}
+
+function rectContains(rect: Rect, point: Point): boolean {
+  return point.x >= rect.x && point.x <= rect.x + rect.w && point.y >= rect.y && point.y <= rect.y + rect.h;
+}
+
+function midpointBetween(first: Point, second: Point): Point {
+  return { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 };
+}
+
+// The polyline again as `steps` equal strides along its length, ends included.
+function evenlySpaced(path: Point[], steps: number): Point[] {
+  const lengths = path.slice(1).map((point, index) => Math.hypot(point.x - path[index].x, point.y - path[index].y));
+  const total = lengths.reduce((sum, length) => sum + length, 0);
+  if (total === 0) return path.slice(0, 1);
+  const spaced: Point[] = [];
+  let segment = 0;
+  let travelledBeforeSegment = 0;
+  for (let step = 0; step <= steps; step += 1) {
+    const target = (total * step) / steps;
+    while (segment < lengths.length - 1 && travelledBeforeSegment + lengths[segment] < target) {
+      travelledBeforeSegment += lengths[segment];
+      segment += 1;
+    }
+    const along = lengths[segment] === 0 ? 0 : Math.min(1, (target - travelledBeforeSegment) / lengths[segment]);
+    spaced.push({
+      x: path[segment].x + (path[segment + 1].x - path[segment].x) * along,
+      y: path[segment].y + (path[segment + 1].y - path[segment].y) * along,
+    });
+  }
+  return spaced;
 }
 
 // A straight edge's part outside both nodes is one unbroken run (every outline is convex), so its
@@ -89,30 +155,3 @@ function boundsOfPoints(points: Point[]): Rect | null {
   const top = Math.min(...ys);
   return { x: left, y: top, w: Math.max(...xs) - left, h: Math.max(...ys) - top };
 }
-
-function straightLine(from: Point, to: Point): Point[] {
-  return Array.from({ length: SKETCH_STEPS + 1 }, (_, step) => {
-    const t = step / SKETCH_STEPS;
-    return { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
-  });
-}
-
-// The quadratic from `from` to `to` that passes through `through` halfway along.
-function quadraticThrough(from: Point, through: Point, to: Point): Point[] {
-  const control = { x: 2 * through.x - (from.x + to.x) / 2, y: 2 * through.y - (from.y + to.y) / 2 };
-  return Array.from({ length: SKETCH_STEPS + 1 }, (_, step) => {
-    const t = step / SKETCH_STEPS;
-    return {
-      x: (1 - t) ** 2 * from.x + 2 * (1 - t) * t * control.x + t * t * to.x,
-      y: (1 - t) ** 2 * from.y + 2 * (1 - t) * t * control.y + t * t * to.y,
-    };
-  });
-}
-
-// A straight edge's label sits halfway between where it leaves one node and enters the other.
-function midpointOf(points: Point[], from: Point, to: Point): Point {
-  const start = points[0] ?? from;
-  const end = points[points.length - 1] ?? to;
-  return { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
-}
-

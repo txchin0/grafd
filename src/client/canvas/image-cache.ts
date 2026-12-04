@@ -22,6 +22,8 @@ export interface ImageCache {
   // Resolves once no decode is in flight — what an export waits on before drawing for good — to
   // whether there was any to wait for.
   whenSettled(): Promise<boolean>;
+  // Drops everything decoded or found undecodable, so each source is asked for afresh.
+  forget(): void;
 }
 
 const DEFAULT_CAPACITY = 64;
@@ -85,7 +87,7 @@ export function createImageCache({ decode, onDecoded, capacity = DEFAULT_CAPACIT
     return decoding.length > 0;
   }
 
-  return { imageFor, whenSettled };
+  return { imageFor, whenSettled, forget: () => entries.clear() };
 }
 
 export const decodeImageInBrowser: ImageDecoder = async (src) => {

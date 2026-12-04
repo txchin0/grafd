@@ -277,6 +277,14 @@ export class EditSession {
     this.redoStack.length = 0;
   }
 
+  // Drops the undo history when something outside it has changed what its steps would restore.
+  // A layer that followed another tool's rename is the case: every earlier step holds that layer
+  // filed under the names the rename took away, and restoring one would strand its looks again.
+  forgetHistory(): void {
+    this.undoStack.length = 0;
+    this.redoStack.length = 0;
+  }
+
   private moveEntry(from: string, to: string): void {
     const entry = this.tracked.get(from);
     if (!entry) return;

@@ -5,7 +5,7 @@ import {
   drawingsToCopy,
   pasteDrawings,
   removeDrawings,
-  setDrawingColor,
+  setDrawingStyle,
   strokeBounds,
   strokeOf,
   strokePointBounds,
@@ -122,11 +122,11 @@ describe('stroke edits', () => {
     addStroke(layer, stroke('b', null));
     const before = layer.drawings;
     transformDrawings(layer, new Map([['a', translationBy({ x: 5, y: -1 })]]));
-    setDrawingColor(layer, new Set(['b']), 'blue');
+    setDrawingStyle(layer, new Set(['b']), { color: 'blue' });
     expect(layer.drawings).not.toBe(before);
     expect(layer.drawings[0].points).toEqual([[5, -1], [15, 4]]);
     expect(layer.drawings[1]).toMatchObject({ color: 'blue', points: [[0, 0], [10, 5]] });
-    setDrawingColor(layer, new Set(['b']), null);
+    setDrawingStyle(layer, new Set(['b']), { color: null });
     expect(layer.drawings[1].color).toBeUndefined();
   });
 });
@@ -204,7 +204,7 @@ describe('copying and pasting drawings', () => {
     addStroke(layer, stroke('c', 'Steps'));
     groupDrawings(layer, new Set(['a', 'b']));
     const carried = drawingsToCopy(layer, new Set(['a', 'b']));
-    setDrawingColor(layer, new Set(['a']), 'red');
+    setDrawingStyle(layer, new Set(['a']), { color: 'red' });
 
     const pasted = pasteDrawings(layer, carried, null, { x: 100, y: -5 });
     const copies = drawingsInScope(layer, null);

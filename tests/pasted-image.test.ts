@@ -23,7 +23,7 @@ describe('pasting an image', () => {
     const pasted = drawings.at(-1)!;
     const [x, y, w, h] = pasted.box as number[];
     expect({ kind: pasted.kind, centre: { x: x + w / 2, y: y + h / 2 }, proportion: w / h }).toEqual({ kind: 'image', centre: { x: -500, y: -400 }, proportion: 1.5 });
-    expect(editor.core.view.selectedDrawings.map((drawing) => drawing.id)).toEqual([pasted.id]);
+    expect(editor.core.view.selected.drawings().map((drawing) => drawing.id)).toEqual([pasted.id]);
     editor.core.runCommand('undo');
     await editor.settle();
     expect(parseCanvasLayer(editor.workspace.file(canvasLayerPathOf(SESSION_FLOW_PATH))).drawings).toHaveLength(before);

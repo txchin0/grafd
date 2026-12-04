@@ -17,10 +17,12 @@ import {
   pasteDrawings as pasteDrawingsInto,
   removeDrawings,
   setArrowEnd,
-  setDrawingColor,
+  setDrawingStyle,
   setTextDrawing,
   transformDrawings,
   type CarriedDrawings,
+  type DrawingStyle,
+  type DrawingStylePatch,
   type Stroke,
 } from '../shared/canvas-drawings.js';
 import { isStretch, translationBy, type DrawingTransform } from '../shared/drawing-geometry.js';
@@ -30,7 +32,6 @@ import { ARROW_KIND, type ArrowDrawing } from '../shared/canvas-arrow.js';
 import type { EdgeEnd } from '../shared/canvas-edge-style.js';
 import { groupDrawings as groupDrawingsIn, ungroupDrawings as ungroupDrawingsIn } from '../shared/canvas-groups.js';
 import { newUuid, type FlowNode, type Rect } from '../shared/flow-format.js';
-import type { DrawStyle } from './canvas/canvas-view.js';
 import {
   distinctDrawingMoves,
   drawingWritesOf,
@@ -82,6 +83,9 @@ export interface CopiedDrawings {
   carried: CarriedDrawings;
 }
 
+// What of the pen a stroke is inked with; the rest of it is an arrow's.
+type StrokePen = Pick<DrawingStyle, 'color' | 'width'>;
+
 type LayerEdit = (layer: CanvasLayer) => void;
 
 export interface DrawingOpsOptions {
@@ -101,7 +105,7 @@ export interface DrawingOpsOptions {
 }
 
 export interface DrawingOps {
-  createStroke(points: Point[], frameHost: FlowNode | null, style: DrawStyle): void;
+  createStroke(points: Point[], frameHost: FlowNode | null, pen: StrokePen): void;
   // Where the new text is stored, or null when nothing could be written.
   createText(newText: NewText): StoredDrawing | null;
   // Where the new image is stored, or null when nothing could be written.
@@ -118,7 +122,8 @@ export interface DrawingOps {
   // Every stroke stretched by the same transform: a lone stroke, or a group as one.
   resizeDrawings(selections: readonly DrawingSelection[], transform: DrawingTransform): void;
   deleteDrawings(selections: readonly DrawingSelection[]): void;
-  recolorDrawings(selections: readonly DrawingSelection[], color: string | null): void;
+  // Each drawing takes the fields of the patch its kind has: one pick restyles a mixed selection.
+  restyleDrawings(selections: readonly DrawingSelection[], patch: DrawingStylePatch): void;
   // Whether the strokes can form one group: at least two, all drawn in the same graph.
   canGroup(selections: readonly DrawingSelection[]): boolean;
   groupDrawings(selections: readonly DrawingSelection[]): void;
@@ -139,7 +144,7 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     options.session().runAction(body);
   }
 
-  function createStroke(points: Point[], frameHost: FlowNode | null, style: DrawStyle): void {
+  function createStroke(points: Point[], frameHost: FlowNode | null, style: StrokePen): void {
     const target = options.creationTargetFor(frameHost);
     if (points.length === 0 || !target) return;
     const stroke: Stroke = { kind: STROKE_KIND, id: newUuid(), graph: target.scope, color: style.color, width: style.width, points };
@@ -236,8 +241,8 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     writeEachFile(selections, (layer, ids) => removeDrawings(layer, ids));
   }
 
-  function recolorDrawings(selections: readonly DrawingSelection[], color: string | null): void {
-    writeEachFile(selections, (layer, ids) => setDrawingColor(layer, ids, color));
+  function restyleDrawings(selections: readonly DrawingSelection[], patch: DrawingStylePatch): void {
+    writeEachFile(selections, (layer, ids) => setDrawingStyle(layer, ids, patch));
   }
 
   // A group holds strokes of one graph only: strokes of different scopes live in different
@@ -341,7 +346,7 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     moveDrawings,
     resizeDrawings,
     deleteDrawings,
-    recolorDrawings,
+    restyleDrawings,
     canGroup,
     groupDrawings,
     isAnyGrouped,

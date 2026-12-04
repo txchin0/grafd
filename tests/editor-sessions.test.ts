@@ -13,9 +13,15 @@ import { CURSOR_GRABS, type CanvasCursor, type PressTargetKind, type Tool } from
 import type { Point } from '../src/client/geometry.js';
 import { createHeadlessEditor, disposeHeadlessEditor, type HeadlessEditor } from './editor-harness.js';
 import { SESSION_FLOW_PATH, sessionWorkspaceFiles } from './session-fixtures.js';
+import { defaultEdgeStyle } from '../src/shared/canvas-edge-style.js';
+import { defaultRegionStyle } from '../src/shared/canvas-region-style.js';
+import { DRAWING_STYLE_FIELDS } from '../src/shared/canvas-drawings.js';
 import {
+  DRAWING_STYLE_PATCHES,
+  EDGE_STYLE_PATCHES,
+  REGION_STYLE_PATCHES,
   gesturesIn,
-  isHistoryAction,
+  leavesNoUndoStep,
   MAX_AFFORDANCE_INDEX,
   MAX_PICK_INDEX,
   pathBetween,
@@ -24,6 +30,7 @@ import {
   sessionAction,
   targetPick,
   TARGET_KINDS,
+  TYPED_LABELS,
   TYPED_NAMES,
   type SessionAction,
   type TargetPick,
@@ -36,6 +43,7 @@ import {
   dropMembershipViolations,
   fileViolations,
   selectionViolations,
+  stalePaintViolations,
   undoViolations,
   type Violation,
 } from './session-invariants.js';
@@ -78,6 +86,13 @@ const RIGHT_PORT_OF_A_SELECTED_NODE = CORNER_HANDLES + SIDE_HANDLES + 1;
 // A lone selected edge's affordances: the dot at its start, the dot at its end, then its grip.
 const START_DOT_OF_A_SELECTED_EDGE = 0;
 const END_DOT_OF_A_SELECTED_EDGE = 1;
+// What another tool does to the open file, by its place in the sessions' table of outside edits.
+const RELABEL_AN_EDGE_OUTSIDE = 0;
+const RENAME_A_REGION_OUTSIDE = 1;
+const RENAME_A_GRAPH_BLOCK_OUTSIDE = 2;
+// The fixture's edge with an end pinned, by its place among the edges the canvas draws.
+const PINNED_EDGE = 2;
+const RELABEL_THE_PINNED_EDGE: SessionAction = { type: 'relabel-edge', edge: PINNED_EDGE, label: TYPED_LABELS.indexOf('yes') };
 const SELECT_AN_EDGE: SessionAction = { type: 'click', target: { kind: 'edge-line', index: 0, nudge: { x: 0, y: 0 } }, shift: false };
 const FIRST_NODE_TO_EMPTY_CANVAS: SessionAction = {
   type: 'drag',
@@ -228,11 +243,45 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
   // A node pressed while its file was rewritten on disk, and let go where it was pressed, became the
   // selection as the object the rewrite had replaced.
   [[{ type: 'drag-through-external-write', from: nodePick(0), by: { x: 0, y: 0 } }]],
+  // Right-clicking a region with a drawing selected left the drawing selected beside it: that one
+  // menu cleared the selection store by store, and missed the drawings.
+  [[
+    { type: 'click', target: ON_A_STROKE, shift: false },
+    { type: 'menu', target: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, choice: 0 },
+  ]],
+  // The Delete key took a region and the `updates:` that named it without the warning the region's
+  // own menu gave first: each way of deleting had its own path, and only two of them warned.
+  [[
+    { type: 'click', target: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, shift: false },
+    { type: 'command', command: 'delete' },
+  ]],
+  // Another tool relabelling a styled edge, renaming a styled region or renaming a `graph:` block
+  // with drawings in it stranded the look or the drawings: each is filed under the label or name
+  // that tool changed, and only the editor's own edits were followed.
+  [[{ type: 'outside-edit', edit: RELABEL_AN_EDGE_OUTSIDE, target: 0 }]],
+  [[{ type: 'outside-edit', edit: RENAME_A_REGION_OUTSIDE, target: 0 }]],
+  [[{ type: 'outside-edit', edit: RENAME_A_GRAPH_BLOCK_OUTSIDE, target: 0 }]],
+  // Undoing a look given before another tool's rename put it back under the name that tool took
+  // away: the history from before a followed outside edit is dropped.
+  [[
+    { type: 'style-region', region: 0, edit: 1 },
+    { type: 'outside-edit', edit: RENAME_A_REGION_OUTSIDE, target: 0 },
+    { type: 'command', command: 'undo' },
+  ]],
+  // A `"` typed into an edge's label was written into the .flow, where it ends the label early.
+  [[{ type: 'relabel-edge', edge: 0, label: TYPED_LABELS.indexOf('say "hi"') }]],
+  // A relabelled edge was drawn without its look until the relabel's commit landed: its look is
+  // filed under its label, and the layer only followed the new one at the commit.
+  [[RELABEL_THE_PINNED_EDGE]],
 ];
 const TOOL_PARITY_REGRESSIONS: [SessionAction[], TargetPick, Tool][] = [
   // The node and region tools drew a new node or region over a stroke instead of dragging it.
   [[], ON_A_STROKE, 'node'],
   [[], ON_A_STROKE, 'context'],
+  // Once its relabel was committed, the pinned edge stayed painted where it ran without its pin
+  // until something else repainted the canvas, so a press on its label there bent it — and after an
+  // undo had repainted it, the same press fell through to the canvas and drew a node.
+  [[RELABEL_THE_PINNED_EDGE], { kind: 'edge', index: PINNED_EDGE, nudge: { x: 0, y: 0 } }, 'node'],
 ];
 
 afterEach(() => disposeHeadlessEditor());
@@ -293,7 +342,7 @@ function probeEnd(start: Point): Point {
 describe('the fixture every session starts from', () => {
   it('is itself valid', async () => {
     const editor = await openSession();
-    expect(fileViolations(editor.workspace.snapshot())).toEqual([]);
+    expect(fileViolations(editor.workspace.snapshot(), editor.workspace.imageFiles())).toEqual([]);
   });
 });
 
@@ -317,6 +366,20 @@ describe('the session targets', () => {
     expect(unreached).toEqual([]);
   }, SESSION_TIMEOUT_MS);
 });
+
+describe('the session style picks', () => {
+  // A session sets only the fields these lists name, so a field added to an edge's, a region's or a
+  // drawing's look is one no session styles — and this fails — until a pick for it is listed.
+  it('reach every field of an edge\'s, a region\'s and a drawing\'s look', () => {
+    expect(fieldsNamedBy(DRAWING_STYLE_PATCHES)).toEqual([...DRAWING_STYLE_FIELDS].sort());
+    expect(fieldsNamedBy(EDGE_STYLE_PATCHES)).toEqual(Object.keys(defaultEdgeStyle('flow')).sort());
+    expect(fieldsNamedBy(REGION_STYLE_PATCHES)).toEqual(Object.keys(defaultRegionStyle()).sort());
+  });
+});
+
+function fieldsNamedBy(patches: readonly object[]): string[] {
+  return [...new Set(patches.flatMap((patch) => Object.keys(patch)))].sort();
+}
 
 async function pressTargetsReachedFrom(editor: HeadlessEditor, pick: TargetPick): Promise<PressTargetKind[]> {
   const { view } = editor.core;
@@ -362,13 +425,14 @@ describe('a random session', () => {
               stepsAdded,
             };
             const violations = [
-              ...fileViolations(after),
+              ...fileViolations(after, editor.workspace.imageFiles()),
               ...selectionViolations(editor),
+              ...stalePaintViolations(editor),
               ...expectationViolations(sessionStep),
               ...repeatedPasteViolations(sessionStep),
             ];
             if (isTopLevelDrag(editor, action)) violations.push(...dropMembershipViolations(before, after, SESSION_FLOW_PATH, selectedRegionNames(editor)));
-            if (contentChanged(before, after) && !isHistoryAction(action)) {
+            if (contentChanged(before, after) && !leavesNoUndoStep(action)) {
               const growth = { stepsAdded, gestures: gesturesIn(action) };
               violations.push(...(await undoViolations(editor, before, after, growth)));
             }
@@ -491,7 +555,7 @@ function isTopLevelDrag(editor: HeadlessEditor, action: SessionAction): boolean 
 }
 
 function selectedRegionNames(editor: HeadlessEditor): Set<string> {
-  return new Set([...editor.core.view.selectedRegions].map((context) => context.block.name));
+  return new Set(editor.core.view.selected.regions().map((context) => context.block.name));
 }
 
 // A real press always follows a hover, which is what shows a node's ports.

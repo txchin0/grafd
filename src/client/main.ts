@@ -10,12 +10,13 @@
 // entrypoint, active flow, per-flow cameras — persists to the workspace's
 // grafd.manifest.json.
 
-import { quoteValue, unquote } from '../shared/flow-format.js';
+import { quoteDescription, readDescription } from '../shared/flow-format.js';
 import * as FlowDoc from './flow-doc.js';
 import type { DrawStyle, Tool } from './canvas/canvas-view.js';
 import type { Point } from './geometry.js';
-import { hasDrawingColor } from '../shared/canvas-drawings.js';
-import { createColorSwatches, createStrokeWidthPicker } from './visual-pickers.js';
+import type { DrawingStylePatch } from '../shared/canvas-drawings.js';
+import { createArrowheadPicker, createColorSwatches, createLineStylePicker, createStrokeWidthPicker } from './visual-pickers.js';
+import { styleFieldsOffered, styleShown } from './draw-style-panel.js';
 import { createContextMenu, type MenuItem } from './context-menu.js';
 import type { Modal } from './modal.js';
 import { createPreferencesDialog } from './preferences-dialog.js';
@@ -72,6 +73,10 @@ const elements = {
   drawStyle: elementById<HTMLDivElement>('draw-style'),
   drawColor: elementById<HTMLDivElement>('draw-color'),
   drawWidth: elementById<HTMLDivElement>('draw-width'),
+  drawArrowStyle: elementById<HTMLDivElement>('draw-arrow-style'),
+  drawLine: elementById<HTMLDivElement>('draw-line'),
+  drawStartHead: elementById<HTMLDivElement>('draw-start-head'),
+  drawEndHead: elementById<HTMLDivElement>('draw-end-head'),
   zoomIn: elementById<HTMLButtonElement>('zoom-in-button'),
   zoomOut: elementById<HTMLButtonElement>('zoom-out-button'),
   zoomLevel: elementById<HTMLButtonElement>('zoom-level-button'),
@@ -99,6 +104,7 @@ const core = createEditorCore({
       openEdgeEditor: (edge) => editors.openEdgeEditor(edge),
       openRegionEditor: (region) => editors.openRegionEditor(region),
       openTitleEditor: (node) => editors.openTitleEditor(node),
+      openDescriptionEditor: (node) => editors.openDescriptionEditor(node),
       openRegionNameEditor: (region, rename) => editors.openRegionNameEditor(region, rename),
       openTextEditor: (request) => editors.openTextEditor(request),
       closeAll: () => editors.closeAll(),
@@ -129,7 +135,7 @@ const core = createEditorCore({
     workspaceEmpty: () => showEmptyWorkspace(),
     canvasRendered: () => {
       editors.reposition();
-      showDrawStyleWhenRelevant();
+      refreshDrawStylePanel();
       elements.zoomLevel.textContent = `${Math.round(view.view.scale * 100)}%`;
     },
     applyWorkspaceDisplay: () => applyWorkspaceDisplay(),
@@ -176,10 +182,10 @@ const sidebarFiles = createSidebarFiles({
 
 const editors: Editors = createEditors({
   view,
-  regionDescriptionOf: (region) => unquote(getBlockProp(region.block, 'description')),
+  regionDescriptionOf: (region) => readDescription(getBlockProp(region.block, 'description')),
   applyRegionDescriptionEdit: (region, text) => {
     const owner = core.contextOps.ownerOfRegion(region);
-    core.applyToDoc(owner, () => setBlockProp(region.block, 'description', text ? quoteValue(text) : null));
+    core.applyToDoc(owner, () => setBlockProp(region.block, 'description', text ? quoteDescription(text) : null));
   },
   regionReferencesOf: (region) => region.block.references,
   applyRegionReferencesEdit: (region, references) => {
@@ -190,7 +196,7 @@ const editors: Editors = createEditors({
     const node = FlowDoc.nodesIn(region.doc.items).find((candidate) => candidate.name === memberName);
     if (node) view.select(node);
   },
-  deleteRegion: (region) => core.contextOps.deleteRegion(region),
+  deleteRegion: (region) => core.deleteRegionsAction([region]),
   readableContexts: (node) => core.contextOps.readableContexts(node),
   findNode: core.findNode,
   findEdge: (reference) => core.findEdgeWhere((edge) => FlowDoc.isSameEdge(edge, reference)),
@@ -213,23 +219,15 @@ const editors: Editors = createEditors({
   innerTargetOptions: (edge) => core.innerOptions(edge, 'target'),
   innerSourceOptions: (edge) => core.innerOptions(edge, 'source'),
   renameRegion: (region, name) => core.contextOps.renameRegion(region, name),
-  shapeOf: (node) => core.layerSync.shapeOf(core.ownerOf(node), node),
-  applyShapeEdit: (node, shape) => {
-    const owner = core.ownerOf(node);
-    core.applyLayerEdit(owner, () => core.layerSync.setShape(owner, node, shape));
-  },
-  textSizeOf: (node) => core.layerSync.textSizeOf(core.ownerOf(node), node),
-  applyTextSizeEdit: (node, textSize) => {
-    const owner = core.ownerOf(node);
-    core.applyLayerEdit(owner, () => core.layerSync.setTextSize(owner, node, textSize));
-  },
-  edgeStyleOf: (edge) => core.layerSync.edgeStyleOf(core.ownerOf(edge.from), edge),
+  shapeOf: core.shapeOf,
+  applyShapeEdit: core.applyShapeEdit,
+  textSizeOf: core.textSizeOf,
+  applyTextSizeEdit: core.applyTextSizeEdit,
+  edgeStyleOf: core.edgeStyleOf,
   applyEdgeStyleEdit: core.applyEdgeStyleEdit,
-  regionStyleOf: (region) => core.layerSync.regionStyleOf(core.contextOps.ownerOfRegion(region), region.block),
-  applyRegionStyleEdit: (region, patch) => {
-    const owner = core.contextOps.ownerOfRegion(region);
-    core.applyLayerEdit(owner, () => core.layerSync.setRegionStyle(owner, region.block, patch));
-  },
+  applyEdgeLabelEdit: core.applyEdgeLabelEdit,
+  regionStyleOf: core.regionStyleOf,
+  applyRegionStyleEdit: core.applyRegionStyleEdit,
   commitText: core.commitText,
 });
 
@@ -286,7 +284,8 @@ function applyPreferences(preferences: Preferences): void {
   view.doubleClickOpensSubgraph = preferences.openSubgraphOnDoubleClick;
   applyTheme(preferences.theme);
   applySidebarVisibility(preferences.sidebarCollapsed);
-  setDrawStyle({ color: preferences.drawColor, width: preferences.drawWidth });
+  view.drawStyle = penFrom(preferences);
+  refreshDrawStylePanel();
   view.requestRender();
 }
 
@@ -338,48 +337,75 @@ function setTool(tool: Tool): void {
   elements.toolDrawButton.classList.toggle('active', tool === 'draw');
   elements.toolTextButton.classList.toggle('active', tool === 'text');
   elements.toolArrowButton.classList.toggle('active', tool === 'arrow');
-  showDrawStyleWhenRelevant();
+  refreshDrawStylePanel();
 }
 
-// The pen's colour and width show while drawing, writing or drawing arrows (an arrow is inked with
-// the pen), and while drawings are selected — a
-// swatch picked outside the draw tool then recolours them as well. With the pen in hand it only
-// sets the pen: drawings still selected from before are not what the user is choosing a colour
-// for. Text has a colour but no line, so the width row stays out of the text tool's way, and an
-// image has neither, so a selection of images alone shows no pen at all.
-function showDrawStyleWhenRelevant(): void {
-  const relevant = isInkingTool(currentTool) || currentTool === 'text' || anySelectedDrawingHasColor();
-  if (elements.drawStyle.hidden === relevant) elements.drawStyle.hidden = !relevant;
-  const widthRelevant = currentTool !== 'text';
-  if (elements.drawWidth.hidden === widthRelevant) elements.drawWidth.hidden = !widthRelevant;
+// The pen's style rows show whatever there is something to choose for (draw-style-panel.ts): the
+// fields of what the tool in hand draws, and those of the drawings a pick would restyle. A pick
+// sets the pen, and restyles those drawings with it. An arrow's line and heads hang in a strip of
+// their own, and a selection of images alone, which have nothing to choose, shows no rows at all.
+function refreshDrawStylePanel(): void {
+  const selected = core.selectedCanvasDrawings();
+  const offered = styleFieldsOffered(currentTool, selected);
+  showOnlyWhen(elements.drawStyle, offered.size > 0);
+  showOnlyWhen(elements.drawColor, offered.has('color'));
+  showOnlyWhen(elements.drawWidth, offered.has('width'));
+  showOnlyWhen(elements.drawArrowStyle, offered.has('line'));
+  fillDrawStyleRows(styleShown(view.drawStyle, currentTool, selected));
 }
 
-function isInkingTool(tool: Tool): boolean {
-  return tool === 'draw' || tool === 'arrow';
+function showOnlyWhen(element: HTMLElement, shown: boolean): void {
+  if (element.hidden === shown) element.hidden = !shown;
 }
 
-function anySelectedDrawingHasColor(): boolean {
-  return view.selectedDrawings.some(({ model, id }) => {
-    const drawing = model.visuals?.drawings().find((candidate) => candidate.id === id);
-    return drawing != null && hasDrawingColor(drawing);
-  });
-}
+const drawColorPicker = createColorSwatches(elements.drawColor, (color) => pickDrawStyle({ color }));
+const drawWidthPicker = createStrokeWidthPicker(elements.drawWidth, (width) => pickDrawStyle({ width }));
+const drawLinePicker = createLineStylePicker(elements.drawLine, (line) => pickDrawStyle({ line }));
+const drawStartHeadPicker = createArrowheadPicker(elements.drawStartHead, 'start', (startHead) => pickDrawStyle({ startHead }));
+const drawEndHeadPicker = createArrowheadPicker(elements.drawEndHead, 'end', (endHead) => pickDrawStyle({ endHead }));
 
-const drawColorPicker = createColorSwatches(elements.drawColor, (color) => {
-  const selected = view.selectedDrawings;
-  if (selected.length > 0 && !isInkingTool(currentTool)) core.drawingOps.recolorDrawings(selected, color);
-  setDrawStyle({ ...view.drawStyle, color });
-});
-const drawWidthPicker = createStrokeWidthPicker(elements.drawWidth, (width) => setDrawStyle({ ...view.drawStyle, width }));
+// The rows are refilled on every render, so they are left alone while they already say this.
+let drawStyleRowsShow = '';
 
-function setDrawStyle(style: DrawStyle): void {
-  view.drawStyle = style;
+function fillDrawStyleRows(style: DrawStyle): void {
+  const shown = JSON.stringify(style);
+  if (shown === drawStyleRowsShow) return;
+  drawStyleRowsShow = shown;
   drawColorPicker.fill(style.color);
   drawWidthPicker.fill(style.width);
-  if (style.color === currentPreferences.drawColor && style.width === currentPreferences.drawWidth) return;
-  const preferences = { ...currentPreferences, drawColor: style.color, drawWidth: style.width };
+  drawLinePicker.fill(style.line);
+  drawStartHeadPicker.fill(style.startHead);
+  drawEndHeadPicker.fill(style.endHead);
+}
+
+function pickDrawStyle(patch: DrawingStylePatch): void {
+  core.pickDrawingStyle(patch);
+  rememberPen(view.drawStyle);
+  refreshDrawStylePanel();
+}
+
+function rememberPen(pen: DrawStyle): void {
+  const preferences: Preferences = {
+    ...currentPreferences,
+    drawColor: pen.color,
+    drawWidth: pen.width,
+    drawLine: pen.line,
+    drawStartHead: pen.startHead,
+    drawEndHead: pen.endHead,
+  };
+  if (JSON.stringify(preferences) === JSON.stringify(currentPreferences)) return;
   savePreferences(preferences);
   currentPreferences = preferences;
+}
+
+function penFrom(preferences: Preferences): DrawStyle {
+  return {
+    color: preferences.drawColor,
+    width: preferences.drawWidth,
+    line: preferences.drawLine,
+    startHead: preferences.drawStartHead,
+    endHead: preferences.drawEndHead,
+  };
 }
 
 function wireViewControls(): void {
@@ -479,7 +505,7 @@ function clipboardEventIsTheCanvas(event: ClipboardEvent): boolean {
 
 async function pasteImageFile(file: File, world: Point): Promise<void> {
   try {
-    core.pasteImage(await preparePastedImage(file), world);
+    core.pasteImage(await core.withImageFiled(await preparePastedImage(file)), world);
   } catch {
     view.flashNotice('Image not pasted: the clipboard image could not be read.');
   }
@@ -576,6 +602,7 @@ async function exportWorkspace(): Promise<void> {
         const committed = core.session.committedTextAt(path);
         return committed != null ? Promise.resolve(committed) : core.workspace()!.readFile(path);
       },
+      readImage: (path) => workspace.readImage(path),
       manifest: core.uiState.forExport(core.workspaceFiles()),
       workspaceLabel: workspace.kind === 'folder' ? workspace.label : 'grafd-workspace',
     });

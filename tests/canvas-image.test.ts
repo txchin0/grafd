@@ -8,7 +8,7 @@ import {
   drawingsInScope,
   drawingsToCopy,
   pasteDrawings,
-  setDrawingColor,
+  setDrawingStyle,
   transformDrawings,
   transformedDrawing,
 } from '../src/shared/canvas-drawings.js';
@@ -73,7 +73,7 @@ describe('image edits', () => {
     const layer = emptyCanvasLayer();
     addImageDrawing(layer, image('i'));
     addStroke(layer, { kind: 'stroke', id: 's', graph: null, color: null, width: 'medium', points: [{ x: 0, y: 0 }] });
-    setDrawingColor(layer, new Set(['i', 's']), 'red');
+    setDrawingStyle(layer, new Set(['i', 's']), { color: 'red' });
     expect(layer.drawings.map((drawing) => drawing.color)).toEqual([undefined, 'red']);
   });
 

@@ -401,6 +401,7 @@ function stubActions(): CanvasActions {
     createArrow: vi.fn(),
     moveArrowEnd: vi.fn(),
     editNodeTitle: vi.fn(),
+    editNodeDescription: vi.fn(),
     editRegionTitle: vi.fn(),
     openExpand: vi.fn(),
     toggleExpand: vi.fn(),
@@ -408,7 +409,6 @@ function stubActions(): CanvasActions {
     contextMenu: vi.fn(),
     regionMoved: vi.fn(),
     regionResized: vi.fn(),
-    deleteRegion: vi.fn(),
     createRegion: vi.fn(),
     regionClicked: vi.fn(),
   };
@@ -565,21 +565,21 @@ describe('pressing a region', () => {
   it('selects it by its frame', () => {
     const { view, canvas } = openedCanvas(ZONE_FLOW);
     pressAt(canvas, { x: 0, y: 300 });
-    expect(view.selectedRegion?.block.name).toBe('Zone');
+    expect(view.selected.regions()[0]?.block.name).toBe('Zone');
   });
 
   it('leaves its interior to the marquee, since a region encloses nodes it does not own (R27)', () => {
     const { view, canvas, nodeNamed } = openedCanvas(ZONE_FLOW);
     dragOnCanvas(canvas, { x: 100, y: 100 }, { x: 500, y: 400 });
-    expect(view.selectedRegion).toBeNull();
-    expect([...view.selection]).toEqual([nodeNamed('Inside')]);
+    expect(view.selected.regions()).toEqual([]);
+    expect(view.selected.nodes()).toEqual([nodeNamed('Inside')]);
   });
 
   it('deselects it when the press lands on empty canvas', () => {
     const { view, canvas } = openedCanvas(ZONE_FLOW);
     pressAt(canvas, { x: 0, y: 300 });
     pressAt(canvas, { x: 1200, y: 300 });
-    expect(view.selectedRegion).toBeNull();
+    expect(view.selected.regions()).toEqual([]);
   });
 });
 
@@ -977,8 +977,8 @@ describe('multi-selecting regions with the select tool', () => {
     pressAt(canvas, centerOf(nodeNamed('Wanderer')));
     shiftPressAt(canvas, { x: 0, y: 300 });
 
-    expect(view.selectedRegion?.block.name).toBe('Zone');
-    expect([...view.selection]).toEqual([nodeNamed('Wanderer')]);
+    expect(view.selected.regions()[0]?.block.name).toBe('Zone');
+    expect(view.selected.nodes()).toEqual([nodeNamed('Wanderer')]);
   });
 
   it('shift-click on a selected region deselects it, keeping the nodes', () => {
@@ -987,30 +987,30 @@ describe('multi-selecting regions with the select tool', () => {
     shiftPressAt(canvas, { x: 0, y: 300 });
     shiftPressAt(canvas, { x: 0, y: 300 });
 
-    expect(view.selectedRegion).toBeNull();
-    expect([...view.selection]).toEqual([nodeNamed('Wanderer')]);
+    expect(view.selected.regions()).toEqual([]);
+    expect(view.selected.nodes()).toEqual([nodeNamed('Wanderer')]);
   });
 
   it('marquee selects a region only when the marquee encloses its whole frame (R50)', () => {
     const { view, canvas } = openedCanvas(ZONE_FLOW);
     dragOnCanvas(canvas, { x: -20, y: -20 }, { x: 820, y: 620 });
 
-    expect(view.selectedRegion?.block.name).toBe('Zone');
+    expect(view.selected.regions()[0]?.block.name).toBe('Zone');
   });
 
   it('marquee that only intersects a region leaves it unselected', () => {
     const { view, canvas } = openedCanvas(ZONE_FLOW);
     dragOnCanvas(canvas, { x: 400, y: 300 }, { x: 1200, y: 900 });
 
-    expect(view.selectedRegion).toBeNull();
+    expect(view.selected.regions()).toEqual([]);
   });
 
   it('marquee still starts inside a region interior, and selects a fully enclosed inner region', () => {
     const { view, canvas } = openedCanvas(NESTED_FLOW);
     dragOnCanvas(canvas, { x: 300, y: 300 }, { x: 700, y: 500 });
 
-    expect(view.selectedRegion?.block.name).toBe('Inner');
-    expect(view.selectedRegions.size).toBe(1);
+    expect(view.selected.regions()[0]?.block.name).toBe('Inner');
+    expect(view.selected.countOf('region')).toBe(1);
   });
 
   it('clicking an already-selected region without dragging makes it the whole selection', () => {
@@ -1019,8 +1019,8 @@ describe('multi-selecting regions with the select tool', () => {
     shiftPressAt(canvas, { x: 0, y: 300 });
     pressAt(canvas, { x: 0, y: 300 });
 
-    expect(view.selectedRegion?.block.name).toBe('Zone');
-    expect([...view.selection]).toEqual([]);
+    expect(view.selected.regions()[0]?.block.name).toBe('Zone');
+    expect(view.selected.nodes()).toEqual([]);
   });
 
   it('closes open editors at press time, even on a shift-toggle', () => {

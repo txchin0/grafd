@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { startServer, type StartedServer } from '../src/server/server.js';
+import { imageFilePathFor, inlineImageSourceOf } from '../src/shared/canvas-image.js';
 
 const servers: StartedServer[] = [];
 const tempDirectories: string[] = [];
@@ -134,6 +135,83 @@ describe('startServer', () => {
     await expect(
       startServer({ workspaceRoot: workspace, port: first.port, host: '127.0.0.1' }),
     ).rejects.toMatchObject({ code: 'EADDRINUSE' });
+  });
+});
+
+const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+// A picture is filed only under the name its bytes give it.
+const IMAGE_PATH = (await imageFilePathFor(inlineImageSourceOf(PNG_BYTES, 'image/png')))!;
+
+describe('the image folder', () => {
+
+  async function startedServer(): Promise<{ server: StartedServer; workspace: string }> {
+    const workspace = await makeWorkspace();
+    const server = await startServer({ workspaceRoot: workspace, port: 0, host: '127.0.0.1' });
+    servers.push(server);
+    return { server, workspace };
+  }
+
+  function imageUrl(server: StartedServer, imagePath: string): string {
+    return `${server.url}/api/image?path=${encodeURIComponent(imagePath)}`;
+  }
+
+  it('stores a picture as a file and serves it back as it was', async () => {
+    const { server, workspace } = await startedServer();
+    expect((await fetch(imageUrl(server, IMAGE_PATH))).status).toBe(404);
+
+    const stored = await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: PNG_BYTES });
+    expect(stored.ok).toBe(true);
+    expect(new Uint8Array(await readFile(path.join(workspace, IMAGE_PATH)))).toEqual(PNG_BYTES);
+
+    const served = await fetch(imageUrl(server, IMAGE_PATH));
+    expect(served.headers.get('content-type')).toBe('image/png');
+    expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG_BYTES);
+    expect((await fetch(imageUrl(server, IMAGE_PATH), { method: 'HEAD' })).ok).toBe(true);
+  });
+
+  it('refuses bytes that are not the picture the path names', async () => {
+    const { server, workspace } = await startedServer();
+    await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: PNG_BYTES });
+    for (const notThePicture of [new Uint8Array([9, 9, 9]), new Uint8Array(0)]) {
+      expect((await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: notThePicture })).status).toBe(400);
+    }
+    expect(new Uint8Array(await readFile(path.join(workspace, IMAGE_PATH)))).toEqual(PNG_BYTES);
+  });
+
+  it('neither serves nor keeps a file that is not the picture its name says', async () => {
+    const { server, workspace } = await startedServer();
+    const cutShort = path.join(workspace, IMAGE_PATH);
+    await mkdir(path.dirname(cutShort), { recursive: true });
+    await writeFile(cutShort, PNG_BYTES.subarray(0, 4));
+
+    const served = await fetch(imageUrl(server, IMAGE_PATH));
+    expect(served.status).toBe(404);
+    expect(served.headers.get('cache-control') ?? '').not.toContain('immutable');
+
+    expect((await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: PNG_BYTES })).ok).toBe(true);
+    expect(new Uint8Array(await readFile(cutShort))).toEqual(PNG_BYTES);
+    expect(new Uint8Array(await (await fetch(imageUrl(server, IMAGE_PATH))).arrayBuffer())).toEqual(PNG_BYTES);
+  });
+
+  it('leaves nothing but the picture behind once it is written', async () => {
+    const { server, workspace } = await startedServer();
+    await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: PNG_BYTES });
+    expect(await readdir(path.join(workspace, path.dirname(IMAGE_PATH)))).toEqual([path.basename(IMAGE_PATH)]);
+  });
+
+  it('reads and writes nothing but pictures in the image folder', async () => {
+    const { server, workspace } = await startedServer();
+    for (const elsewhere of ['main.flow', 'grafd.images/../main.flow', 'grafd.images/picture.png', '../outside.png']) {
+      expect((await fetch(imageUrl(server, elsewhere))).status).toBe(400);
+      expect((await fetch(imageUrl(server, elsewhere), { method: 'PUT', body: PNG_BYTES })).status).toBe(400);
+    }
+    expect(await readFile(path.join(workspace, 'main.flow'), 'utf8')).toContain('name: T');
+  });
+
+  it('never lists a picture among the workspace\'s files', async () => {
+    const { server } = await startedServer();
+    await fetch(imageUrl(server, IMAGE_PATH), { method: 'PUT', body: PNG_BYTES });
+    expect(await (await fetch(`${server.url}/api/files`)).json()).toEqual({ files: ['main.flow'] });
   });
 });
 

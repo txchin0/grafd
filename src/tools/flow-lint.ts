@@ -6,7 +6,7 @@
 
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { listCanvasLayerFiles, listFlowFiles } from '../server/flow-files.js';
+import { listCanvasLayerFiles, listFlowFiles, listImageFiles } from '../server/flow-files.js';
 import { countDiagnostics, type FileDiagnostics } from '../shared/flow-diagnostics.js';
 import { lintWorkspace, type WorkspaceFile } from '../shared/flow-lint-workspace.js';
 import { MANIFEST_FILE_NAME, parseManifest } from '../shared/manifest.js';
@@ -66,7 +66,12 @@ async function lintWorkspaceDirectory(root: string): Promise<FileDiagnostics[]> 
   const files = await readWorkspaceFiles(absoluteRoot, await listFlowFiles(absoluteRoot));
   const canvasLayers = await readWorkspaceFiles(absoluteRoot, await listCanvasLayerFiles(absoluteRoot));
 
-  const results = lintWorkspace({ files, canvasLayers, manifest: await readWorkspaceManifest(absoluteRoot) });
+  const results = lintWorkspace({
+    files,
+    canvasLayers,
+    imageFiles: await listImageFiles(absoluteRoot),
+    manifest: await readWorkspaceManifest(absoluteRoot),
+  });
   return results.map((result) => ({ ...result, path: displayPath(root, result.path) }));
 }
 

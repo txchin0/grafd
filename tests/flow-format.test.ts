@@ -11,6 +11,9 @@ import {
   setPreambleField,
   unquote,
   quoteValue,
+  quoteDescription,
+  readDescription,
+  tidyDescription,
   parseListValue,
   formatListValue,
   parseExpandLink,
@@ -23,6 +26,7 @@ import {
   referencesForNode,
   writeReferencesForNode,
   sanitizeName,
+  sanitizeEdgeLabel,
   collapseToSingleLine,
   uniqueName,
   newUuid,
@@ -537,6 +541,36 @@ describe('value helpers', () => {
   });
 });
 
+describe('multi-line descriptions', () => {
+  const BACKSLASH = '\\';
+
+  it('writes a line break as \\n and a backslash as \\\\, keeping the property on one line', () => {
+    const description = `Charges the card\nRetries in C:${BACKSLASH}new`;
+    const quoted = quoteDescription(description);
+    expect(quoted).toBe(`"Charges the card${BACKSLASH}nRetries in C:${BACKSLASH}${BACKSLASH}new"`);
+    expect(quoted).not.toContain('\n');
+    expect(readDescription(quoted)).toBe(description);
+  });
+
+  it('round-trips through a file', () => {
+    const description = 'First line\n\nThird line';
+    const doc = parseFlow('Charge\n');
+    const node = doc.items.find((item) => item.kind === 'node')!.node;
+    setProp(node, 'description', quoteDescription(description));
+    const reparsed = parseFlow(serializeFlow(doc)).items.find((item) => item.kind === 'node')!.node;
+    expect(descriptionForNode(reparsed, null)).toBe(description);
+  });
+
+  it('reads any other backslash as itself, as a file written before the escape existed means it', () => {
+    expect(readDescription(`"a ${BACKSLASH}t tab and a lone ${BACKSLASH}"`)).toBe(`a ${BACKSLASH}t tab and a lone ${BACKSLASH}`);
+  });
+
+  it('tidies each line and the blank lines around the text, but keeps the breaks inside it', () => {
+    expect(tidyDescription('\r\n  Charges   the card \r\n\r\nRetries\n \n')).toBe('Charges the card\n\nRetries');
+    expect(tidyDescription(' \n \n')).toBe('');
+  });
+});
+
 describe('resolveLinkPath', () => {
   it('resolves relative to the containing file directory', () => {
     expect(resolveLinkPath('.grafd/main.flow', 'sub.flow')).toBe('.grafd/sub.flow');
@@ -586,6 +620,21 @@ describe('name helpers', () => {
 
   it('collapses whitespace to a single line', () => {
     expect(collapseToSingleLine(' a\n b\t c ')).toBe('a b c');
+  });
+
+  it('keeps out of an edge label what would end it early, and reads a blank one as none', () => {
+    expect(sanitizeEdgeLabel('say "hi"')).toBe('say hi');
+    expect(sanitizeEdgeLabel(' two\nlines ')).toBe('two lines');
+    expect(sanitizeEdgeLabel('a: b -> {c} # d')).toBe('a: b -> {c} # d');
+    expect(sanitizeEdgeLabel('""')).toBeNull();
+    expect(sanitizeEdgeLabel('   ')).toBeNull();
+    expect(sanitizeEdgeLabel(null)).toBeNull();
+  });
+
+  it('writes a sanitized label as an edge that reads back the same', () => {
+    const label = sanitizeEdgeLabel('say "hi": {now} -> # then');
+    const edge = { target: 'Next', innerSource: null, innerTarget: null, label, data: null };
+    expect(parseEdgeExpression(serializeEdgeExpression(edge))).toEqual(edge);
   });
 
   it('numbers colliding names', () => {

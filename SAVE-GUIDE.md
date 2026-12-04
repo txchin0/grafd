@@ -1,4 +1,4 @@
-# .flow Format Guide (flow/1.7)
+# .flow Format Guide (flow/1.8)
 
 You are reading a `.flow` workspace. This guide defines how to parse, interpret, and edit `.flow` files. Read once, then apply to every `.flow` file in the workspace.
 
@@ -20,6 +20,7 @@ workspace/
   SAVE-GUIDE.md          # this guide
   main.flow              # root graph (whatever the manifest's entrypoint names)
   main.flow.canvas.json  # main.flow's styling — written by the editor and `grafd style`, never by hand
+  grafd.images/          # pictures pasted onto canvases — the editor's; leave every file in it as it is
   auth/
     login.flow           # referenced graphs, organized freely in subfolders
 ```
@@ -111,9 +112,10 @@ The canvas layer means nothing to you and its content is not part of the format.
 - **Rename or move** `X.flow` → also rename `X.flow.canvas.json` → `Y.flow.canvas.json` when it exists.
 - **Delete** `X.flow` → also delete `X.flow.canvas.json`.
 - **Create** `X.flow` where an `X.flow.canvas.json` already sits with no `.flow` beside it → delete that leftover first; it belongs to a graph that no longer exists.
-- Keeping node `id`s keeps node styling. Relabelling or retargeting an edge drops its look (colour, line style, arrowheads, bend, pinned ends) — expected; the linter lists the leftover entry as `info`, which needs no action.
+- **Leave `grafd.images/` alone.** It holds the pictures pasted onto canvases, one file each, named by its content; canvas layers find them by those names. Never rename, edit or delete a file in it, and never move it apart from the workspace. Renaming, moving or deleting a `.flow` needs nothing done there. If the linter warns `missing-image-file`, a picture's file is gone: put it back, or leave the warning for the user.
+- Keeping node `id`s keeps node styling. Relabelling an edge keeps its look (colour, line style, arrowheads, bend, pinned ends) as long as it is the one edge between its two nodes whose label changed; retargeting an edge drops it — expected; the linter lists the leftover entry as `info`, which needs no action.
 - A free arrow drawn on the canvas is decoration in the layer, not an edge: it joins no nodes and means nothing to the graph. Only an edge line in the `.flow` connects two nodes.
-- A region's look (colour and background) is filed under its `context:` block's name. Renaming or removing the block drops it — also expected, also reported as `info`.
+- A region's look (colour and background) is filed under its `context:` block's name. Removing the block drops it, and so does renaming it unless the editor has the file open at the time — also expected, also reported as `info`.
 - Drawings (freehand strokes, free text, free arrows and images) made inside a `graph:` block are filed under the block's name. Renaming or removing the block leaves them unshown — also expected, also reported as `info`.
 
 ### Inference Rules
@@ -445,7 +447,8 @@ When you create or edit `.flow` files, follow the editor's canonical style so fi
 - Per-node line order: `id`, `pos`, other single-line properties, the `references:` block, then edges. Block-valued properties come last so the single-line ones stay in one column.
 - An empty `references:` block is omitted entirely — write the key only when it has entries.
 - A `context:` block you write is `description`, then the `references:` block, then `nodes:` — never a `pos`. If you are editing a block that already has one, it stays first, above `description`. Unlike `references:`, `nodes:` is required and always written, as the bare key when the list is empty.
-- Quoted values use double quotes. The format has **no escape sequences** — a `"` character can never appear inside a label or quoted value.
+- Quoted values use double quotes. A `"` character can never appear inside a label or quoted value — there is no way to escape one.
+- A `description` is the one value that may hold line breaks: write each as `\n` (and a backslash as `\\`), keeping the whole property on one line — `description: "Charges the card\nRetries twice on timeout"`. Read `\n` in a description the same way.
 - Node names are unique within their graph and never contain `: ` (colon-space) or curly braces `{` `}`. An optional `-> Subgraph {Inner}` edge target enters the subgraph at that inner node; an optional `{Inner Source} -> Target` prefix leaves the subgraph from that inner node.
 
 ## Parsing Procedure

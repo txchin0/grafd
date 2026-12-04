@@ -54,6 +54,7 @@ function stubActions(): CanvasActions {
     createArrow: vi.fn(),
     moveArrowEnd: vi.fn(),
     editNodeTitle: vi.fn(),
+    editNodeDescription: vi.fn(),
     editRegionTitle: vi.fn(),
     openExpand: vi.fn(),
     toggleExpand: vi.fn(),
@@ -61,7 +62,6 @@ function stubActions(): CanvasActions {
     contextMenu: vi.fn(),
     regionMoved: vi.fn(),
     regionResized: vi.fn(),
-    deleteRegion: vi.fn(),
     createRegion: vi.fn(),
     regionClicked: vi.fn(),
   };
@@ -130,14 +130,14 @@ describe('dragging an edge from its middle', () => {
     const { canvas, actions, view, edge } = openedCanvas(PLAIN_EDGE);
     dragThrough(canvas, [CHORD_MIDDLE]);
     expect(bendsWritten(actions)).toEqual([]);
-    expect(view.selectedEdge).toBe(edge);
+    expect(view.selected.edges()[0]).toBe(edge);
   });
 
   it('only selects an edge pressed away from its middle', () => {
     const { canvas, actions, view, edge } = openedCanvas(PLAIN_EDGE);
     dragThrough(canvas, [{ x: 300, y: 44 }, { x: 300, y: 244 }]);
     expect(bendsWritten(actions)).toEqual([]);
-    expect(view.selectedEdge).toBe(edge);
+    expect(view.selected.edges()[0]).toBe(edge);
   });
 
   it('keeps the offset a label was grabbed at, rather than jumping its centre under the pointer', () => {
@@ -162,7 +162,7 @@ describe('dragging an edge from its middle', () => {
     listenerFor(canvas, 'pointermove')({ pointerId: 1, clientX: QUARTER_BELOW.x, clientY: QUARTER_BELOW.y });
     (view as unknown as { render(): void }).render();
 
-    const rebuiltEdge = view.selectedEdge!;
+    const rebuiltEdge = view.selected.edges()[0];
     expect(rebuiltEdge).not.toBe(edge);
     expect(isSameEdge(rebuiltEdge, edge)).toBe(true);
     const grip = view.edgeGeometryOf(rebuiltEdge)!.grip;

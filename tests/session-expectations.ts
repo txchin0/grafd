@@ -5,10 +5,11 @@
 // paste lands where it was asked to. Each was a bug once; the rule keeps its whole class closed.
 
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
+import type { Selected, SelectedKind } from '../src/client/canvas/canvas-selection.js';
 import type { Point } from '../src/client/geometry.js';
-import { allNodes, buildModel, containingGraphBlockName, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
-import { parseFlow, type FlowDocument, type Rect } from '../src/shared/flow-format.js';
-import { canvasLayerPathOf, isCanvasLayerPath, isFlowPath, parseCanvasLayer } from '../src/shared/canvas-layer.js';
+import { allContextBlocks, allNodes, buildModel, containingGraphBlockName, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
+import { getProp, parseFlow, parseListValue, type FlowDocument, type Rect } from '../src/shared/flow-format.js';
+import { canvasLayerPathOf, documentIdentities, isCanvasLayerPath, isFlowPath, parseCanvasLayer } from '../src/shared/canvas-layer.js';
 import { isDrawableText, textDrawingOf, type TextDrawing } from '../src/shared/canvas-text.js';
 import { imageDrawingOf, type ImageDrawing } from '../src/shared/canvas-image.js';
 import { axesOf, isResizeEdge, type ResizeEdge } from '../src/client/canvas/resize-handles.js';
@@ -17,7 +18,7 @@ import { arrangeGraphScope, layerReadingOf } from '../src/shared/document-layout
 import { STROKE_KIND, drawingBounds, strokeBounds, strokePointBounds, strokePointsOf, type Stroke } from '../src/shared/canvas-drawings.js';
 import { arrowDrawingOf } from '../src/shared/canvas-arrow.js';
 import type { HeadlessEditor } from './editor-harness.js';
-import { isHistoryAction, type ActionTrace, type SessionAction } from './session-actions.js';
+import { STYLE_ACTIONS, isHistoryAction, type ActionTrace, type EdgeAddress, type SessionAction } from './session-actions.js';
 import { contentChanged, contentOf, differingPaths, type FileSnapshot, type Violation } from './session-invariants.js';
 
 // Node moves snap to this grid, so a dragged node can land up to this far from the pointer's path.
@@ -130,15 +131,24 @@ export function regionFramesOnScreen(editor: HeadlessEditor): Map<string, Rect> 
 export function selectionOf(editor: HeadlessEditor, flowPath: string): Set<string> {
   const { view } = editor.core;
   const groups = parseCanvasLayer(editor.workspace.file(canvasLayerPathOf(flowPath))).groups.map(drawingIdsOfGroup);
-  const entries = new Set<string>();
-  for (const node of view.selection) entries.add(`node:${node.id ?? node.name}`);
-  for (const region of view.selectedRegions) entries.add(`region:${region.block.name}`);
-  for (const edge of view.selectedEdges) entries.add(`edge:${edge.from.id ?? edge.from.name}:${JSON.stringify(edge.spec)}`);
-  for (const drawing of view.selectedDrawings) {
-    const group = groups.find((members) => members.includes(drawing.id));
-    entries.add(group ? `group:${group.join(',')}` : `drawing:${drawing.id}`);
+  return new Set(view.selected.all().map((item) => selectionEntryOf(item, groups)));
+}
+
+// One answer per kind of thing a selection can hold, so a kind added to it does not compile until
+// the rules that compare selections can tell two of it apart.
+function selectionEntryOf(item: Selected, groups: readonly string[][]): string {
+  switch (item.kind) {
+    case 'node':
+      return `node:${item.node.id ?? item.node.name}`;
+    case 'region':
+      return `region:${item.context.block.name}`;
+    case 'edge':
+      return `edge:${item.edge.from.id ?? item.edge.from.name}:${JSON.stringify(item.edge.spec)}`;
+    case 'drawing': {
+      const group = groups.find((members) => members.includes(item.drawing.id));
+      return group ? `group:${group.join(',')}` : `drawing:${item.drawing.id}`;
+    }
   }
-  return entries;
 }
 
 export function expectationViolations(step: SessionStep): Violation[] {
@@ -172,9 +182,121 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...arrowToolDragNotOneArrowOrEdge(step),
     ...edgeEndDragNotPinOrDetach(step),
     ...rightClickWithoutMenu(step),
+    ...rightClickThatKeptStrangersSelected(step),
+    ...regionDeletedWithoutWarning(step),
     ...inkingDoubleClickThatEdited(step),
     ...shiftClickOnAffordanceThatMissedItsOwner(step),
+    ...styleEditThatWroteAFlow(step),
+    ...styleEditThatDidNotTake(step),
+    ...lookDroppedWhileAnEditSettled(step),
+    ...looksLostByTheLiving(step),
+    ...relabelledEdgeThatLostItsLook(step),
+    ...renamedRegionThatLostItsLook(step),
   ];
+}
+
+// Styling is decoration: it is written to a canvas layer and never to a .flow.
+function styleEditThatWroteAFlow(step: SessionStep): Violation[] {
+  if (!STYLE_ACTIONS.has(step.action.type)) return [];
+  const after = contentOf(step.after);
+  const flowsChanged = differingPaths(contentOf(step.before), after).filter(isFlowPath);
+  if (flowsChanged.length === 0) return [];
+  return violation('a style edit writes no .flow', `${step.action.type} changed ${flowsChanged.join(', ')}`);
+}
+
+// A look is filed under a label or a name, and the edit that changes one is painted at once: the
+// look has to be under the new key by then, not a commit's debounce later.
+function lookDroppedWhileAnEditSettled(step: SessionStep): Violation[] {
+  if (step.trace.lookHeldThroughEdit !== false) return [];
+  return violation('a look survives an edit from the moment it is made', `${JSON.stringify(step.action)} left its target drawn without its look until the edit was committed`);
+}
+
+function styleEditThatDidNotTake(step: SessionStep): Violation[] {
+  if (step.trace.styleTook !== false) return [];
+  return violation('a style pick is how the thing is then drawn', `${JSON.stringify(step.action)} left its target drawn some other way`);
+}
+
+// A node's look is filed under its id and a region's under its name, so whatever a step does to a
+// graph, each node and region it leaves standing is drawn as it was. Only a style pick on that kind
+// of thing, or a step back or forward through history, may say otherwise.
+function looksLostByTheLiving(step: SessionStep): Violation[] {
+  if (isHistoryAction(step.action)) return [];
+  const violations: Violation[] = [];
+  for (const [path, flowBefore] of step.before) {
+    const flowAfter = step.after.get(path);
+    const layerPath = canvasLayerPathOf(path);
+    if (!isFlowPath(path) || flowAfter == null || step.before.get(layerPath) === step.after.get(layerPath)) continue;
+    const layerBefore = parseCanvasLayer(step.before.get(layerPath) ?? null);
+    const layerAfter = parseCanvasLayer(step.after.get(layerPath) ?? null);
+    const docBefore = parseFlow(flowBefore);
+    const docAfter = parseFlow(flowAfter);
+    if (step.action.type !== 'style-node') {
+      const changed = keysWithChangedLooks(nodeIdsOf(docBefore), nodeIdsOf(docAfter), layerBefore.nodes, layerAfter.nodes);
+      violations.push(...changed.flatMap((id) => violation('a node keeps its look while it lives', `${step.action.type} changed how node ${id} in ${path} is drawn`)));
+    }
+    if (step.action.type !== 'style-region') {
+      const changed = keysWithChangedLooks(regionNamesOf(docBefore), regionNamesOf(docAfter), layerBefore.regions, layerAfter.regions);
+      violations.push(...changed.flatMap((name) => violation('a region keeps its look while it lives', `${step.action.type} changed how region ${name} in ${path} is drawn`)));
+    }
+  }
+  return violations;
+}
+
+function nodeIdsOf(doc: FlowDocument): Set<string> {
+  return new Set(allNodes(doc).flatMap((node) => (node.id ? [node.id] : [])));
+}
+
+function regionNamesOf(doc: FlowDocument): Set<string> {
+  return new Set(allContextBlocks(doc).map((block) => block.name));
+}
+
+// The keys present before and after whose look differs between the two layers.
+function keysWithChangedLooks(
+  keysBefore: ReadonlySet<string>,
+  keysAfter: ReadonlySet<string>,
+  looksBefore: Record<string, unknown>,
+  looksAfter: Record<string, unknown>,
+): string[] {
+  return [...keysBefore].filter((key) => keysAfter.has(key) && !sameLook(looksBefore[key], looksAfter[key]));
+}
+
+// A look is compared as written: a layer entry is plain JSON, moved whole when its key changes.
+function sameLook(first: unknown, second: unknown): boolean {
+  return JSON.stringify(first ?? null) === JSON.stringify(second ?? null);
+}
+
+// An edge's look is filed under what the edge says, its label included, so a relabel has to carry
+// the look to the edge's new key.
+function relabelledEdgeThatLostItsLook(step: SessionStep): Violation[] {
+  const relabelled = step.trace.relabelledEdge;
+  if (step.action.type !== 'relabel-edge' || !relabelled) return [];
+  if (sameLook(edgeLookIn(step.before, relabelled), edgeLookIn(step.after, relabelled))) return [];
+  return violation('a relabelled edge keeps its look', `relabelling edge ${relabelled.edgeIndex ?? 'on_error'} of ${relabelled.sourceId} to ${JSON.stringify(step.trace.typed)} changed how it is drawn`);
+}
+
+function edgeLookIn(snapshot: FileSnapshot, { path, sourceId, edgeIndex }: EdgeAddress): unknown {
+  const doc = parseFlow(snapshot.get(path) ?? '');
+  const source = allNodes(doc).find((node) => node.id === sourceId);
+  const filedUnder = edgeIndex == null ? source : source?.edges[edgeIndex];
+  const key = filedUnder ? documentIdentities(doc).edgeKeys.get(filedUnder) : undefined;
+  if (key == null) return null;
+  return parseCanvasLayer(snapshot.get(canvasLayerPathOf(path)) ?? null).edges[key] ?? null;
+}
+
+// A region's look is filed under its name, so a rename has to carry it to the new one. Judged when
+// the step took exactly one name away and brought exactly one in: a refused rename changes neither.
+function renamedRegionThatLostItsLook(step: SessionStep): Violation[] {
+  const path = step.trace.renamedRegionIn;
+  if (step.action.type !== 'rename-region' || !path) return [];
+  const namesBefore = regionNamesOf(parseFlow(step.before.get(path) ?? ''));
+  const namesAfter = regionNamesOf(parseFlow(step.after.get(path) ?? ''));
+  const gone = [...namesBefore].filter((name) => !namesAfter.has(name));
+  const arrived = [...namesAfter].filter((name) => !namesBefore.has(name));
+  if (gone.length !== 1 || arrived.length !== 1) return [];
+  const lookBefore = parseCanvasLayer(step.before.get(canvasLayerPathOf(path)) ?? null).regions[gone[0]];
+  const lookAfter = parseCanvasLayer(step.after.get(canvasLayerPathOf(path)) ?? null).regions[arrived[0]];
+  if (sameLook(lookBefore, lookAfter)) return [];
+  return violation('a renamed region keeps its look', `renaming ${gone[0]} to ${arrived[0]} changed how it is drawn`);
 }
 
 // Every press target answers a right-click: an affordance with its owner's menu, bare canvas with
@@ -183,6 +305,62 @@ function rightClickWithoutMenu(step: SessionStep): Violation[] {
   if (step.action.type !== 'menu' || step.trace.menuOpened !== false) return [];
   return violation('a right-click opens a menu', `right-clicking a ${step.trace.pressedKind} opened none`);
 }
+
+// R33, R53: deleting a region strips every `updates:` that named it, which is more than the
+// delete says it takes — so it warns first, from wherever it was asked: the Delete key, a cut, or
+// any menu's entry.
+function regionDeletedWithoutWarning(step: SessionStep): Violation[] {
+  if (!asksToDelete(step) || step.trace.warning != null) return [];
+  return [...step.before].flatMap(([path, flowBefore]) => {
+    const flowAfter = step.after.get(path);
+    if (!isFlowPath(path) || flowAfter == null) return [];
+    const docBefore = parseFlow(flowBefore);
+    const namesAfter = regionNamesOf(parseFlow(flowAfter));
+    const updated = new Set(allNodes(docBefore).flatMap((node) => parseListValue(getProp(node, 'updates'))));
+    return [...regionNamesOf(docBefore)]
+      .filter((name) => !namesAfter.has(name) && updated.has(name))
+      .flatMap((name) => violation('deleting a region some node updates warns first', `${describedAsk(step)} deleted ${name} in ${path}, which a node updates, without a warning`));
+  });
+}
+
+function asksToDelete(step: SessionStep): boolean {
+  const { action, trace } = step;
+  if (action.type === 'command') return action.command === 'delete' || action.command === 'cut';
+  return action.type === 'menu' && trace.menuItem != null && /^(Delete|Cut)\b/.test(trace.menuItem);
+}
+
+function describedAsk(step: SessionStep): string {
+  return step.action.type === 'command' ? `the ${step.action.command} command` : `"${step.trace.menuItem}"`;
+}
+
+// A right-click acts on what it lands on. When it changes the selection, that one thing — a group
+// of drawings being one thing — is all it leaves selected, whatever kinds were selected before.
+function rightClickThatKeptStrangersSelected(step: SessionStep): Violation[] {
+  const { pressedKind, selectedByRightClick } = step.trace;
+  if (step.action.type !== 'menu' || !pressedKind || !selectedByRightClick) return [];
+  const landedOn = SELECTED_BY_A_RIGHT_CLICK_ON[pressedKind];
+  const { kinds, things } = selectedByRightClick;
+  if (landedOn && kinds.length === 1 && kinds[0] === landedOn && things === 1) return [];
+  return violation('a right-click selects only what it lands on', `right-clicking a ${pressedKind} left ${things} thing(s) selected, of kinds ${kinds.join(', ') || 'none'}`);
+}
+
+// The kind of thing each press target stands for under a right-click; null for one that is nothing
+// to select, which leaves the selection alone.
+const SELECTED_BY_A_RIGHT_CLICK_ON: Record<PressTargetKind, SelectedKind | null> = {
+  'node': 'node',
+  'port': 'node',
+  'node-handle': 'node',
+  'edge': 'edge',
+  'selected-edge-grip': 'edge',
+  'edge-end-handle': 'edge',
+  'region': 'region',
+  'region-handle': 'region',
+  'drawing': 'drawing',
+  'drawing-handle': 'drawing',
+  'arrow-end-handle': 'drawing',
+  'ghost': null,
+  'canvas': null,
+};
 
 // The pen and the arrow tool draw over everything, so a double-click with one only draws: it never
 // edits the graph or opens an editor.
@@ -507,10 +685,10 @@ function selectAllThatMissedSomething(step: SessionStep): Violation[] {
   if (step.action.type !== 'command' || step.action.command !== 'select-all') return [];
   const { view } = step.editor.core;
   const missing = [
-    ...view.model.nodes.filter((node) => !view.selection.has(node)).map((node) => `node ${node.name}`),
-    ...view.model.contexts.filter((context) => !view.selectedRegions.has(context)).map((context) => `region ${context.block.name}`),
+    ...view.model.nodes.filter((node) => !view.selected.nodes().includes(node)).map((node) => `node ${node.name}`),
+    ...view.model.contexts.filter((context) => !view.selected.regions().includes(context)).map((context) => `region ${context.block.name}`),
     ...(view.model.visuals?.drawings() ?? [])
-      .filter((laidOut) => !view.selectedDrawings.some((drawing) => drawing.id === laidOut.id && drawing.model === view.model))
+      .filter((laidOut) => !view.selected.drawings().some((drawing) => drawing.id === laidOut.id && drawing.model === view.model))
       .map((laidOut) => `drawing ${laidOut.id}`),
   ];
   return missing.length === 0 ? [] : violation('select all selects everything', `left out ${missing.join(', ')}`);

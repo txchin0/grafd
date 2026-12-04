@@ -1,11 +1,15 @@
 // The canvas as an interactive surface: the pan/zoom transform, the active tool, hover and
-// selection state, in-flight pointer gestures, hit-testing, and the camera animations for
-// subgraph navigation. Every document mutation is delegated to the `actions` callbacks
-// supplied by main.ts.
+// selection state, hit-testing, and the camera animations for subgraph navigation. Every document
+// mutation is delegated to the `actions` callbacks supplied by main.ts.
+//
+// A press is settled here — what it landed on, and what that selects — and whatever drag it starts
+// is handed to a gesture object (gestures/), which the view then only carries the pointer to: it
+// asks the gesture what a move does, what letting go means and what to paint, and never which kind
+// of gesture it holds.
 //
 // Drawing the scene itself belongs to ScenePainter, which this builds fresh for each render
 // pass; what stays here is the editing chrome the painter must not know about — selection
-// outlines, ports, the marquee, the in-flight edge and the stroke under the pen.
+// outlines, handles and ports. A gesture under way draws its own.
 //
 // The ExpansionLayer decorates each model with per-frame display geometry (`model.display`).
 // Read a node's rect through `displayRectOf`, never its authored `pos`, or an unfolded frame
@@ -15,35 +19,15 @@
 import rough from 'roughjs';
 import type { ContextBlock, FlowDocument, FlowNode, Rect } from '../../shared/flow-format.js';
 import { DEFAULT_ROUGHNESS } from '../../shared/manifest.js';
-import {
-  DEFAULT_STROKE_WIDTH,
-  STROKE_LINE_WIDTHS,
-  drawingBounds,
-  drawingGeometryBox,
-  transformedDrawing,
-  type CanvasDrawing,
-  type StrokeWidth,
-} from '../../shared/canvas-drawings.js';
-import {
-  IDENTITY_TRANSFORM,
-  isIdentityTransform,
-  translationBy,
-  type DrawingTransform,
-} from '../../shared/drawing-geometry.js';
+import { DEFAULT_DRAWING_STYLE, type CanvasDrawing, type DrawingStyle } from '../../shared/canvas-drawings.js';
+import type { DrawingTransform } from '../../shared/drawing-geometry.js';
 import { TEXT_KIND, type TextDrawing } from '../../shared/canvas-text.js';
-import { IMAGE_KIND } from '../../shared/canvas-image.js';
 import { canvasLineMeasurer, drawingAsCarried, type LineMeasurer } from './text-drawing-layout.js';
 import {
   displayRectOf,
   displayRects,
   findNodeById,
   isSameEdge,
-  framesOfUndrawnRegions,
-  keepEmptiedRegionsInPlace,
-  layoutRegionRectOf,
-  membersAfterChanges,
-  membershipChangesForCombinedMove,
-  membershipChangesForResize,
   regionRectOf,
   type FlowModel,
   type GhostNode,
@@ -51,44 +35,14 @@ import {
   type ModelContext,
   type ModelEdge,
 } from '../flow-doc.js';
-import {
-  distanceBetween,
-  easeInOutCubic,
-  lerp,
-  normalizedRect,
-  rectCenter,
-  rectContains,
-  rectsIntersect,
-  type Point,
-} from '../geometry.js';
-import { boundsOfRects, padRect, rectContainsRect, snapToCanvasGrid } from '../../shared/rect-math.js';
+import { distanceBetween, easeInOutCubic, lerp, rectCenter, rectContains, type Point } from '../geometry.js';
+import { boundsOfRects, padRect } from '../../shared/rect-math.js';
 import { distanceToEdgePath, type EdgeGeometry } from './edge-path.js';
-import { drawnShapeOf, edgeEndpointsOf, edgePathBounds, type EdgeRouteOverrides, type EdgeGeometryMap } from './edge-layout.js';
-import {
-  EDGE_END_HIT_RADIUS_PX,
-  beginEdgeEnd,
-  detachedArrowPoints,
-  detachedArrowStyle,
-  edgeEndOverridesOf,
-  extendEdgeEnd,
-  type EdgeEndGesture,
-} from './edge-end-gesture.js';
-import {
-  beginArrowEnd,
-  beginArrowGesture,
-  extendArrowEnd,
-  extendArrowGesture,
-  type ArrowEndGesture,
-  type ArrowGesture,
-} from './arrow-gesture.js';
-import { ARROW_KIND, DEFAULT_ARROW_END_HEAD, DEFAULT_ARROW_LINE, DEFAULT_ARROW_START_HEAD, withArrowEnd, type ArrowDrawing } from '../../shared/canvas-arrow.js';
-import {
-  beginEdgeBend,
-  bendOverridesOf,
-  extendEdgeBend,
-  gripContains,
-  type EdgeBendGesture,
-} from './edge-bend-gesture.js';
+import { drawnShapeOf, edgeEndpointsOf, edgePathBounds, type EdgeGeometryMap } from './edge-layout.js';
+import { EDGE_END_HIT_RADIUS_PX, beginEdgeEnd } from './edge-end-gesture.js';
+import { beginArrowEnd, beginArrowGesture } from './arrow-gesture.js';
+import { ARROW_KIND, type ArrowDrawing } from '../../shared/canvas-arrow.js';
+import { beginEdgeBend, gripContains } from './edge-bend-gesture.js';
 import { canBendAlong } from './edge-bend.js';
 import type { EdgeBend, EdgeEnd } from '../../shared/canvas-edge-style.js';
 import { shapeBorderPointToward, shapeTextBox } from './node-shapes.js';
@@ -96,6 +50,7 @@ import { BADGE_HIT_RADIUS, nodeBadges, type BadgeHit } from './node-badges.js';
 import { ScenePainter } from './scene-painter.js';
 import {
   FRAME_TITLE_FONT_PX,
+  descriptionBandOf,
   frameTitleBand,
   layOutNodeText,
   nodeTypography,
@@ -103,37 +58,22 @@ import {
   titleBandOf,
   type NodeTextLayout,
 } from './node-metrics.js';
-import { edgeStyleIn, nodeTextSizeIn } from '../model-visuals.js';
-import {
-  applyCombinedMove,
-  applyRegionResize,
-  movingRegionGroupFor,
-  regionRectDuringResize,
-  regionRectsWithDrawnMove,
-  regionRectsWithDrawnResize,
-  rollbackCombinedMove,
-  rollbackRegionResize,
-  type CombinedMoveSnapshot,
-  type MoveReference,
-  type RegionResizeSnapshot,
-} from './region-gestures.js';
+import { nodeTextSizeIn } from '../model-visuals.js';
+import { regionRectDuringResize } from './region-gestures.js';
 import { hitRegionAt } from './region-hit-test.js';
-import { hitDrawingAt, drawingsInsideRect, worldBoundsOf, type DrawingSurface } from './drawing-hit-test.js';
+import { hitDrawingAt, worldBoundsOf } from './drawing-hit-test.js';
+import { storedDrawingKey, type DrawingMove, type DrawingSelection, type StoredDrawing } from './drawing-selection.js';
 import {
-  sameDrawingSelection,
-  storedDrawingKey,
-  type DrawingMove,
-  type DrawingSelection,
-  type StoredDrawing,
-} from './drawing-selection.js';
-import {
-  beginStrokeGesture,
-  extendStrokeGesture,
-  finishedStrokePoints,
-  resizedDrawingTransform,
-  type StrokeGesture,
-} from './stroke-gesture.js';
-import { drawingInkColor, inkStroke } from './stroke-painter.js';
+  CanvasSelection,
+  selectedDrawing,
+  selectedEdge,
+  selectedNode,
+  selectedRegion,
+  type Selected,
+  type SelectedOf,
+  type SelectionResolvers,
+} from './canvas-selection.js';
+import { beginStrokeGesture } from './stroke-gesture.js';
 import {
   HANDLE_HIT_RADIUS_PX,
   axesOf,
@@ -157,19 +97,11 @@ import {
   type View,
   type ViewportSize,
 } from './camera-transition.js';
-import {
-  pinchCenter,
-  pinchDistance,
-  viewForPinch,
-  type PinchAnchor,
-} from './pinch-gesture.js';
 import { WheelIntentReader, ZOOM_STEP_FACTOR } from './wheel-intent.js';
 import { GridPainter } from './grid-painter.js';
 import { createImageCache, decodeImageInBrowser, type ImageCache, type ImageDecoder } from './image-cache.js';
 import {
   inverseTransformPoint,
-  modelsOnScreen,
-  inverseTransformRect,
   transformPoint,
   transformRect,
   type ExpansionLayer,
@@ -177,28 +109,31 @@ import {
   type FrameTransform,
 } from './expansion.js';
 
+import { PanGesture, PinchGesture } from './gestures/camera-gestures.js';
+import { CreateGesture, GhostPressGesture, MarqueeGesture, type CreatingTool } from './gestures/canvas-gestures.js';
+import type { EdgeDrop } from './gestures/edge-drop.js';
+import { EdgeBendDrag, EdgeEndDrag, PortDragGesture } from './gestures/edge-gestures.js';
+import type { CanvasGesture, GestureHost, Movable } from './gestures/gesture.js';
+import { SELECTION_LINE_WIDTH_PX } from './gestures/gesture-overlays.js';
+import { ArrowDrag, ArrowEndDrag, StrokeDrag } from './gestures/ink-gestures.js';
+import { MoveGesture } from './gestures/move-gesture.js';
+import {
+  DrawingResizeGesture,
+  NodeResizeGesture,
+  RegionResizeGesture,
+  type ResizableDrawings,
+} from './gestures/resize-gestures.js';
+import { isSurfaceStoring, surfaceKeyOf, type ViewDrawingSurface } from './view-drawing-surface.js';
+
+export type { EdgeDrop } from './gestures/edge-drop.js';
+export type { ViewDrawingSurface } from './view-drawing-surface.js';
 export type { CameraLink, View, ViewportSize } from './camera-transition.js';
 export { childViewLinkedTo, interpolateView, parentViewLinkedTo } from './camera-transition.js';
 
 export type Tool = 'select' | 'node' | 'context' | 'draw' | 'text' | 'arrow';
 
-// What the pen draws with: a colour slot or `#rrggbb` (null for the theme's ink) and a width.
-export interface DrawStyle {
-  color: string | null;
-  width: StrokeWidth;
-}
-
-// A selected drawing, remembered with the surface it was selected on so it can be found again in
-// the rebuilt models after an edit — a frame's model is rebuilt whenever its document changes.
-interface HeldDrawing extends DrawingSelection {
-  surfaceKey: string;
-}
-
-// The drawings on screen as the view lays them out: a model, where it sits in the world, and the
-// frame host it is unfolded under (null for the top-level graph).
-interface ViewDrawingSurface extends DrawingSurface {
-  host: FlowNode | null;
-}
+// What the pen draws with. A stroke takes its colour and width; an arrow takes all of it.
+export type DrawStyle = DrawingStyle;
 
 // A text as the view has laid it out: in its graph's units, with the transform to world units.
 export interface LaidOutText {
@@ -207,93 +142,11 @@ export interface LaidOutText {
   selection: DrawingSelection;
 }
 
-// The selection when it is exactly one thing (soleSelection).
+// The selection when it is exactly one thing (soleSelection): one node, region or edge, or the
+// drawings a handle resizes as one.
 type SoleSelection =
-  | { kind: 'node'; node: FlowNode }
-  | { kind: 'region'; context: ModelContext }
-  | { kind: 'edge'; edge: ModelEdge }
+  | SelectedOf<'node' | 'region' | 'edge'>
   | { kind: 'drawings'; resizable: ResizableDrawings };
-
-// What a drawing's handles resize: a lone drawing, or exactly one whole group.
-interface ResizableDrawings {
-  surface: ViewDrawingSurface;
-  drawings: DrawingSelection[];
-  members: CanvasDrawing[];
-}
-
-// A drawing a move gesture carries, once per stored drawing however many frames show it.
-interface MovingDrawing {
-  drawing: DrawingSelection;
-  storedKey: string;
-  scale: number;
-}
-
-// Every gesture that drags something starts out as a press, and becomes a drag only once the
-// pointer has travelled DRAG_THRESHOLD_PX (`hasBecomeDrag`). Until then nothing moves, resizes or
-// is written, and letting go is a click on whatever was pressed.
-interface DragStart {
-  startScreen: Point;
-  moved: boolean;
-}
-
-type MoveGesture = CombinedMoveSnapshot & DragStart & {
-  type: 'move';
-  pressed:
-    | { kind: 'node'; node: FlowNode }
-    | { kind: 'region'; context: ModelContext }
-    | { kind: 'drawing'; drawing: DrawingSelection };
-  pressedBadge: BadgeHit | null;
-  // Shift added the pressed thing to the selection, so a click that ends here keeps the rest.
-  additive: boolean;
-  // The explicitly selected nodes — what membership measures as "free" nodes — as distinct
-  // from the members a moving region carries along.
-  selectedNodes: FlowNode[];
-  regionRects: Map<ContextBlock, Rect>;
-  // The frame each region without a drawn area had in the file's layout, which it keeps if the
-  // move takes away its last member (R18a). `regionRects` are frames as painted, warp included.
-  undrawnRegionFrames: Map<ContextBlock, Rect>;
-  movingDrawings: MovingDrawing[];
-  // How far each carried drawing has travelled so far, in its own model's units, keyed by its
-  // stored key. Painted as an offset; the layer is written only when the drag lands.
-  drawingOffsets: Map<string, Point>;
-  startWorld: Point;
-};
-
-type Gesture =
-  | { type: 'pan'; startView: View; startScreen: Point }
-  | ({ type: 'edge'; from: FlowNode; toWorld: Point; hoverTarget: FlowNode | null; additive: boolean } & DragStart)
-  | ({ type: 'resize'; node: FlowNode; handle: ResizeHandle; startRect: Rect; startWorld: Point; scale: number } & DragStart)
-  | MoveGesture
-  | (RegionResizeSnapshot & DragStart & {
-      type: 'region-resize';
-      frozenRegionRects: Map<ContextBlock, Rect>;
-    })
-  | { type: 'create'; tool: Tool; startWorld: Point; startScreen: Point; rect: Rect | null }
-  | { type: 'marquee'; startWorld: Point; rect: Rect | null }
-  | StrokeGesture
-  | (DragStart & {
-      type: 'drawing-resize';
-      // A lone drawing, or every member of one group — all on one surface, all stretched alike.
-      drawings: DrawingSelection[];
-      storedKeys: string[];
-      handle: ResizeHandle;
-      // The drawings' combined geometry when the drag began, in their own model's units.
-      startBox: Rect;
-      // Any text among them keeps its proportions, and so does everything resized with it.
-      keepAspect: boolean;
-      // How far a sideways stretch may narrow them: no text among them narrower than one letter.
-      smallestScaleX: number;
-      startWorld: Point;
-      scale: number;
-      transform: DrawingTransform;
-    })
-  | EdgeBendGesture
-  | EdgeEndGesture
-  | ArrowGesture
-  | ArrowEndGesture
-  // A ghost is made real by a click, so a press that is dragged away, or abandoned, makes nothing.
-  | ({ type: 'ghost-press'; ghost: GhostNode } & DragStart)
-  | { type: 'pinch'; pointers: [number, number]; start: PinchAnchor };
 
 // What a press at a point lands on, in the order a press settles it: the affordances of what is
 // already selected, then what is drawn on the canvas, then the canvas itself. The press, the hover
@@ -361,13 +214,6 @@ export const CURSOR_GRABS: Record<CanvasCursor, boolean> = {
   text: false,
 };
 
-// A move is measured on what was pressed, so that is what lands on the grid.
-function moveReferenceOf(pressed: MoveGesture['pressed']): MoveReference {
-  if (pressed.kind === 'node') return { node: pressed.node };
-  if (pressed.kind === 'region') return { block: pressed.context.block };
-  return null;
-}
-
 // What pressing the target does, shown before the press: a grab cursor drags what is under it, a
 // pointer is a click with a meaning of its own, and bare canvas shows the tool. Exhaustive, so a
 // new kind of target does not compile until it has a cursor.
@@ -415,6 +261,13 @@ interface HeldScene {
   diveDepth: number;
 }
 
+interface DrawnNodeText {
+  model: FlowModel;
+  expansion: FrameExpansion | null;
+  textBox: Rect;
+  toWorld(rect: Rect): Rect;
+}
+
 type SceneTransition =
   | { phase: 'hold'; outgoing: HeldScene }
   | {
@@ -434,40 +287,6 @@ type SceneTransition =
       startTime: number;
       resolve: () => void;
     };
-
-// What a released port-drag meant. The view classifies the release; main.ts turns the
-// classification into document edits. Several members describe an edge that is not the one the
-// pointer drew: a drag between a frame and the graph around it resolves to a single-level
-// subgraph refinement declared on the frame's host.
-//
-// Points travel in the coordinate space of the graph that will own the new node — world space
-// at the top level, frame-local whenever a host comes with them.
-export type EdgeDrop =
-  // Released back on the node the drag started from.
-  | { kind: 'source' }
-  // No single-level edge can express this release, so it creates nothing.
-  | { kind: 'rejected' }
-  // Both ends share a graph: an ordinary edge.
-  | { kind: 'node'; target: FlowNode }
-  // §5.7 target-side: declared on `target`, the frame's host, naming a node inside it.
-  | { kind: 'into-frame'; target: FlowNode; innerName: string }
-  // §5.8 source-side: declared on `host`, which owns the frame the drag left, naming the inner
-  // node it started from. The edge lives in the parent graph, not inside the subgraph.
-  | { kind: 'out-of-frame'; target: FlowNode; host: FlowNode; innerName: string }
-  // Released on an unresolved edge target: materialize that ghost and join it.
-  | { kind: 'ghost'; ghost: GhostNode }
-  // Empty canvas at the top level: create a node where it landed and join it.
-  | { kind: 'empty'; point: Point }
-  // Empty canvas inside the frame the drag left: a sibling in that subgraph.
-  | { kind: 'empty-inner'; host: FlowNode; point: Point }
-  // Empty canvas one level out, in the graph that owns the frame (§5.8).
-  | { kind: 'empty-outer'; host: FlowNode; innerName: string; point: Point };
-
-// The three releases that attach to a node already on the canvas, and so light it up under the
-// cursor while the drag is live.
-function dropAttachesToNode(drop: EdgeDrop): boolean {
-  return drop.kind === 'node' || drop.kind === 'into-frame' || drop.kind === 'out-of-frame';
-}
 
 // Rects and points reaching these callbacks are expressed in the coordinate space of the
 // graph that will own the new node — world space at the top level, frame-local space
@@ -496,7 +315,6 @@ export interface CanvasActions {
   // One transform for every drawing, in their own model's units.
   resizeDrawings(drawings: DrawingSelection[], transform: DrawingTransform): void;
   regionResized(region: RegionTarget, membershipChanges: MembershipChange[]): void;
-  deleteRegion(region: RegionTarget): void;
   createRegion(rect: Rect, frameHost: FlowNode | null, memberNames: string[]): void;
   regionClicked(region: RegionTarget): void;
   completeEdge(fromNode: FlowNode, drop: EdgeDrop): void;
@@ -513,6 +331,7 @@ export interface CanvasActions {
   // `point` is in the arrow's own model's units.
   moveArrowEnd(drawing: DrawingSelection, end: EdgeEnd, point: Point): void;
   editNodeTitle(node: FlowNode): void;
+  editNodeDescription(node: FlowNode): void;
   // The text tool pressed bare canvas here, in the coordinate space of the graph that will own
   // the text. Nothing is written until the text is typed.
   placeText(point: Point, frameHost: FlowNode | null): void;
@@ -535,14 +354,22 @@ export interface TitlePlacement {
   screenScale: number;
 }
 
+// A description is placed and coloured as a title is, and is drawn wrapping across lines of its
+// own height (world units).
+export interface DescriptionPlacement extends TitlePlacement {
+  lineHeight: number;
+}
+
 export interface HiddenCanvasTitles {
   nodeId: string | null;
+  // A node whose description is open in the inline description editor.
+  descriptionNodeId: string | null;
   regionName: string | null;
   // A text drawing open in the inline text editor.
   drawingId: string | null;
 }
 
-export const NO_HIDDEN_TITLES: HiddenCanvasTitles = { nodeId: null, regionName: null, drawingId: null };
+export const NO_HIDDEN_TITLES: HiddenCanvasTitles = { nodeId: null, descriptionNodeId: null, regionName: null, drawingId: null };
 
 export type ContextTarget =
   // `frameInterior` is where the press landed when it was on an unfolded frame's empty interior,
@@ -565,12 +392,6 @@ export interface RegionTarget {
 const MIN_SCALE = 0.12;
 const MAX_SCALE = 5;
 const MAX_FIT_SCALE = 1.4;
-const MIN_NODE_WIDTH = 120;
-const MIN_NODE_HEIGHT = 64;
-const DRAG_THRESHOLD_PX = 4;
-// Below this the drawn rectangle reads as a stray click rather than a deliberate node.
-const CREATE_MIN_SCREEN_WIDTH = 14;
-const CREATE_MIN_SCREEN_HEIGHT = 10;
 const PORT_RADIUS = 5;
 const PORT_HIT_RADIUS = 14;
 // Wider than the drawn stroke because rough.js jitters the ink a few pixels off the ideal curve.
@@ -578,10 +399,6 @@ const EDGE_HIT_DISTANCE = 10;
 // Screen pixels: how large the grip is drawn on a selected, unlabelled edge.
 const EDGE_GRIP_DRAWN_RADIUS_PX = 4.5;
 const END_HANDLE_DRAWN_RADIUS_PX = 5;
-// The arrow being drawn has no id yet; this only seeds its sketchiness.
-const ARROW_PREVIEW_ID = 'arrow-in-progress';
-// Screen pixels: the width of the selection outlines and the grip's ring.
-const SELECTION_LINE_WIDTH_PX = 1.4;
 const FIT_PADDING = 80;
 // Where the origin sits relative to the viewport centre when there is nothing to frame.
 const EMPTY_CANVAS_ORIGIN = { x: 200, y: 150 };
@@ -589,8 +406,6 @@ const EMPTY_SNAPSHOT_SIZE = { w: 400, h: 300 };
 // Screen pixels: how far the selection outline sits outside a node or drawing.
 const SELECTION_OUTLINE_INFLATE_PX = 5;
 const RESIZE_HANDLE_SIZE_PX = 8;
-// Screen pixels: how far the outline around an edge's prospective target sits outside it.
-const EDGE_TARGET_OUTLINE_INFLATE_PX = 3;
 // World units: how far a group's outline sits outside its members' combined ink. Its handles sit on
 // this outline, and resizing the group scales this padded rectangle.
 const GROUP_OUTLINE_INFLATE = 10;
@@ -665,20 +480,14 @@ export class CanvasView {
 
   view: View = { x: 0, y: 0, scale: 1 };
   model: FlowModel;
-  selection = new Set<FlowNode>();
-  // Edges join the selection like everything else. What only one edge at a time can have — the
-  // bend grip, the editor a new edge opens in — belongs to a lone selected edge (`selectedEdge`).
-  selectedEdges: ModelEdge[] = [];
-  // Regions share the selection with nodes — a mixed selection moves, deletes and copies as one
-  // gesture — but the single-region accessor below stays for the callers that address one
-  // region as an edit target.
-  selectedRegions = new Set<ModelContext>();
-  // Strokes share the selection too. Kept as last laid out; read through `selectedDrawings`.
-  private heldDrawings: HeldDrawing[] = [];
-  // Strokes to select once laid out: written by an edit whose models are rebuilt before the next
+  // Everything selected, whatever its kind: nodes, edges, regions and drawings share one selection,
+  // so a mixed one moves, deletes and copies as one gesture. What only a lone thing can have —
+  // corner handles, an edge's bend grip and end dots — is asked of `soleSelection`.
+  readonly selected = new CanvasSelection();
+  // Drawings to select once laid out: written by an edit whose models are rebuilt before the next
   // render. Tried once, at that render.
   private drawingsToHold: StoredDrawing[] = [];
-  drawStyle: DrawStyle = { color: null, width: DEFAULT_STROKE_WIDTH };
+  drawStyle: DrawStyle = { ...DEFAULT_DRAWING_STYLE };
   readonly expansionLayer: ExpansionLayer;
   gridIsVisible = true;
   // How many levels the open graph sits below the top of the dive trail; the grid resolves
@@ -690,7 +499,8 @@ export class CanvasView {
 
   private hoverNode: FlowNode | null = null;
   private hoverPoint: Point | null = null;
-  private gesture: Gesture | null = null;
+  private gesture: CanvasGesture | null = null;
+  private readonly gestureHost: GestureHost = this.asGestureHost();
   private tool: Tool = 'select';
   private sceneTransition: SceneTransition | null = null;
   private spaceDown = false;
@@ -791,40 +601,57 @@ export class CanvasView {
     this.requestRender();
   }
 
-  get selectedEdge(): ModelEdge | null {
-    return this.selectedEdges.length === 1 ? this.selectedEdges[0] : null;
-  }
-
-  set selectedEdge(edge: ModelEdge | null) {
-    this.selectedEdges = edge ? [edge] : [];
-  }
-
   setModel(model: FlowModel): void {
     this.model = model;
-    // Every node is re-resolved by id — a top-level one in the new model, one inside an unfolded
-    // frame in whichever loaded document holds it — so a node that an edit, an undo or a file
-    // change has removed or replaced never lingers in the selection.
-    this.selection = new Set(
-      [...this.selection]
-        .map((node) => model.nodes.find((candidate) => candidate.id === node.id) ?? this.embeddedNodeNow(model, node))
-        .filter((node): node is FlowNode => node != null),
-    );
-    // An embedded edge's frame may not be laid out against the new model yet; the next render
-    // resolves it to its rebuilt counterpart, or drops it.
-    this.selectedEdges = this.selectedEdges
-      .map((edge) => this.currentEdgeMatching(edge) ?? (this.expansionLayer.isEmbedded(edge.from) ? edge : null))
-      .filter((edge): edge is ModelEdge => edge != null);
-    // By name, not by identity: a region has no id, and rebuilding the model makes a fresh
-    // ModelContext for the same block.
-    const selectedRegionNames = [...this.selectedRegions].map((context) => context.block.name);
-    this.selectedRegions = new Set(selectedRegionNames
-      .map((name) => model.contexts.find((context) => context.block.name === name))
-      .filter((context): context is ModelContext => context != null));
+    this.selected.resolve(this.resolversForNewModel());
     if (this.hoverNode) {
       const previousHoverId = this.hoverNode.id;
       this.hoverNode = model.nodes.find((node) => node.id === previousHoverId) ?? this.embeddedNodeNow(model, this.hoverNode);
     }
     this.requestRender();
+  }
+
+  // How each selected thing is found in a model just set, so nothing an edit, an undo or a file
+  // change has removed or replaced lingers in the selection.
+  private resolversForNewModel(): SelectionResolvers {
+    return {
+      // By id: a top-level node in the new model, one inside an unfolded frame in whichever loaded
+      // document holds it.
+      node: (item) => {
+        const node = this.model.nodes.find((candidate) => candidate.id === item.node.id) ?? this.embeddedNodeNow(this.model, item.node);
+        return node ? sameOrNew(item, item.node, node, selectedNode) : null;
+      },
+      // An embedded edge's frame may not be laid out against the new model yet; the next render
+      // resolves it to its rebuilt counterpart, or drops it.
+      edge: (item) => {
+        const edge = this.currentEdgeMatching(item.edge) ?? (this.expansionLayer.isEmbedded(item.edge.from) ? item.edge : null);
+        return edge ? sameOrNew(item, item.edge, edge, selectedEdge) : null;
+      },
+      // By name, not by identity: a region has no id, and rebuilding the model makes a fresh
+      // ModelContext for the same block.
+      region: (item) => {
+        const context = this.model.contexts.find((candidate) => candidate.block.name === item.context.block.name);
+        return context ? sameOrNew(item, item.context, context, selectedRegion) : null;
+      },
+      // A drawing is found again once the frames it may be shown in are laid out, at the next render.
+      drawing: stillSelected,
+    };
+  }
+
+  // How each selected thing is found once a render has laid out every frame. An edit to a frame's
+  // file rebuilds only that frame's subgraph, lazily, during layout; nothing tells the view, so an
+  // edge or a drawing shown there is carried over to its rebuilt counterpart here.
+  private resolversOnceLaidOut(): SelectionResolvers {
+    const surfaces = this.drawingSurfaces();
+    return {
+      node: stillSelected,
+      region: stillSelected,
+      edge: (item) => {
+        const edge = this.currentEdgeMatching(item.edge);
+        return edge ? sameOrNew(item, item.edge, edge, selectedEdge) : null;
+      },
+      drawing: (item) => this.drawingAsLaidOut(item, surfaces),
+    };
   }
 
   // A node shown inside an unfolded frame lives in one of the open document's own `graph:` blocks
@@ -925,48 +752,61 @@ export class CanvasView {
   }
 
   select(node: FlowNode): void {
-    this.selection = new Set([node]);
-    this.selectedEdge = null;
-    this.selectedRegions.clear();
-    this.heldDrawings = [];
-    this.requestRender();
+    this.selectOnly(selectedNode(node));
+  }
+
+  /** Makes an edge the selection — one just drawn, about to be labelled. */
+  selectEdge(edge: ModelEdge): void {
+    this.selectOnly(selectedEdge(edge));
   }
 
   setSelection(nodes: FlowNode[], regions: ModelContext[] = [], drawings: StoredDrawing[] = []): void {
-    this.selection = new Set(nodes);
-    this.selectedRegions = new Set(regions);
-    this.selectedEdge = null;
-    this.heldDrawings = [];
+    this.selected.replaceWith([...nodes.map((node) => selectedNode(node)), ...regions.map((context) => selectedRegion(context))]);
     this.drawingsToHold = drawings;
     this.requestRender();
   }
 
   clearSelection(): void {
-    this.selection.clear();
-    this.selectedEdge = null;
-    this.selectedRegions.clear();
-    this.heldDrawings = [];
+    this.selected.clear();
     this.requestRender();
-  }
-
-  /** The selected drawings, one entry per place a drawing is shown. */
-  get selectedDrawings(): DrawingSelection[] {
-    return this.heldDrawings.map(({ model, id }) => ({ model, id }));
   }
 
   /** Selects a region of the open graph by name — the only handle a region has. */
   selectRegion(name: string): void {
-    this.selection.clear();
-    this.selectedEdge = null;
-    this.heldDrawings = [];
     const context = this.model.contexts.find((candidate) => candidate.block.name === name);
-    this.selectedRegions = context ? new Set([context]) : new Set();
+    this.selected.replaceWith(context ? [selectedRegion(context)] : []);
     this.requestRender();
   }
 
-  /** The single selected region, or null when none or several are selected. */
-  get selectedRegion(): ModelContext | null {
-    return this.selectedRegions.size === 1 ? [...this.selectedRegions][0] : null;
+  // What selecting a thing brings with it. A grouped drawing is never selected alone: its whole
+  // group comes with it, which is what makes the group move, recolour and delete as one.
+  private selectedWith(item: Selected): Selected[] {
+    if (item.kind !== 'drawing') return [item];
+    return this.groupOfDrawing(item.drawing).map((id) => selectedDrawing({ model: item.drawing.model, id }, item.surfaceKey));
+  }
+
+  private addToSelection(item: Selected): void {
+    for (const brought of this.selectedWith(item)) this.selected.add(brought);
+  }
+
+  private removeFromSelection(item: Selected): void {
+    for (const brought of this.selectedWith(item)) this.selected.remove(brought);
+  }
+
+  private isSelected(item: Selected): boolean {
+    return this.selected.has(item);
+  }
+
+  private selectOnly(item: Selected): void {
+    this.selected.clear();
+    this.addToSelection(item);
+    this.requestRender();
+  }
+
+  // A drawing as the selection holds it, or null when the model it was picked in is no longer shown.
+  private selectedDrawingOn(drawing: DrawingSelection): SelectedOf<'drawing'> | null {
+    const surface = this.surfaceOfModel(drawing.model);
+    return surface ? selectedDrawing(drawing, surfaceKeyOf(surface)) : null;
   }
 
   regionRectOfBlock(block: ContextBlock): Rect | null {
@@ -976,7 +816,7 @@ export class CanvasView {
 
   /** The selected regions as the document addresses a mutation needs. */
   selectedRegionTargets(): RegionTarget[] {
-    return [...this.selectedRegions].map((context) => this.regionTargetOf(context));
+    return this.selected.regions().map((context) => this.regionTargetOf(context));
   }
 
   private regionTargetOf(context: ModelContext): RegionTarget {
@@ -999,6 +839,13 @@ export class CanvasView {
   private eventPoint(event: MouseEvent): Point {
     const bounds = this.canvas.getBoundingClientRect();
     return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+  }
+
+  // Where a point of the canvas is on the page, for showing something over the canvas beside it.
+  clientPointOf(world: Point): Point {
+    const bounds = this.canvas.getBoundingClientRect();
+    const screen = this.worldToScreen(world);
+    return { x: screen.x + bounds.left, y: screen.y + bounds.top };
   }
 
   private zoomAt(screenPoint: Point, factor: number): void {
@@ -1272,7 +1119,7 @@ export class CanvasView {
 
     const wantsPan = event.button === 1 || (event.button === 0 && this.spaceDown);
     if (wantsPan) {
-      this.gesture = { type: 'pan', startView: { ...this.view }, startScreen: screen };
+      this.gesture = new PanGesture(this.gestureHost, screen);
       this.updateCursor();
       return;
     }
@@ -1280,14 +1127,14 @@ export class CanvasView {
 
     if (this.tool === 'draw') {
       this.actions.canvasClicked();
-      this.gesture = beginStrokeGesture(this.expansionLayer.frameAt(world), world, screen);
+      this.gesture = new StrokeDrag(this.gestureHost, beginStrokeGesture(this.expansionLayer.frameAt(world), world, screen));
       this.requestRender();
       return;
     }
     if (this.tool === 'arrow') {
       this.actions.canvasClicked();
       const fromNode = this.nodeAnsweringPress(this.hitNode(world), world, true);
-      this.gesture = beginArrowGesture(this.expansionLayer.frameAt(world), fromNode, world, screen);
+      this.gesture = new ArrowDrag(this.gestureHost, beginArrowGesture(this.expansionLayer.frameAt(world), fromNode, world, screen));
       this.requestRender();
       return;
     }
@@ -1303,34 +1150,25 @@ export class CanvasView {
         this.gesture = this.beginArrowEndDrag(target.drawing, target.end, world, screen);
         return;
       case 'port':
-        this.gesture = { type: 'edge', from: target.node, toWorld: world, hoverTarget: null, startScreen: screen, moved: false, additive: event.shiftKey };
+        this.gesture = new PortDragGesture(this.gestureHost, target.node, world, screen, event.shiftKey);
         return;
       case 'drawing-handle':
-        this.gesture = this.beginDrawingResize(target.resizable, target.handle, world, screen);
+        this.gesture = new DrawingResizeGesture(this.gestureHost, target.resizable, target.handle, world, screen);
         return;
       case 'selected-edge-grip':
         this.gesture = this.edgeBendGrabbedAt(target.edge, world, screen);
         return;
       case 'node-handle':
-        this.gesture = {
-          type: 'resize',
-          node: target.node,
-          handle: target.handle,
-          startRect: { ...target.node.pos! },
-          startWorld: world,
-          scale: this.expansionLayer.scaleOf(target.node),
-          startScreen: screen,
-          moved: false,
-        };
+        this.gesture = new NodeResizeGesture(this.gestureHost, target.node, target.handle, world, screen);
         return;
       case 'region-handle':
-        this.gesture = this.beginRegionResize(target.context, target.handle, world, screen);
+        this.gesture = new RegionResizeGesture(this.gestureHost, target.context, target.handle, world, screen);
         return;
       case 'node':
         this.pressNode(target.node, target.badge, world, screen, event.shiftKey);
         return;
       case 'ghost':
-        this.gesture = { type: 'ghost-press', ghost: target.ghost, startScreen: screen, moved: false };
+        this.gesture = new GhostPressGesture(this.gestureHost, target.ghost, screen);
         return;
       case 'edge':
         this.pressEdge(target.edge, world, screen, event.shiftKey);
@@ -1416,70 +1254,43 @@ export class CanvasView {
     return node;
   }
 
-  private beginDrawingResize(resizable: ResizableDrawings, handle: ResizeHandle, world: Point, screen: Point): Gesture {
-    const texts = resizable.members.filter((drawing): drawing is TextDrawing => drawing.kind === TEXT_KIND);
-    return {
-      type: 'drawing-resize',
-      drawings: resizable.drawings,
-      storedKeys: resizable.drawings.map((drawing) => storedDrawingKey(drawing.model, drawing.id)),
-      handle,
-      startBox: boundsOfRects(resizable.members.map(drawingGeometryBox))!,
-      keepAspect: keepsAspectWhenResized(resizable.members, handle),
-      smallestScaleX: Math.min(1, Math.max(0, ...texts.map((text) => text.size / text.box.w))),
-      startWorld: world,
-      scale: resizable.surface.transform.scale,
-      transform: IDENTITY_TRANSFORM,
-      startScreen: screen,
-      moved: false,
-    };
-  }
-
-  private beginRegionResize(context: ModelContext, handle: ResizeHandle, world: Point, screen: Point): Gesture {
-    // Copied: the frame of a region with no members is its `pos` object itself, which the resize
-    // writes into.
-    const displayStartRect = { ...this.regionRectOfContext(context)! };
-    return {
-      type: 'region-resize',
-      context,
-      handle,
-      startRect: { ...layoutRegionRectOf(context)! },
-      displayStartRect,
-      displayRect: { ...displayStartRect },
-      startWorld: world,
-      hadDrawnArea: context.block.pos !== null,
-      frozenRegionRects: this.freezeRegionRects(),
-      startScreen: screen,
-      moved: false,
-    };
-  }
-
   private pressNode(node: FlowNode, badge: BadgeHit | null, world: Point, screen: Point, shiftKey: boolean): void {
-    if (shiftKey && this.selection.has(node)) {
-      this.selection.delete(node);
+    this.pressToSelectAndMove(selectedNode(node), world, screen, shiftKey, badge);
+  }
+
+  // A press on something a drag can carry. Shift on a selected thing takes it out of the selection.
+  // Any other press makes sure it is selected — alone, unless shift adds it or it already was, when
+  // the press may be the start of dragging everything selected — and begins that drag.
+  private pressToSelectAndMove(pressed: Movable, world: Point, screen: Point, shiftKey: boolean, badge: BadgeHit | null = null): void {
+    const wasSelected = this.isSelected(pressed);
+    if (shiftKey && wasSelected) {
+      this.removeFromSelection(pressed);
       this.requestRender();
       return;
     }
-    if (!this.selection.has(node)) {
-      if (!shiftKey) this.clearSelection();
-      this.selection.add(node);
+    if (!wasSelected) {
+      if (!shiftKey) this.selected.clear();
+      this.addToSelection(pressed);
     }
-    this.gesture = this.beginMoveGesture(world, screen, { kind: 'node', node }, badge, shiftKey);
+    this.gesture = new MoveGesture(this.gestureHost, { pressed, pressedBadge: badge, additive: shiftKey }, world, screen);
     this.requestRender();
   }
 
+  // An edge is not carried by a drag: shift toggles it, and a plain press makes it the selection
+  // and, on its grip, begins bending it.
   private pressEdge(edge: ModelEdge, world: Point, screen: Point, shiftKey: boolean): void {
     // Closing an editor can commit its edit, which rebuilds the model under the edge just hit.
     this.actions.canvasClicked();
     const pressed = this.currentEdgeMatching(edge) ?? edge;
+    const item = selectedEdge(pressed);
     if (shiftKey) {
-      this.toggleSelectedEdge(pressed);
+      if (this.isSelected(item)) this.removeFromSelection(item);
+      else this.addToSelection(item);
       this.requestRender();
       return;
     }
-    this.clearSelection();
-    this.selectedEdge = pressed;
+    this.selectOnly(item);
     this.gesture = this.edgeBendGrabbedAt(pressed, world, screen);
-    this.requestRender();
   }
 
   // The bend grip, like a node's or a region's corner handles (R52), belongs to an edge that is the
@@ -1494,129 +1305,29 @@ export class CanvasView {
   // affordances and answering a press on them both ask here, so a handle is never drawn that a
   // press would not answer, and a kind added to the selection is counted by every one of them.
   private soleSelection(): SoleSelection | null {
-    const kindsSelected = [this.selection.size, this.selectedRegions.size, this.selectedEdges.length, this.heldDrawings.length]
-      .filter((count) => count > 0).length;
-    if (kindsSelected !== 1) return null;
-    if (this.selection.size === 1) return { kind: 'node', node: [...this.selection][0] };
-    if (this.selectedRegions.size === 1) return { kind: 'region', context: [...this.selectedRegions][0] };
-    if (this.selectedEdges.length === 1) return { kind: 'edge', edge: this.selectedEdges[0] };
-    const resizable = this.heldDrawings.length > 0 ? this.resizableDrawingSelection() : null;
+    const sole = this.selected.sole();
+    if (sole && sole.kind !== 'drawing') return sole;
+    if (!this.selected.isOnly('drawing')) return null;
+    const resizable = this.resizableDrawingSelection();
     return resizable ? { kind: 'drawings', resizable } : null;
-  }
-
-  private toggleSelectedEdge(edge: ModelEdge): void {
-    const wasSelected = this.selectedEdges.some((candidate) => isSameEdge(candidate, edge));
-    this.selectedEdges = wasSelected
-      ? this.selectedEdges.filter((candidate) => !isSameEdge(candidate, edge))
-      : [...this.selectedEdges, edge];
   }
 
   private pressRegion(region: ModelContext, world: Point, screen: Point, shiftKey: boolean): void {
     // A press on a region closes open editors at press time, whether or not it becomes a drag
     // — the same contract a node press has.
     this.actions.canvasClicked();
-    if (shiftKey && this.selectedRegions.has(region)) {
-      this.selectedRegions.delete(region);
-      this.requestRender();
-      return;
-    }
-    if (!this.selectedRegions.has(region)) {
-      if (!shiftKey) this.clearSelection();
-      this.selectedRegions.add(region);
-    }
-    this.gesture = this.beginMoveGesture(world, screen, { kind: 'region', context: region }, null, shiftKey);
-    this.requestRender();
+    this.pressToSelectAndMove(selectedRegion(region), world, screen, shiftKey);
   }
 
   private pressCanvas(world: Point, screen: Point, shiftKey: boolean, creating: boolean): void {
     if (!shiftKey) {
-      this.selection.clear();
-      this.selectedEdge = null;
-      this.selectedRegions.clear();
-      this.heldDrawings = [];
+      this.selected.clear();
       this.actions.canvasClicked();
     }
     this.gesture = creating
-      ? { type: 'create', tool: this.tool, startWorld: world, startScreen: screen, rect: null }
-      : { type: 'marquee', startWorld: world, rect: null };
+      ? new CreateGesture(this.gestureHost, this.tool as CreatingTool, world)
+      : new MarqueeGesture(this.gestureHost, world);
     this.requestRender();
-  }
-
-  // The one snapshot a move in either domain takes. Moving regions are the selected ones plus
-  // the R28a group: every region whose whole frame lay inside a selected frame at gesture start
-  // is carried with it, its members travelling too. Moving nodes are the selection plus every
-  // member a moving region carries, deduped — a node both selected and carried moves once.
-  // Region rects freeze at gesture start so the frame the user drops into is the one they
-  // aimed at (R13, R18).
-  private beginMoveGesture(
-    world: Point,
-    screen: Point,
-    pressed: MoveGesture['pressed'],
-    pressedBadge: BadgeHit | null,
-    additive: boolean,
-  ): MoveGesture {
-    const movingRegions = movingRegionGroupFor(this.model, [...this.selectedRegions]);
-    const selectedNodes = [...this.selection];
-    const carriedNodes = [...new Set(movingRegions.flatMap((context) => context.members))];
-    const nodes = [...new Set([...selectedNodes, ...carriedNodes])];
-    const startRects = new Map<ContextBlock, Rect>();
-    for (const context of movingRegions) {
-      if (context.block.pos) startRects.set(context.block, { ...context.block.pos });
-    }
-    return {
-      type: 'move',
-      pressed,
-      pressedBadge,
-      additive,
-      movingDrawings: this.movingDrawingsFor(nodes, movingRegions),
-      drawingOffsets: new Map(),
-      selectedNodes,
-      startPositions: new Map(nodes.map((entry) => [entry, { x: entry.pos!.x, y: entry.pos!.y }])),
-      // World-space drag deltas are divided by each node's locus scale so nodes inside
-      // scaled-down frames track the cursor instead of racing ahead of it.
-      scales: new Map(nodes.map((entry) => [entry, this.expansionLayer.scaleOf(entry)])),
-      movingRegions,
-      startRects,
-      regionRects: this.freezeRegionRects(),
-      undrawnRegionFrames: new Map(modelsOnScreen(this.model).flatMap((model) => [...framesOfUndrawnRegions(model)])),
-      startWorld: world,
-      startScreen: screen,
-      moved: false,
-    };
-  }
-
-  // The selected drawings a move carries, once per stored drawing. A drawing inside a frame whose
-  // host is itself moving already travels with the frame, as a node inside it does.
-  private movingDrawingsFor(movingNodes: readonly FlowNode[], movingRegions: readonly ModelContext[]): MovingDrawing[] {
-    const moving = new Set(movingNodes);
-    const surfaces = this.drawingSurfaces();
-    const carried: MovingDrawing[] = [];
-    const seen = new Set<string>();
-    for (const drawing of [...this.heldDrawings, ...this.drawingsInsideRegions(movingRegions)]) {
-      const surface = surfaces.find((candidate) => candidate.model === drawing.model);
-      const storedKey = storedDrawingKey(drawing.model, drawing.id);
-      if (!surface || seen.has(storedKey) || this.isInsideMovingFrame(surface.host, moving)) continue;
-      seen.add(storedKey);
-      carried.push({ drawing: { model: drawing.model, id: drawing.id }, storedKey, scale: surface.transform.scale });
-    }
-    return carried;
-  }
-
-  // R28b: a moving region carries the drawings lying wholly inside its frame when the drag
-  // begins, as it carries its members — an annotation travels with the box it annotates. A group
-  // moves as one, so it goes only when every drawing in it is inside.
-  private drawingsInsideRegions(regions: readonly ModelContext[]): DrawingSelection[] {
-    const frames = regions
-      .map((context) => regionRectOf(this.model, context))
-      .filter((frame): frame is Rect => frame != null);
-    if (frames.length === 0) return [];
-    const drawings = this.model.visuals?.drawings() ?? [];
-    const enclosedIds = new Set(drawings
-      .filter((drawing) => frames.some((frame) => rectContainsRect(frame, drawingBounds(drawing))))
-      .map((drawing) => drawing.id));
-    return [...enclosedIds]
-      .map((id) => ({ model: this.model, id }))
-      .filter((drawing) => this.groupOfDrawing(drawing).every((member) => enclosedIds.has(member)));
   }
 
   private isInsideMovingFrame(host: FlowNode | null, moving: ReadonlySet<FlowNode>): boolean {
@@ -1626,91 +1337,22 @@ export class CanvasView {
     return false;
   }
 
-  // Drawings travel the distance everything else did, so they stay with what they annotate.
-  private moveCarriedDrawings(gesture: MoveGesture, delta: Point): void {
-    for (const carried of gesture.movingDrawings) {
-      gesture.drawingOffsets.set(carried.storedKey, { x: delta.x / carried.scale, y: delta.y / carried.scale });
-    }
-  }
-
-  private drawingMovesOf(gesture: MoveGesture): DrawingMove[] {
-    return gesture.movingDrawings
-      .map((carried) => ({ ...carried.drawing, offset: gesture.drawingOffsets.get(carried.storedKey) ?? { x: 0, y: 0 } }))
-      .filter((move) => move.offset.x !== 0 || move.offset.y !== 0);
-  }
-
   // A second pointer replaces the single-pointer gesture with a pinch. Nothing the abandoned
   // gesture had begun may survive it: a move that already nudged its nodes is rolled back to
   // the positions it recorded, and no gesture reaches its commit callbacks.
   private beginPinch(): void {
     this.abandonGesture();
-    const [first, second] = [...this.activePointers.keys()].slice(0, 2) as [number, number];
-    const firstPoint = this.activePointers.get(first)!;
-    const secondPoint = this.activePointers.get(second)!;
-    this.gesture = {
-      type: 'pinch',
-      pointers: [first, second],
-      start: {
-        view: { ...this.view },
-        center: pinchCenter(firstPoint, secondPoint),
-        distance: pinchDistance(firstPoint, secondPoint),
-      },
-    };
+    this.gesture = new PinchGesture(this.gestureHost);
     this.awaitingPointerRelease = false;
     this.updateCursor();
     this.requestRender();
-  }
-
-  private applyPinch(gesture: Extract<Gesture, { type: 'pinch' }>): void {
-    const [first, second] = gesture.pointers;
-    const firstPoint = this.activePointers.get(first);
-    const secondPoint = this.activePointers.get(second);
-    if (!firstPoint || !secondPoint) return;
-    this.setViewNow(viewForPinch(
-      gesture.start,
-      { center: pinchCenter(firstPoint, secondPoint), distance: pinchDistance(firstPoint, secondPoint) },
-      { min: MIN_SCALE, max: MAX_SCALE },
-    ));
-  }
-
-  // Regions in an unfolded external frame belong to that file's model and are measured in its
-  // coordinates, the same ones its nodes are dragged in, so every model on screen contributes.
-  private freezeRegionRects(): Map<ContextBlock, Rect> {
-    const frozen = new Map<ContextBlock, Rect>();
-    for (const model of modelsOnScreen(this.model)) {
-      for (const context of model.contexts) {
-        const rect = regionRectOf(model, context);
-        if (rect) frozen.set(context.block, rect);
-      }
-    }
-    return frozen;
-  }
-
-  private regionRectsForPainting(): ReadonlyMap<ContextBlock, Rect> | undefined {
-    const gesture = this.gesture;
-    if (gesture?.type === 'move') {
-      // Stationary frames stay frozen, since they are what every moved node is measured against
-      // (R13, R18); moving frames paint live, so a pos-free one follows the members it carries.
-      if (gesture.movingRegions.length === 0) return gesture.regionRects;
-      return regionRectsWithDrawnMove(gesture.movingRegions, this.model, gesture.regionRects);
-    }
-    if (gesture?.type === 'region-resize') {
-      return regionRectsWithDrawnResize(gesture, gesture.frozenRegionRects);
-    }
-    return undefined;
-  }
-
-  private membershipChangesFor(gesture: MoveGesture): MembershipChange[] {
-    return modelsOnScreen(this.model).flatMap((model) =>
-      membershipChangesForCombinedMove(model, gesture.movingRegions, gesture.selectedNodes, gesture.regionRects),
-    );
   }
 
   // Escape while a gesture is under way abandons it: a move or resize goes back to where it
   // started, anything else ends without writing, and the pointer is ignored until it is let go.
   // A pan is only a view change, so it is not something to cancel. True when one was abandoned.
   cancelGesture(): boolean {
-    if (!this.gesture || this.gesture.type === 'pan' || this.gesture.type === 'pinch') return false;
+    if (!this.gesture || this.gesture.movesOnlyTheCamera) return false;
     this.abandonGesture();
     this.awaitingPointerRelease = this.activePointers.size > 0;
     this.updateCursor();
@@ -1718,22 +1360,17 @@ export class CanvasView {
     return true;
   }
 
+  // Drops the gesture under way, which puts back whatever it changed while it went.
   private abandonGesture(): void {
     const gesture = this.gesture;
     this.gesture = null;
-    if (gesture?.type === 'move') {
-      rollbackCombinedMove(gesture);
-    } else if (gesture?.type === 'resize') {
-      Object.assign(gesture.node.pos!, gesture.startRect);
-    } else if (gesture?.type === 'region-resize') {
-      rollbackRegionResize(gesture);
-    }
+    gesture?.abandon();
   }
 
   // Whether this pointer belonged to a multi-touch interaction rather than to a gesture the
   // single-pointer path started — the pinch itself, and every finger left over from it.
   private releaseMultiTouch(): boolean {
-    const wasPinching = this.gesture?.type === 'pinch';
+    const wasPinching = this.gesture instanceof PinchGesture;
     if (wasPinching) this.gesture = null;
     if (!wasPinching && !this.awaitingPointerRelease) return false;
     this.awaitingPointerRelease = this.activePointers.size > 0;
@@ -1745,8 +1382,9 @@ export class CanvasView {
   private onPointerMove(event: PointerEvent): void {
     const screen = this.eventPoint(event);
     if (this.activePointers.has(event.pointerId)) this.activePointers.set(event.pointerId, screen);
-    if (this.gesture?.type === 'pinch') {
-      this.applyPinch(this.gesture);
+    // A pinch follows its two pointers whichever of them moved, before anything else is asked.
+    if (this.gesture instanceof PinchGesture) {
+      this.gesture.extend();
       return;
     }
     if (this.awaitingPointerRelease) return;
@@ -1762,90 +1400,7 @@ export class CanvasView {
       return;
     }
 
-    const gesture = this.gesture;
-    if (gesture.type === 'pan') {
-      this.view.x = gesture.startView.x + (screen.x - gesture.startScreen.x);
-      this.view.y = gesture.startView.y + (screen.y - gesture.startScreen.y);
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'move') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      this.moveCarriedDrawings(gesture, applyCombinedMove(gesture, world, snapToCanvasGrid, moveReferenceOf(gesture.pressed)));
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'resize') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      this.applyResize(gesture, world);
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'region-resize') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      applyRegionResize(gesture, world, snapToCanvasGrid);
-      this.requestRender();
-      this.actions.viewChanged?.();
-    } else if (gesture.type === 'edge') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      gesture.toWorld = world;
-      const rawTarget = this.hitNode(world);
-      const drop = this.resolveEdgeDrop(gesture.from, rawTarget, world);
-      gesture.hoverTarget = dropAttachesToNode(drop) ? rawTarget : null;
-      this.requestRender();
-    } else if (gesture.type === 'create' && gesture.tool === 'text') {
-      return;
-    } else if (gesture.type === 'create' || gesture.type === 'marquee') {
-      gesture.rect = normalizedRect(gesture.startWorld, world);
-      this.requestRender();
-    } else if (gesture.type === 'draw') {
-      if (extendStrokeGesture(gesture, world, screen)) this.requestRender();
-    } else if (gesture.type === 'edge-bend') {
-      const { edge } = gesture;
-      const local = this.pointInEdgeModel(edge, world);
-      if (extendEdgeBend(gesture, local, this.screenScaleOf(edge.from), screen, DRAG_THRESHOLD_PX)) this.requestRender();
-    } else if (gesture.type === 'edge-end') {
-      const local = this.pointInEdgeModel(gesture.edge, world);
-      const overOtherNode = this.isOverNodeOtherThan(gesture.edge, gesture.end, world);
-      if (extendEdgeEnd(gesture, local, this.screenScaleOf(gesture.edge.from), screen, DRAG_THRESHOLD_PX, overOtherNode)) this.requestRender();
-    } else if (gesture.type === 'arrow') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      extendArrowGesture(gesture, world);
-      gesture.edgeTarget = this.arrowEdgeTargetAt(gesture, world);
-      this.requestRender();
-    } else if (gesture.type === 'arrow-end') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      extendArrowEnd(gesture, world);
-      this.requestRender();
-    } else if (gesture.type === 'ghost-press') {
-      hasBecomeDrag(gesture, screen);
-    } else if (gesture.type === 'drawing-resize') {
-      if (!hasBecomeDrag(gesture, screen)) return;
-      const localDelta = {
-        x: (world.x - gesture.startWorld.x) / gesture.scale,
-        y: (world.y - gesture.startWorld.y) / gesture.scale,
-      };
-      gesture.transform = resizedDrawingTransform(gesture.startBox, gesture.handle, localDelta, gesture);
-      this.requestRender();
-    }
-  }
-
-  private applyResize(gesture: Extract<Gesture, { type: 'resize' }>, world: Point): void {
-    const dx = (world.x - gesture.startWorld.x) / (gesture.scale ?? 1);
-    const dy = (world.y - gesture.startWorld.y) / (gesture.scale ?? 1);
-    const start = gesture.startRect;
-    const rect = gesture.node.pos!;
-    const axes = axesOf(gesture.handle);
-
-    if (axes.x === 1) rect.w = Math.max(MIN_NODE_WIDTH, snapToCanvasGrid(start.w + dx));
-    if (axes.y === 1) rect.h = Math.max(MIN_NODE_HEIGHT, snapToCanvasGrid(start.h + dy));
-    if (axes.x === -1) {
-      const width = Math.max(MIN_NODE_WIDTH, snapToCanvasGrid(start.w - dx));
-      rect.x = start.x + start.w - width;
-      rect.w = width;
-    }
-    if (axes.y === -1) {
-      const height = Math.max(MIN_NODE_HEIGHT, snapToCanvasGrid(start.h - dy));
-      rect.y = start.y + start.h - height;
-      rect.h = height;
-    }
+    this.gesture.extend(world, screen);
   }
 
   private onPointerCancel(event: PointerEvent): void {
@@ -1868,109 +1423,8 @@ export class CanvasView {
     const screen = this.eventPoint(event);
     const world = this.screenToWorld(screen);
 
-    if (gesture.type === 'move') {
-      if (gesture.moved) {
-        const movedNodes = [...gesture.startPositions.keys()];
-        const membershipChanges = this.membershipChangesFor(gesture);
-        // Written with the move, which writes the block's file in the same step (R18a).
-        keepEmptiedRegionsInPlace(gesture.undrawnRegionFrames, (block) => membersAfterChanges(block, membershipChanges));
-        if (gesture.movingRegions.length > 0) {
-          this.actions.regionMoved(
-            gesture.movingRegions.map((context) => this.regionTargetOf(context)),
-            movedNodes,
-            membershipChanges,
-            this.drawingMovesOf(gesture),
-          );
-        } else {
-          this.actions.moveCommitted(movedNodes, membershipChanges, this.drawingMovesOf(gesture));
-        }
-      } else {
-        if (!gesture.additive) this.narrowSelectionTo(gesture.pressed);
-        this.dispatchPress(gesture, world, event.detail);
-      }
-    } else if (gesture.type === 'resize') {
-      if (gesture.moved) this.actions.moveCommitted([gesture.node]);
-      else this.clickPressed({ kind: 'node', node: gesture.node }, event.detail);
-    } else if (gesture.type === 'region-resize') {
-      if (gesture.moved) this.commitRegionResize(gesture);
-      else this.clickPressed({ kind: 'region', context: gesture.context }, event.detail);
-    } else if (gesture.type === 'edge') {
-      if (gesture.moved) this.actions.completeEdge(gesture.from, this.resolveEdgeDrop(gesture.from, this.hitNode(world), world));
-      else this.clickNodeOfPort(gesture.from, gesture.additive);
-    } else if (gesture.type === 'create') {
-      this.completeCreateGesture(gesture, world);
-    } else if (gesture.type === 'marquee' && gesture.rect) {
-      this.selectInMarquee(gesture.rect);
-    } else if (gesture.type === 'draw') {
-      this.actions.createStroke(finishedStrokePoints(gesture, this.view.scale), gesture.frameHost, { ...this.drawStyle });
-    } else if (gesture.type === 'drawing-resize' && gesture.moved && !isIdentityTransform(gesture.transform)) {
-      this.actions.resizeDrawings(gesture.drawings, gesture.transform);
-    } else if (gesture.type === 'edge-bend' && gesture.moved) {
-      this.actions.bendEdge(gesture.edge, gesture.bend);
-    } else if (gesture.type === 'edge-end') {
-      this.releaseEdgeEnd(gesture);
-    } else if (gesture.type === 'arrow' && gesture.moved) {
-      this.releaseArrow(gesture, world);
-    } else if (gesture.type === 'arrow-end' && gesture.moved) {
-      this.actions.moveArrowEnd(gesture.drawing, gesture.end, gesture.point);
-    } else if (gesture.type === 'ghost-press' && !gesture.moved) {
-      this.actions.materializeGhost(gesture.ghost);
-    }
+    gesture.finish(world, event.detail);
     this.requestRender();
-  }
-
-  // A port is part of its node, so a port pressed and let go without dragging is a click on the
-  // node: shift toggles it, a plain click makes it the selection and opens its editor.
-  private clickNodeOfPort(node: FlowNode, additive: boolean): void {
-    if (!additive) {
-      this.select(node);
-      this.actions.nodeClicked(node);
-      return;
-    }
-    if (this.selection.has(node)) this.selection.delete(node);
-    else this.selection.add(node);
-    this.requestRender();
-  }
-
-  // A plain click on one item of a multi-selection makes that item the selection. The press
-  // could not narrow it — it might have been the start of a drag of everything selected — so the
-  // release does, once it is clear there was no drag.
-  private narrowSelectionTo(pressed: MoveGesture['pressed']): void {
-    if (pressed.kind === 'node') this.select(pressed.node);
-    else if (pressed.kind === 'region') this.selectRegion(pressed.context.block.name);
-    else this.selectOnlyDrawing(pressed.drawing);
-  }
-
-  // A press that selected something without dragging it has nothing to write; it was a click,
-  // and a click opens the editor of whatever it landed on.
-  private dispatchPress(gesture: MoveGesture, world: Point, clickCount: number): void {
-    if (this.releasedOnPressedBadge(gesture, world)) return;
-    this.clickPressed(gesture.pressed, clickCount);
-  }
-
-  // A badge answers a press and release on the same badge — the expand or collapse it shows.
-  private releasedOnPressedBadge(gesture: MoveGesture, world: Point): boolean {
-    const pressedBadge = gesture.pressedBadge;
-    const badge = pressedBadge ? this.hitBadge(world) : null;
-    if (!pressedBadge || badge?.node !== pressedBadge.node || badge.kind !== pressedBadge.kind) return false;
-    if (badge.kind === 'open') this.actions.openExpand(badge.node);
-    else this.actions.toggleExpand(badge.node);
-    return true;
-  }
-
-  // Also what a handle let go without dragging is: a handle is part of what it resizes, so the
-  // click is on its owner. The second click of a double-click is the double-click's own.
-  private clickPressed(pressed: MoveGesture['pressed'], clickCount: number): void {
-    if (clickCount >= 2 || pressed.kind === 'drawing') return;
-    if (pressed.kind === 'region') this.actions.regionClicked(this.regionTargetOf(pressed.context));
-    else this.actions.nodeClicked(pressed.node);
-  }
-
-  private commitRegionResize(gesture: Extract<Gesture, { type: 'region-resize' }>): void {
-    // Measured against the rectangle the user dragged rather than the drawn union, so shrinking
-    // past a member is what shuts it out even though the region still encloses it.
-    const changes = membershipChangesForResize(this.model, gesture.context);
-    this.actions.regionResized(this.regionTargetOf(gesture.context), changes);
   }
 
   // An unfolded frame answers hit-tests over its whole interior, so its empty space reads as
@@ -1978,130 +1432,6 @@ export class CanvasView {
   // instead — otherwise a frame could never be drawn into, only dragged around.
   private isFrameBackground(node: FlowNode, world: Point): boolean {
     return this.expansionLayer.frameAt(world)?.host === node;
-  }
-
-  // A drawn rectangle belongs to the graph its drag started in. Crossing a frame boundary
-  // makes the intended graph ambiguous — and would silently create a node whose drawn size
-  // means something else in the graph it lands in — so such a drag creates nothing.
-  private completeCreateGesture(gesture: Extract<Gesture, { type: 'create' }>, world: Point): void {
-    if (gesture.tool === 'text') {
-      this.placeTextAt(gesture.startWorld);
-      return;
-    }
-    if (!gesture.rect || !this.isBigEnoughToCreate(gesture.rect)) return;
-    const startFrame = this.expansionLayer.frameAt(gesture.startWorld);
-    const endFrame = this.expansionLayer.frameAt(world);
-    if ((startFrame?.host ?? null) !== (endFrame?.host ?? null)) return;
-    const rect = this.snapCreateRect(startFrame ? inverseTransformRect(gesture.rect, startFrame.transform) : gesture.rect);
-    if (gesture.tool !== 'context') {
-      this.actions.createNode(rect, startFrame?.host ?? null);
-      return;
-    }
-    // Membership is what the drawing meant: every node the rectangle encloses joins, measured in
-    // the coordinates of the graph that will own the block (R9).
-    const model = startFrame?.model ?? this.model;
-    const enclosed = model.nodes.filter((node) => rectContainsRect(rect, displayRectOf(model, node)));
-    this.actions.createRegion(rect, startFrame?.host ?? null, enclosed.map((node) => node.name));
-  }
-
-  private isBigEnoughToCreate(rect: Rect): boolean {
-    return rect.w * this.view.scale > CREATE_MIN_SCREEN_WIDTH && rect.h * this.view.scale > CREATE_MIN_SCREEN_HEIGHT;
-  }
-
-  private inSameModel(nodeA: FlowNode | null, nodeB: FlowNode | null): boolean {
-    if (!nodeA || !nodeB) return false;
-    return (this.expansionLayer.modelOf(nodeA) ?? this.model) === (this.expansionLayer.modelOf(nodeB) ?? this.model);
-  }
-
-  // Port-drag between an expanded frame and the surrounding graph resolves to a single-level
-  // subgraph refinement (§5.7 target-side entering a frame, §5.8 source-side leaving one).
-  private resolveEdgeDrop(from: FlowNode, rawTarget: FlowNode | null, world: Point): EdgeDrop {
-    if (rawTarget === from) return { kind: 'source' };
-    const ontoNode = rawTarget ? this.dropOntoNode(from, rawTarget) : null;
-    return ontoNode ?? this.dropOntoEmptyCanvas(from, rawTarget, world);
-  }
-
-  // Null when the two nodes are in different graphs and no single-level form joins them.
-  private dropOntoNode(from: FlowNode, rawTarget: FlowNode): EdgeDrop | null {
-    if (this.inSameModel(from, rawTarget)) return { kind: 'node', target: rawTarget };
-    if (this.expansionLayer.isEmbedded(from)) {
-      // §5.8: an edge dragged out of a frame lands on a sibling of the frame's host.
-      // Single-level: the host must share a graph with the drop target.
-      const host = this.expansionLayer.hostOf(from);
-      if (!host || host === rawTarget || !this.inSameModel(host, rawTarget)) return null;
-      return { kind: 'out-of-frame', target: rawTarget, host, innerName: from.name };
-    }
-    const host = this.expansionLayer.hostOf(rawTarget);
-    // Dropping from a host onto a node inside its own frame would be a self-edge; reject it.
-    if (!host || host === from || !this.inSameModel(from, host)) return null;
-    return { kind: 'into-frame', target: host, innerName: rawTarget.name };
-  }
-
-  // A frame's empty interior hit-tests as its host, so "released on empty canvas" means no node
-  // under the cursor *or* only the frame the cursor is drawing inside.
-  //
-  // A drag that started at the top level always creates something where it landed. One that
-  // left a frame can only express two single-level forms — a sibling in the frame it left, or a
-  // node one level out joined by an `{Inner Source}` edge on the host (§5.8) — and releasing it
-  // anywhere else, including on a node it cannot legally reach, creates nothing.
-  private dropOntoEmptyCanvas(from: FlowNode, rawTarget: FlowNode | null, world: Point): EdgeDrop {
-    const host = this.expansionLayer.hostOf(from);
-    if (!host) {
-      const ghost = this.hitGhost(world);
-      return ghost ? { kind: 'ghost', ghost } : { kind: 'empty', point: world };
-    }
-    if (rawTarget && !this.isFrameBackground(rawTarget, world)) return { kind: 'rejected' };
-
-    const dropFrame = this.expansionLayer.frameAt(world);
-    const dropHost = dropFrame?.host ?? null;
-    const point = dropFrame ? inverseTransformPoint(world, dropFrame.transform) : world;
-    if (dropHost === host) return { kind: 'empty-inner', host, point };
-    if (dropHost === this.expansionLayer.hostOf(host)) {
-      return { kind: 'empty-outer', host, innerName: from.name, point };
-    }
-    return { kind: 'rejected' };
-  }
-
-  // Marquee reaches into unfolded frames, but a node is skipped when one of its host
-  // frames is also caught — dragging a frame already carries its contents. Regions join only
-  // when the marquee encloses their whole frame: a region is a large mostly-empty area, and a
-  // grazing drag must not claim it (R50).
-  private selectInMarquee(rect: Rect): void {
-    const candidates = this.expansionLayer.locus ? [...this.expansionLayer.locus.keys()] : this.model.nodes;
-    for (const node of candidates) {
-      if (rectsIntersect(rect, this.rect(node))) this.selection.add(node);
-    }
-    for (const node of [...this.selection]) {
-      if (this.hasSelectedAncestorFrame(node)) this.selection.delete(node);
-    }
-    for (const context of this.model.contexts) {
-      const frame = regionRectOf(this.model, context);
-      if (frame && rectContainsRect(rect, frame)) this.selectedRegions.add(context);
-    }
-    const surfaces = this.drawingSurfaces();
-    for (const drawing of drawingsInsideRect(surfaces, rect)) {
-      const surface = surfaces.find((candidate) => candidate.model === drawing.model)!;
-      if (this.isInsideMovingFrame(surface.host, this.selection)) continue;
-      this.holdDrawing(drawing, surface);
-    }
-  }
-
-  private hasSelectedAncestorFrame(node: FlowNode): boolean {
-    let host = this.expansionLayer.hostOf(node);
-    while (host) {
-      if (this.selection.has(host)) return true;
-      host = this.expansionLayer.hostOf(host);
-    }
-    return false;
-  }
-
-  private snapCreateRect(rect: Rect): Rect {
-    return {
-      x: snapToCanvasGrid(rect.x),
-      y: snapToCanvasGrid(rect.y),
-      w: Math.max(MIN_NODE_WIDTH, snapToCanvasGrid(rect.w)),
-      h: Math.max(MIN_NODE_HEIGHT, snapToCanvasGrid(rect.h)),
-    };
   }
 
   private onDoubleClick(event: MouseEvent): void {
@@ -2112,10 +1442,8 @@ export class CanvasView {
     // contains its subgraph's edges.
     const edge = this.hitEdge(world);
     if (edge) {
-      this.clearSelection();
-      this.selectedEdge = edge;
+      this.selectEdge(edge);
       this.actions.editEdge(edge);
-      this.requestRender();
       return;
     }
     const text = this.hitTextAbove(world);
@@ -2136,6 +1464,12 @@ export class CanvasView {
       this.actions.editRegionTitle(this.regionTargetOf(titledRegion));
       return;
     }
+    const describedNode = this.hitNodeDescription(world);
+    if (describedNode) {
+      this.select(describedNode);
+      this.actions.editNodeDescription(describedNode);
+      return;
+    }
     const subgraph = this.subgraphToOpenAt(world);
     if (subgraph) {
       this.select(subgraph);
@@ -2149,9 +1483,8 @@ export class CanvasView {
 
   // Right-click reads the same target a press would land on and hands it to the app to build a
   // menu; an affordance stands for the thing it belongs to, a port or handle for its node. It never
-  // creates, so it reads the target as the select tool does. A node that is not already part of
-  // the selection becomes the sole selection first, so the menu acts on it; an existing
-  // multi-selection is left intact.
+  // creates, so it reads the target as the select tool does. Whatever it lands on — a node, an edge,
+  // a region or a drawing — is selected the same way first (`selectForMenu`).
   private onContextMenu(event: MouseEvent): void {
     event.preventDefault();
     const world = this.screenToWorld(this.eventPoint(event));
@@ -2176,8 +1509,7 @@ export class CanvasView {
         return;
       case 'drawing':
       case 'arrow-end-handle':
-        if (!this.isDrawingHeld(target.drawing)) this.selectOnlyDrawing(target.drawing);
-        this.actions.contextMenu({ kind: 'drawing' }, screenPoint);
+        this.openDrawingMenu(target.drawing, screenPoint);
         return;
       case 'drawing-handle':
         this.actions.contextMenu({ kind: 'drawing' }, screenPoint);
@@ -2191,25 +1523,31 @@ export class CanvasView {
     }
   }
 
+  // What a right-click lands on becomes the selection, so its menu acts on it — unless it is
+  // already part of the selection, which is then left as it is for the menu to act on whole.
+  private selectForMenu(item: Selected): void {
+    if (!this.isSelected(item)) this.selectOnly(item);
+  }
+
   private openNodeMenu(node: FlowNode, screenPoint: Point, frameInterior: Point | null): void {
-    if (!this.selection.has(node)) this.select(node);
+    this.selectForMenu(selectedNode(node));
     this.actions.contextMenu({ kind: 'node', node, frameInterior }, screenPoint);
   }
 
   private openEdgeMenu(edge: ModelEdge, screenPoint: Point): void {
-    this.clearSelection();
-    this.selectedEdge = edge;
+    this.selectForMenu(selectedEdge(edge));
     this.actions.contextMenu({ kind: 'edge', edge }, screenPoint);
   }
 
   private openRegionMenu(region: ModelContext, screenPoint: Point): void {
-    if (!this.selectedRegions.has(region)) {
-      this.selection.clear();
-      this.selectedEdge = null;
-      this.selectedRegions = new Set([region]);
-      this.requestRender();
-    }
+    this.selectForMenu(selectedRegion(region));
     this.actions.contextMenu({ kind: 'region', region: this.regionTargetOf(region) }, screenPoint);
+  }
+
+  private openDrawingMenu(drawing: DrawingSelection, screenPoint: Point): void {
+    const item = this.selectedDrawingOn(drawing);
+    if (item) this.selectForMenu(item);
+    this.actions.contextMenu({ kind: 'drawing' }, screenPoint);
   }
 
   // The scale a node is actually drawn at: the camera's, times the frame nesting it sits in.
@@ -2242,9 +1580,9 @@ export class CanvasView {
     return null;
   }
 
-  // Narrows a node hit to the node's title text, so double-clicking the description or the
-  // empty part of a node keeps its existing meaning. Ghosts are a separate list and so are
-  // never titled.
+  // Narrows a node hit to the node's title text, so double-clicking the title renames the node
+  // while the rest of it edits the description. Ghosts are a separate list and so are never
+  // titled.
   private hitNodeTitle(world: Point): FlowNode | null {
     const node = this.hitNode(world);
     if (!node) return null;
@@ -2252,15 +1590,29 @@ export class CanvasView {
     return placement && rectContains(placement.rect, world) ? node : null;
   }
 
-  // The node a double-click should dive into. The `expand` trait is read from the model that
-  // owns the node rather than the top-level one, so a node sitting inside an unfolded frame
-  // opens just as a top-level one does.
-  subgraphToOpenAt(world: Point): FlowNode | null {
-    if (!this.doubleClickOpensSubgraph) return null;
+  // The node whose description a double-click here edits. A node that dives on a double-click
+  // shares its body with the dive, so only its description band edits; an unfolded frame draws no
+  // description, so its interior never does.
+  hitNodeDescription(world: Point): FlowNode | null {
     const node = this.hitNode(world);
-    if (!node) return null;
+    const placement = node && this.descriptionPlacementOf(node);
+    if (!node || !placement) return null;
+    if (!this.opensSubgraphOnDoubleClick(node)) return node;
+    return rectContains(placement.rect, world) ? node : null;
+  }
+
+  // The node a double-click should dive into.
+  subgraphToOpenAt(world: Point): FlowNode | null {
+    const node = this.hitNode(world);
+    return node && this.opensSubgraphOnDoubleClick(node) ? node : null;
+  }
+
+  // The `expand` trait is read from the model that owns the node rather than the top-level one,
+  // so a node sitting inside an unfolded frame opens just as a top-level one does.
+  private opensSubgraphOnDoubleClick(node: FlowNode): boolean {
+    if (!this.doubleClickOpensSubgraph) return false;
     const owningModel = this.expansionLayer.modelOf(node) ?? this.model;
-    return owningModel.traits.get(node)?.expand ? node : null;
+    return Boolean(owningModel.traits.get(node)?.expand);
   }
 
   private hitGhost(world: Point): GhostNode | null {
@@ -2298,7 +1650,7 @@ export class CanvasView {
   }
 
   private nodesShowingPorts(): Set<FlowNode> {
-    const nodes = new Set([...this.selection]);
+    const nodes = new Set(this.selected.nodes());
     if (this.hoverNode) nodes.add(this.hoverNode);
     return nodes;
   }
@@ -2357,7 +1709,7 @@ export class CanvasView {
   }
 
   private selectedRegionDisplayRectOf(context: ModelContext): Rect | null {
-    const resizing = this.gesture?.type === 'region-resize' ? this.gesture : null;
+    const resizing = this.gesture?.regionBeingResized?.() ?? null;
     return (
       regionRectDuringResize(context, resizing)
       ?? this.regionRectOfContext(context)
@@ -2437,20 +1789,13 @@ export class CanvasView {
     return this.model.edges.find(matches) ?? this.expansionLayer.findEdgeWhere(matches);
   }
 
-  // An edit to a frame's file rebuilds only that frame's subgraph, lazily, during layout; nothing
-  // tells the view, so the selection is carried over to the rebuilt edge here.
-  private resolveSelectedEdges(): void {
-    this.selectedEdges = this.selectedEdges
-      .map((edge) => this.currentEdgeMatching(edge))
-      .filter((edge): edge is ModelEdge => edge != null);
-  }
-
   // The bend drag a press at `world` would start on `edge`, or null when it misses the edge's grip.
-  private edgeBendGrabbedAt(edge: ModelEdge, world: Point, screen: Point): EdgeBendGesture | null {
+  private edgeBendGrabbedAt(edge: ModelEdge, world: Point, screen: Point): CanvasGesture | null {
     const geometry = this.edgeGeometryOf(edge);
     const local = this.pointInEdgeModel(edge, world);
     if (!geometry || !gripContains(geometry, local, this.screenScaleOf(edge.from))) return null;
-    return beginEdgeBend(edge, geometry, local, screen);
+    const bending = beginEdgeBend(edge, geometry, local, screen);
+    return bending && new EdgeBendDrag(this.gestureHost, bending);
   }
 
   private edgeGripContains(edge: ModelEdge, world: Point): boolean {
@@ -2466,12 +1811,6 @@ export class CanvasView {
     return locus ? inverseTransformPoint(world, locus.transform) : world;
   }
 
-  private edgeRoutesInFlight(): EdgeRouteOverrides | null {
-    if (this.gesture?.type === 'edge-bend') return bendOverridesOf(this.gesture);
-    if (this.gesture?.type === 'edge-end') return edgeEndOverridesOf(this.gesture);
-    return null;
-  }
-
   // What bare canvas shows under each tool: where a press will make something, and what.
   private canvasCursorOfTool(): CanvasCursor {
     if (this.tool === 'node' || this.tool === 'draw' || this.tool === 'arrow') return 'crosshair';
@@ -2483,7 +1822,8 @@ export class CanvasView {
   }
 
   private cursorAt(world: Point | undefined, shiftKey: boolean): CanvasCursor {
-    if (this.spaceDown || this.gesture?.type === 'pan') return 'grab';
+    if (this.spaceDown) return 'grab';
+    if (this.gesture?.cursor) return this.gesture.cursor;
     const canvasCursor = this.canvasCursorOfTool();
     if (!world || this.drawsOverEverything()) return canvasCursor;
     return cursorFor(this.pressTargetAt(world, { creating: this.createsOnPress(shiftKey) }), canvasCursor);
@@ -2500,14 +1840,14 @@ export class CanvasView {
 
   private scenePainter(hiddenTitles: HiddenCanvasTitles): ScenePainter {
     return new ScenePainter({
-      regionRects: this.regionRectsForPainting(),
+      regionRects: this.gesture?.regionRects?.(),
       drawingTransforms: this.drawingTransformsInFlight(),
-      edgeRoutes: this.edgeRoutesInFlight(),
+      edgeRoutes: this.gesture?.edgeRoutes?.() ?? null,
       drawingReplacements: this.drawingReplacementsInFlight(),
       ctx: this.ctx,
       rough: this.rough,
       baseRoughness: this.baseRoughness,
-      selectedEdges: this.selectedEdges,
+      selectedEdges: this.selected.edges(),
       hiddenTitles,
       edgeGeometry: this.edgeGeometry,
       expansions: this.expansionLayer,
@@ -2519,6 +1859,12 @@ export class CanvasView {
   // any still had to be. A snapshot drawn before then shows placeholders where the pictures will be.
   imagesSettled(): Promise<boolean> {
     return this.images.whenSettled();
+  }
+
+  // For when the workspace changes under the canvas: what a source draws depends on the workspace
+  // it is read from.
+  forgetImages(): void {
+    this.images.forget();
   }
 
   private render(): void {
@@ -2534,8 +1880,8 @@ export class CanvasView {
 
     const expansionState = this.expansionLayer.layout(this.model, performance.now());
     this.expansionLayer.collectLoci(this.model);
-    this.resolveHeldDrawings();
-    this.resolveSelectedEdges();
+    this.holdLaidOutDrawings();
+    this.selected.resolve(this.resolversOnceLaidOut());
     const painter = this.scenePainter(this.hiddenTitles);
     const dpr = this.devicePixelRatio;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2547,7 +1893,7 @@ export class CanvasView {
     painter.drawScene(this.model);
     this.drawSelectionDecorations();
     this.drawPorts();
-    this.drawGestureOverlay(painter);
+    this.gesture?.paintOverlay?.(ctx, painter);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.drawNotice();
 
@@ -2658,24 +2004,57 @@ export class CanvasView {
   // not currently visible. Unfolded frames title their host differently from a plain node,
   // so callers get the variant's font, alignment and colour alongside the band.
   titlePlacementOf(node: FlowNode): TitlePlacement | null {
+    const drawn = this.drawnNodeTextOf(node);
+    if (!drawn) return null;
+    const { model, expansion, textBox } = drawn;
+    if (expansion) {
+      return {
+        rect: drawn.toWorld(frameTitleBand(this.ctx, node, expansion.frame)),
+        fontPx: FRAME_TITLE_FONT_PX,
+        align: 'left',
+        color: canvasPalette.expandStroke,
+        screenScale: this.screenScaleOf(node),
+      };
+    }
+    return {
+      rect: drawn.toWorld(titleBandOf(textBox, this.layOutNodeText(model, node, textBox))),
+      fontPx: nodeTypography(nodeTextSizeIn(model, node)).titleFontPx,
+      align: 'center',
+      color: canvasPalette.ink,
+      screenScale: this.screenScaleOf(node),
+    };
+  }
+
+  // World-space rect and typography of a node's description as drawn — a single line's band under
+  // the title when it has none — or null when the node is not visible or is an unfolded frame,
+  // which draws no description.
+  descriptionPlacementOf(node: FlowNode): DescriptionPlacement | null {
+    const drawn = this.drawnNodeTextOf(node);
+    if (!drawn || drawn.expansion) return null;
+    const { model, textBox } = drawn;
+    const layout = this.layOutNodeText(model, node, textBox);
+    return {
+      rect: drawn.toWorld(descriptionBandOf(textBox, layout)),
+      fontPx: layout.typography.descriptionFontPx,
+      lineHeight: layout.typography.descriptionLineHeight,
+      align: 'center',
+      color: canvasPalette.muted,
+      screenScale: this.screenScaleOf(node),
+    };
+  }
+
+  // Where a node's text is drawn: the model laying it out, its frame if it is unfolded, the box
+  // the painter lays its text out in (the shape's, which every overlay has to use too), and the
+  // way back from that model's coordinates to the world's.
+  private drawnNodeTextOf(node: FlowNode): DrawnNodeText | null {
     const locus = this.expansionLayer.locusOf(node);
     if (this.expansionLayer.hasLoci() && !locus) return null;
     const model = locus?.model ?? this.model;
-    const expansion = model.display?.expansions.get(node);
-    const localRect = displayRectOf(model, node);
-    // The painter lays the title out in the shape's text box; the overlay has to use the same.
-    const textBox = shapeTextBox(drawnShapeOf(model, node), localRect);
-    const band = expansion
-      ? frameTitleBand(this.ctx, node, expansion.frame)
-      : titleBandOf(textBox, this.layOutNodeText(model, node, textBox));
-    const titleFontPx = expansion ? FRAME_TITLE_FONT_PX : nodeTypography(nodeTextSizeIn(model, node)).titleFontPx;
-
     return {
-      rect: locus ? transformRect(band, locus.transform) : band,
-      fontPx: titleFontPx,
-      align: expansion ? 'left' : 'center',
-      color: expansion ? canvasPalette.expandStroke : canvasPalette.ink,
-      screenScale: this.screenScaleOf(node),
+      model,
+      expansion: model.display?.expansions.get(node) ?? null,
+      textBox: shapeTextBox(drawnShapeOf(model, node), displayRectOf(model, node)),
+      toWorld: (rect) => (locus ? transformRect(rect, locus.transform) : rect),
     };
   }
 
@@ -2705,7 +2084,7 @@ export class CanvasView {
     ctx.strokeStyle = canvasPalette.select;
     ctx.lineWidth = SELECTION_LINE_WIDTH_PX / this.view.scale;
     ctx.setLineDash([6 / this.view.scale, 4 / this.view.scale]);
-    const visibleNodeRects = [...this.selection].filter((node) => this.isNodeVisible(node)).map((node) => this.rect(node));
+    const visibleNodeRects = this.selected.nodes().filter((node) => this.isNodeVisible(node)).map((node) => this.rect(node));
     for (const rect of [...visibleNodeRects, ...this.selectedDrawingOutlines()]) {
       const { x, y, w, h } = this.selectionOutlineAround(rect).outline;
       ctx.strokeRect(x, y, w, h);
@@ -2768,7 +2147,7 @@ export class CanvasView {
   // than inside it, so the thing under the pointer is the thing that will move.
   private drawSelectedRegionOutlines(): void {
     const { ctx } = this;
-    for (const context of this.selectedRegions) {
+    for (const context of this.selected.regions()) {
       const rect = this.selectedRegionDisplayRectOf(context);
       if (!rect) continue;
       ctx.save();
@@ -2781,10 +2160,9 @@ export class CanvasView {
   }
 
   private drawPorts(): void {
-    if (this.drawsOverEverything() || (this.gesture && this.gesture.type !== 'edge')) return;
+    if (this.drawsOverEverything() || (this.gesture && !this.gesture.keepsPortsShown)) return;
     const { ctx } = this;
-    const nodesWithPorts = new Set([...this.selection]);
-    if (this.hoverNode) nodesWithPorts.add(this.hoverNode);
+    const nodesWithPorts = this.nodesShowingPorts();
     const radius = PORT_RADIUS / Math.min(this.view.scale, 1.2);
     for (const node of nodesWithPorts) {
       if (!this.isNodeVisible(node)) continue;
@@ -2798,98 +2176,6 @@ export class CanvasView {
         ctx.stroke();
       }
     }
-  }
-
-  private drawGestureOverlay(painter: ScenePainter): void {
-    const gesture = this.gesture;
-    if (!gesture) return;
-    const { ctx } = this;
-
-    if (gesture.type === 'create' && gesture.rect) {
-      ctx.save();
-      ctx.strokeStyle = canvasPalette.select;
-      ctx.setLineDash([7 / this.view.scale, 5 / this.view.scale]);
-      ctx.lineWidth = SELECTION_LINE_WIDTH_PX / this.view.scale;
-      ctx.strokeRect(gesture.rect.x, gesture.rect.y, gesture.rect.w, gesture.rect.h);
-      ctx.restore();
-    } else if (gesture.type === 'marquee' && gesture.rect) {
-      ctx.fillStyle = canvasPalette.marqueeFill;
-      ctx.fillRect(gesture.rect.x, gesture.rect.y, gesture.rect.w, gesture.rect.h);
-      ctx.strokeStyle = canvasPalette.select;
-      ctx.lineWidth = 1 / this.view.scale;
-      ctx.strokeRect(gesture.rect.x, gesture.rect.y, gesture.rect.w, gesture.rect.h);
-    } else if (gesture.type === 'edge') {
-      this.drawEdgeInFlight(gesture.from, gesture.toWorld, gesture.hoverTarget, painter);
-    } else if (gesture.type === 'draw') {
-      const { scale, tx, ty } = gesture.transform;
-      ctx.save();
-      ctx.transform(scale, 0, 0, scale, tx, ty);
-      inkStroke(ctx, gesture.points, drawingInkColor(this.drawStyle.color), STROKE_LINE_WIDTHS[this.drawStyle.width]);
-      ctx.restore();
-    } else if (gesture.type === 'arrow' && gesture.moved) {
-      this.drawArrowGestureOverlay(gesture, painter);
-    } else if (gesture.type === 'edge-end' && gesture.moved && gesture.drop.kind === 'detach') {
-      this.drawDetachingEdgeOverlay(gesture, gesture.drop.point, painter);
-    }
-  }
-
-  // The dashed edge a port drag (or an arrow-tool drag from a node) is drawing, with the node it
-  // would join lit up.
-  private drawEdgeInFlight(from: FlowNode, toWorld: Point, hoverTarget: FlowNode | null, painter: ScenePainter): void {
-    const { ctx } = this;
-    const start = this.outlinePointToward(from, toWorld);
-    const end = hoverTarget ? this.outlinePointToward(hoverTarget, rectCenter(this.rect(from))) : toWorld;
-    ctx.save();
-    ctx.strokeStyle = canvasPalette.select;
-    ctx.setLineDash([7 / this.view.scale, 5 / this.view.scale]);
-    ctx.lineWidth = 1.6 / this.view.scale;
-    ctx.beginPath();
-    ctx.moveTo(start.x, start.y);
-    ctx.lineTo(end.x, end.y);
-    ctx.stroke();
-    ctx.restore();
-    painter.drawArrowhead('arrow', start, end, canvasPalette.select);
-    if (!hoverTarget) return;
-    const { x, y, w, h } = this.rect(hoverTarget);
-    const inflate = EDGE_TARGET_OUTLINE_INFLATE_PX / this.view.scale;
-    ctx.save();
-    ctx.strokeStyle = canvasPalette.select;
-    ctx.lineWidth = 2 / this.view.scale;
-    ctx.strokeRect(x - inflate, y - inflate, w + inflate * 2, h + inflate * 2);
-    ctx.restore();
-  }
-
-  // Joining two nodes, the drag shows the edge it would write; anywhere else, the arrow.
-  private drawArrowGestureOverlay(gesture: ArrowGesture, painter: ScenePainter): void {
-    if (gesture.fromNode && gesture.edgeTarget) {
-      this.drawEdgeInFlight(gesture.fromNode, transformPoint(gesture.end, gesture.transform), gesture.edgeTarget, painter);
-      return;
-    }
-    this.drawArrowPreview(painter, gesture.transform, {
-      color: this.drawStyle.color,
-      width: this.drawStyle.width,
-      line: DEFAULT_ARROW_LINE,
-      startHead: DEFAULT_ARROW_START_HEAD,
-      endHead: DEFAULT_ARROW_END_HEAD,
-      points: [gesture.start, gesture.end],
-    });
-  }
-
-  // The free arrow an edge pulled off its node would become, drawn where the edge was.
-  private drawDetachingEdgeOverlay(gesture: EdgeEndGesture, dropped: Point, painter: ScenePainter): void {
-    const style = edgeStyleIn(this.modelOfEdge(gesture.edge), gesture.edge);
-    this.drawArrowPreview(painter, this.edgeModelTransform(gesture.edge), {
-      ...detachedArrowStyle(gesture.edge, style),
-      points: detachedArrowPoints(gesture, dropped),
-    });
-  }
-
-  private drawArrowPreview(painter: ScenePainter, transform: FrameTransform, arrow: Omit<ArrowDrawing, 'kind' | 'id' | 'graph'>): void {
-    const { scale, tx, ty } = transform;
-    this.ctx.save();
-    this.ctx.transform(scale, 0, 0, scale, tx, ty);
-    painter.drawFreeArrow({ ...arrow, id: ARROW_PREVIEW_ID });
-    this.ctx.restore();
   }
 
   // A short message beside the pointer — for an edit the canvas could not make, shown where the
@@ -2948,12 +2234,6 @@ export class CanvasView {
     return drawing?.kind === TEXT_KIND ? hit : null;
   }
 
-  // Text goes where the press was: the top-left of its first line, in the graph under the point.
-  private placeTextAt(world: Point): void {
-    const target = this.creationTargetAt(world);
-    this.actions.placeText(target.point, target.frameHost);
-  }
-
   // A stored text as laid out now — found by where it is stored, since every edit rebuilds the
   // models — with the transform from its graph's units to the world's. Null when it is not text
   // or no longer shown.
@@ -2982,42 +2262,13 @@ export class CanvasView {
 
   private pressDrawing(pressed: DrawingSelection, world: Point, screen: Point, shiftKey: boolean): void {
     this.actions.canvasClicked();
-    const held = this.isDrawingHeld(pressed);
-    if (shiftKey && held) {
-      const group = new Set(this.groupOfDrawing(pressed));
-      this.heldDrawings = this.heldDrawings.filter((drawing) => drawing.model !== pressed.model || !group.has(drawing.id));
-      this.requestRender();
-      return;
-    }
-    if (!held) {
-      if (shiftKey) this.holdDrawing(pressed, this.surfaceOfModel(pressed.model));
-      else this.selectOnlyDrawing(pressed);
-    }
-    this.gesture = this.beginMoveGesture(world, screen, { kind: 'drawing', drawing: pressed }, null, shiftKey);
-    this.requestRender();
+    const item = this.selectedDrawingOn(pressed);
+    if (item) this.pressToSelectAndMove(item, world, screen, shiftKey);
   }
 
   private selectOnlyDrawing(drawing: DrawingSelection): void {
-    this.selection.clear();
-    this.selectedRegions.clear();
-    this.selectedEdge = null;
-    this.heldDrawings = [];
-    this.holdDrawing(drawing, this.surfaceOfModel(drawing.model));
-    this.requestRender();
-  }
-
-  private isDrawingHeld(drawing: DrawingSelection): boolean {
-    return this.heldDrawings.some((held) => sameDrawingSelection(held, drawing));
-  }
-
-  // A grouped drawing is never held alone: its whole group comes with it, which is what makes the
-  // group move, recolour and delete as one.
-  private holdDrawing(drawing: DrawingSelection, surface: ViewDrawingSurface | null): void {
-    if (!surface) return;
-    for (const id of this.groupOfDrawing(drawing)) {
-      const member = { model: drawing.model, id };
-      if (!this.isDrawingHeld(member)) this.heldDrawings.push({ ...member, surfaceKey: surfaceKeyOf(surface) });
-    }
+    const item = this.selectedDrawingOn(drawing);
+    if (item) this.selectOnly(item);
   }
 
   private groupOfDrawing(drawing: DrawingSelection): string[] {
@@ -3028,13 +2279,15 @@ export class CanvasView {
   // what is inside it along), its regions, and every drawing not already riding in a selected
   // frame. Edges are left to the nodes they belong to, which every edit of a selection follows.
   selectAll(): void {
-    this.clearSelection();
-    this.selection = new Set(this.model.nodes);
-    this.selectedRegions = new Set(this.model.contexts);
+    this.selected.replaceWith([
+      ...this.model.nodes.map((node) => selectedNode(node)),
+      ...this.model.contexts.map((context) => selectedRegion(context)),
+    ]);
+    const selectedNodes = new Set(this.model.nodes);
     for (const surface of this.drawingSurfaces()) {
-      if (this.isInsideMovingFrame(surface.host, this.selection)) continue;
+      if (this.isInsideMovingFrame(surface.host, selectedNodes)) continue;
       for (const drawing of surface.model.visuals?.drawings() ?? []) {
-        this.holdDrawing({ model: surface.model, id: drawing.id }, surface);
+        this.addToSelection(selectedDrawing({ model: surface.model, id: drawing.id }, surfaceKeyOf(surface)));
       }
     }
     this.requestRender();
@@ -3043,9 +2296,9 @@ export class CanvasView {
   // Selects every drawing grouped with one already selected — after a grouping changes what
   // belongs together, the selection follows it.
   holdWholeGroups(): void {
-    const surfaces = this.drawingSurfaces();
-    for (const held of [...this.heldDrawings]) {
-      this.holdDrawing(held, surfaces.find((surface) => surface.model === held.model) ?? null);
+    for (const drawing of this.selected.drawings()) {
+      const item = this.selectedDrawingOn(drawing);
+      if (item) this.addToSelection(item);
     }
     this.requestRender();
   }
@@ -3054,33 +2307,24 @@ export class CanvasView {
     return this.drawingSurfaces().find((surface) => surface.model === model) ?? null;
   }
 
-  // Edits rebuild models, so a held drawing is found again on the surface it was selected on —
+  // Edits rebuild models, so a selected drawing is found again on the surface it was selected on —
   // the same model when it survived, otherwise the one now laid out in its place. A drawing that is
   // gone, or whose frame closed, leaves the selection.
-  private resolveHeldDrawings(): void {
-    this.holdLaidOutDrawings();
-    const surfaces = this.drawingSurfaces();
-    const resolved: HeldDrawing[] = [];
-    for (const held of this.heldDrawings) {
-      const surface = surfaces.find((candidate) => candidate.model === held.model)
-        ?? surfaces.find((candidate) => surfaceKeyOf(candidate) === held.surfaceKey);
-      const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === held.id);
-      if (!surface || !laidOut) continue;
-      const drawing = { model: surface.model, id: held.id };
-      if (!resolved.some((entry) => sameDrawingSelection(entry, drawing))) {
-        resolved.push({ ...drawing, surfaceKey: held.surfaceKey });
-      }
-    }
-    this.heldDrawings = resolved;
+  private drawingAsLaidOut(item: SelectedOf<'drawing'>, surfaces: readonly ViewDrawingSurface[]): SelectedOf<'drawing'> | null {
+    const surface = surfaces.find((candidate) => candidate.model === item.drawing.model)
+      ?? surfaces.find((candidate) => surfaceKeyOf(candidate) === item.surfaceKey);
+    const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === item.drawing.id);
+    if (!surface || !laidOut) return null;
+    return sameOrNew(item, item.drawing.model, surface.model, (model) => selectedDrawing({ model, id: item.drawing.id }, item.surfaceKey));
   }
 
-  // Each drawing is held where it is first laid out: the open graph before any frame showing it.
+  // Each drawing is selected where it is first laid out: the open graph before any frame showing it.
   private holdLaidOutDrawings(): void {
     if (this.drawingsToHold.length === 0) return;
     const surfaces = this.drawingSurfaces();
     for (const stored of this.drawingsToHold) {
       const surface = surfaces.find((candidate) => isSurfaceStoring(candidate, stored));
-      if (surface) this.holdDrawing({ model: surface.model, id: stored.id }, surface);
+      if (surface) this.addToSelection(selectedDrawing({ model: surface.model, id: stored.id }, surfaceKeyOf(surface)));
     }
     this.drawingsToHold = [];
   }
@@ -3089,7 +2333,7 @@ export class CanvasView {
   // grouped drawing is outlined only by its group's outline.
   private selectedDrawingOutlines(): Rect[] {
     const surfaces = this.drawingSurfaces();
-    return this.heldDrawings.flatMap((held) => {
+    return this.selected.drawings().flatMap((held) => {
       if (this.groupOfDrawing(held).length > 1) return [];
       const surface = surfaces.find((candidate) => candidate.model === held.model);
       const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === held.id);
@@ -3101,7 +2345,7 @@ export class CanvasView {
   private selectedGroupOutlines(): Rect[] {
     const surfaces = this.drawingSurfaces();
     const outlined = new Set<string>();
-    return this.heldDrawings.flatMap((held) => {
+    return this.selected.drawings().flatMap((held) => {
       const group = this.groupOfDrawing(held);
       const groupKey = storedDrawingKey(held.model, [...group].sort().join(' '));
       const surface = surfaces.find((candidate) => candidate.model === held.model);
@@ -3119,10 +2363,7 @@ export class CanvasView {
   // How far each drawing a gesture is carrying has been moved or stretched so far, keyed by its
   // stored key. Painted over the stored drawing; the layer is written only when the drag lands.
   private drawingTransformsInFlight(): ReadonlyMap<string, DrawingTransform> | null {
-    const gesture = this.gesture;
-    if (gesture?.type === 'drawing-resize') return new Map(gesture.storedKeys.map((key) => [key, gesture.transform]));
-    if (gesture?.type !== 'move') return null;
-    return new Map([...gesture.drawingOffsets].map(([key, offset]) => [key, translationBy(offset)]));
+    return this.gesture?.drawingTransforms?.() ?? null;
   }
 
   private drawingAsShown(selection: DrawingSelection, drawing: CanvasDrawing): CanvasDrawing {
@@ -3134,10 +2375,12 @@ export class CanvasView {
   // held alone, so a single group selected means every held drawing shares the first one's group)
   // — the drawings a corner can resize.
   private resizableDrawingSelection(): ResizableDrawings | null {
-    const [first] = this.heldDrawings;
+    const drawings = this.selected.drawings();
+    const [first] = drawings;
+    if (!first) return null;
     const group = new Set(this.groupOfDrawing(first));
-    const isOneWholeGroup = this.heldDrawings.length === group.size
-      && this.heldDrawings.every((held) => held.model === first.model && group.has(held.id));
+    const isOneWholeGroup = drawings.length === group.size
+      && drawings.every((held) => held.model === first.model && group.has(held.id));
     if (!isOneWholeGroup) return null;
     const surface = this.surfaceOfModel(first.model);
     const members = (surface?.model.visuals?.drawings() ?? []).filter((drawing) => group.has(drawing.id));
@@ -3153,7 +2396,7 @@ export class CanvasView {
     return resizable.members.length > 1 ? handleFrameAround(bounds, GROUP_OUTLINE_INFLATE) : this.selectionOutlineAround(bounds);
   }
   // The pen and the arrow tool lay ink over whatever is under them, so neither grabs anything.
-  private drawsOverEverything(): boolean {
+  drawsOverEverything(): boolean {
     return this.tool === 'draw' || this.tool === 'arrow';
   }
 
@@ -3223,7 +2466,7 @@ export class CanvasView {
 
   // Everything is measured before the press closes the editors, which can rebuild the model; the
   // gesture then holds the edge as it stands afterwards.
-  private beginEdgeEndDrag(edge: ModelEdge, end: EdgeEnd, screen: Point): EdgeEndGesture | null {
+  private beginEdgeEndDrag(edge: ModelEdge, end: EdgeEnd, screen: Point): CanvasGesture | null {
     const endpoints = edgeEndpointsOf(this.modelOfEdge(edge), edge);
     const geometry = this.edgeGeometryOf(edge);
     this.actions.canvasClicked();
@@ -3231,61 +2474,57 @@ export class CanvasView {
     const current = this.currentEdgeMatching(edge) ?? edge;
     const { path } = geometry;
     const keptPoint = end === 'start' ? path[path.length - 1] : path[0];
-    return beginEdgeEnd(current, end, { endpoint: end === 'start' ? endpoints.from : endpoints.to, keptPoint }, screen);
+    const pulling = beginEdgeEnd(current, end, { endpoint: end === 'start' ? endpoints.from : endpoints.to, keptPoint }, screen);
+    return new EdgeEndDrag(this.gestureHost, pulling);
   }
 
-  private beginArrowEndDrag(drawing: DrawingSelection, end: EdgeEnd, world: Point, screen: Point): ArrowEndGesture {
+  private beginArrowEndDrag(drawing: DrawingSelection, end: EdgeEnd, world: Point, screen: Point): CanvasGesture {
     this.actions.canvasClicked();
     const transform = this.surfaceOfModel(drawing.model)?.transform ?? TOP_LEVEL_TRANSFORM;
-    return beginArrowEnd(drawing, end, transform, world, screen);
+    return new ArrowEndDrag(this.gestureHost, beginArrowEnd(drawing, end, transform, world, screen));
   }
 
-  // A node other than the one this end meets, under the pointer: an unfolded frame's empty interior
-  // is canvas, as it is to every other drop.
-  private isOverNodeOtherThan(edge: ModelEdge, end: EdgeEnd, world: Point): boolean {
-    const hit = this.hitNode(world);
-    if (!hit || this.isFrameBackground(hit, world)) return false;
-    return hit !== (end === 'start' ? edge.from : edge.to);
-  }
-
-  private releaseEdgeEnd(gesture: EdgeEndGesture): void {
-    const { edge, end, drop } = gesture;
-    if (!gesture.moved) return;
-    if (drop.kind === 'pin') this.actions.pinEdgeEnd(edge, end, drop.angle);
-    else if (drop.kind === 'detach') {
-      this.actions.detachEdge(edge, detachedArrowPoints(gesture, drop.point), this.expansionLayer.hostOf(edge.from));
-    }
-  }
-
-  // The node an arrow-tool drag from a node would join it to, released here — a release a port drag
-  // would turn into an edge onto a node already on the canvas.
-  private arrowEdgeTargetAt(gesture: ArrowGesture, world: Point): FlowNode | null {
-    if (!gesture.fromNode) return null;
-    const rawTarget = this.hitNode(world);
-    return dropAttachesToNode(this.resolveEdgeDrop(gesture.fromNode, rawTarget, world)) ? rawTarget : null;
-  }
-
-  // A drag that came back to where it started draws no arrow: there would be nothing to point with.
-  private releaseArrow(gesture: ArrowGesture, world: Point): void {
-    extendArrowGesture(gesture, world);
-    if (gesture.fromNode && this.arrowEdgeTargetAt(gesture, world)) {
-      this.actions.completeEdge(gesture.fromNode, this.resolveEdgeDrop(gesture.fromNode, this.hitNode(world), world));
-      return;
-    }
-    const screenLength = distanceBetween(gesture.start, gesture.end) * gesture.transform.scale * this.view.scale;
-    if (screenLength < DRAG_THRESHOLD_PX) return;
-    this.actions.createArrow([gesture.start, gesture.end], gesture.frameHost, { ...this.drawStyle });
-  }
-
-  // The arrow whose end is being dragged, as it would be let go now — painted in place of the
-  // stored one, which is written only when the drag lands.
   private drawingReplacementsInFlight(): ReadonlyMap<string, CanvasDrawing> | null {
-    const gesture = this.gesture;
-    if (gesture?.type !== 'arrow-end' || !gesture.moved) return null;
-    const { model, id } = gesture.drawing;
-    const arrow = model.visuals?.drawings().find((drawing) => drawing.id === id);
-    if (arrow?.kind !== ARROW_KIND) return null;
-    return new Map([[storedDrawingKey(model, id), { ...arrow, points: withArrowEnd(arrow.points, gesture.end, gesture.point) }]]);
+    return this.gesture?.drawingReplacements?.() ?? null;
+  }
+
+  // Everything a gesture may ask of the view (gestures/gesture.ts). Read through getters where the
+  // view replaces what it holds — the model on every edit, the pen's style on every pick.
+  private asGestureHost(): GestureHost {
+    const view = this;
+    return {
+      get actions() { return view.actions; },
+      get model() { return view.model; },
+      get view() { return view.view; },
+      get expansionLayer() { return view.expansionLayer; },
+      get selected() { return view.selected; },
+      get drawStyle() { return view.drawStyle; },
+      zoomLimits: { min: MIN_SCALE, max: MAX_SCALE },
+      requestRender: () => view.requestRender(),
+      setViewNow: (camera) => view.setViewNow(camera),
+      pointerPositions: () => view.activePointers,
+      hitNode: (world) => view.hitNode(world),
+      hitGhost: (world) => view.hitGhost(world),
+      hitBadge: (world) => view.hitBadge(world),
+      isFrameBackground: (node, world) => view.isFrameBackground(node, world),
+      rect: (node) => view.rect(node),
+      outlinePointToward: (node, toward) => view.outlinePointToward(node, toward),
+      screenScaleOf: (node) => view.screenScaleOf(node),
+      creationTargetAt: (world) => view.creationTargetAt(world),
+      select: (node) => view.select(node),
+      selectRegion: (name) => view.selectRegion(name),
+      selectOnly: (item) => view.selectOnly(item),
+      addToSelection: (item) => view.addToSelection(item),
+      removeFromSelection: (item) => view.removeFromSelection(item),
+      isSelected: (item) => view.isSelected(item),
+      drawingSurfaces: () => view.drawingSurfaces(),
+      groupOfDrawing: (drawing) => view.groupOfDrawing(drawing),
+      isInsideMovingFrame: (host, moving) => view.isInsideMovingFrame(host, moving),
+      regionTargetOf: (context) => view.regionTargetOf(context),
+      pointInEdgeModel: (edge, world) => view.pointInEdgeModel(edge, world),
+      modelOfEdge: (edge) => view.modelOfEdge(edge),
+      edgeModelTransform: (edge) => view.edgeModelTransform(edge),
+    };
   }
 }
 
@@ -3295,29 +2534,15 @@ function loneArrowOf(resizable: ResizableDrawings): ArrowDrawing | null {
   return resizable.members.length === 1 && only.kind === ARROW_KIND ? only : null;
 }
 
-function hasBecomeDrag(gesture: DragStart, screen: Point): boolean {
-  if (!gesture.moved && distanceBetween(screen, gesture.startScreen) < DRAG_THRESHOLD_PX) return false;
-  gesture.moved = true;
-  return true;
+// A resolver's answer for a selected thing that is to stay exactly as it is.
+function stillSelected<Item extends Selected>(item: Item): Item {
+  return item;
 }
 
-// An image never distorts, so whatever it is resized with scales evenly by every handle. Text
-// scales evenly by a corner, its top or its bottom; a side gives it a width to wrap to instead,
-// and strokes resized with it stretch.
-function keepsAspectWhenResized(members: readonly CanvasDrawing[], handle: ResizeHandle): boolean {
-  if (members.some((drawing) => drawing.kind === IMAGE_KIND)) return true;
-  return members.some((drawing) => drawing.kind === TEXT_KIND) && axesOf(handle).y !== 0;
-}
-
-function isSurfaceStoring(surface: ViewDrawingSurface, stored: StoredDrawing): boolean {
-  const { model } = surface;
-  return model.sourcePath === stored.path
-    && model.sourceScope === stored.scope
-    && (model.visuals?.drawings().some((drawing) => drawing.id === stored.id) ?? false);
-}
-
-function surfaceKeyOf(surface: ViewDrawingSurface): string {
-  return [surface.host?.id ?? '', surface.model.sourcePath ?? '', surface.model.sourceScope ?? ''].join('\n');
+// A resolver's answer once it has found what `was` is now: the selected item itself when that is
+// the very same object, so a selection nothing has changed under compares as untouched.
+function sameOrNew<Item extends Selected, Held>(item: Item, was: Held, now: Held, selectedAs: (found: Held) => Item): Item {
+  return was === now ? item : selectedAs(now);
 }
 
 function isTypingTarget(element: EventTarget | null): boolean {

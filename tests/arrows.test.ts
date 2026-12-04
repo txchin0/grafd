@@ -116,7 +116,7 @@ describe("an edge's end dots", () => {
     const layer = parseCanvasLayer(editor.workspace.file(LAYER_PATH));
     expect(layer.drawings.flatMap((drawing) => textDrawingOf(drawing) ?? [])).toEqual([]);
     expect(layer.groups).toEqual([]);
-    expect(editor.core.view.selectedDrawings.map((drawing) => drawing.id)).toEqual([arrow.id]);
+    expect(editor.core.view.selected.drawings().map((drawing) => drawing.id)).toEqual([arrow.id]);
     expect(endDots(editor, 'arrow-end-handle')).toHaveLength(2);
 
     await undo(editor);
@@ -189,7 +189,7 @@ describe('the arrow tool', () => {
     await editor.doubleClick(EMPTY);
     await editor.doubleClick(ON_THE_EDGE);
     expect(editor.workspace.snapshot()).toEqual(before);
-    expect(editor.core.view.selectedEdges).toEqual([]);
+    expect(editor.core.view.selected.edges()).toEqual([]);
   });
 
   it('draws nothing for a drag that comes back to where it began', async () => {

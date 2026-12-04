@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { IMAGE_FOLDER, isImageFilePath } from '../shared/canvas-image.js';
 import { isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
 import { MANIFEST_FILE_NAME } from '../shared/manifest.js';
 
@@ -21,6 +22,13 @@ export function resolveWorkspacePath(projectRoot: string, relativePath: unknown)
   return absolute;
 }
 
+// A file in the workspace's image folder, which is reached only by a path of the one shape an
+// image's `src` may have — so nothing else under the root can be read or written as an image.
+export function resolveImagePath(workspaceRoot: string, relativePath: unknown): { imagePath: string; absolute: string } | null {
+  if (!isImageFilePath(relativePath)) return null;
+  return { imagePath: relativePath, absolute: path.resolve(workspaceRoot, relativePath) };
+}
+
 function isWorkspaceFilePath(relativePath: string): boolean {
   return isFlowPath(relativePath) || isCanvasLayerPath(relativePath) || relativePath === MANIFEST_FILE_NAME;
 }
@@ -35,6 +43,12 @@ export function listFlowFiles(projectRoot: string): Promise<string[]> {
 
 export function listCanvasLayerFiles(projectRoot: string): Promise<string[]> {
   return listWorkspaceFiles(projectRoot, isCanvasLayerPath);
+}
+
+// Every picture in the workspace's image folder, by the path a layer names it with.
+export async function listImageFiles(workspaceRoot: string): Promise<string[]> {
+  const names = await readdir(path.join(workspaceRoot, IMAGE_FOLDER)).catch(() => []);
+  return names.map((name) => `${IMAGE_FOLDER}/${name}`).filter(isImageFilePath).sort();
 }
 
 async function listWorkspaceFiles(

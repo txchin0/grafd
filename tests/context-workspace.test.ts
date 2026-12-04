@@ -474,7 +474,6 @@ Validate
       runAction: (body) => body(),
       suspendAction: liveContinuation,
       selectRegion: () => {},
-      clearSelection: () => {},
       openRegionNameEditor: () => {},
       openRegionEditor: () => {},
       openConfirmMenu: () => {},
@@ -493,7 +492,7 @@ Validate
       path: parent.path,
     };
 
-    ops.deleteRegions([region]);
+    ops.writeRegionDeletions([region]);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(getPreambleField(child.doc, 'inherits')).toBeNull();
     expect(updatesOf(child.doc, 'Validate')).toEqual([]);
@@ -645,7 +644,6 @@ function deletionHarness() {
     runAction: (body) => body(),
     suspendAction: liveContinuation,
     selectRegion: () => {},
-    clearSelection: () => {},
     openRegionNameEditor: () => {},
     openRegionEditor: () => {},
     openConfirmMenu: (items) => { confirmMenus.push(items); },
@@ -669,7 +667,7 @@ function deletionHarness() {
 describe('multi-region deletion', () => {
   it('removes every block, strips unreadable updates, and keeps the members (R32)', () => {
     const { doc, ops, targetOf } = deletionHarness();
-    ops.deleteRegions([targetOf('Auth'), targetOf('Cart')]);
+    ops.writeRegionDeletions([targetOf('Auth'), targetOf('Cart')]);
 
     expect(FlowDoc.contextBlocksIn(doc.items)).toHaveLength(0);
     const login = FlowDoc.nodesIn(doc.items).find((node) => node.name === 'Login')!;

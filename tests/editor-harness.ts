@@ -36,6 +36,10 @@ export class MemoryWorkspace implements Workspace {
   readonly kind = 'browser';
   readonly label = 'memory';
   private readonly files = new Map<string, string>();
+  // The image folder: each picture as the inline source it was written from, by its path.
+  readonly images = new Map<string, string>();
+  // Turned off to stand in for a backend that cannot take a picture just now.
+  storesImages = true;
   private delegate: WorkspaceDelegate | null = null;
 
   constructor(initialFiles: Record<string, string>) {
@@ -53,6 +57,20 @@ export class MemoryWorkspace implements Workspace {
 
   async readFile(path: string): Promise<string | null> {
     return this.files.get(path) ?? null;
+  }
+
+  imageFiles(): ReadonlySet<string> {
+    return new Set(this.images.keys());
+  }
+
+  async readImage(path: string): Promise<string | null> {
+    return this.images.get(path) ?? null;
+  }
+
+  async writeImage(path: string, inlineSource: string): Promise<boolean> {
+    if (!this.storesImages) return false;
+    this.images.set(path, inlineSource);
+    return true;
   }
 
   writeFile(path: string, text: string): void {
@@ -269,7 +287,7 @@ export async function createHeadlessEditor(
       await settle();
     },
     async pasteImage(image, world) {
-      core.pasteImage(image, world);
+      core.pasteImage(await core.withImageFiled(image), world);
       await settle();
     },
     idsIssued: () => idsIssued,
@@ -374,6 +392,7 @@ function createInertShell(menus: MenuItem[][], textEditor: StandInTextEditor): E
     openEdgeEditor: () => {},
     openRegionEditor: () => {},
     openTitleEditor: () => {},
+    openDescriptionEditor: () => {},
     openRegionNameEditor: () => {},
     openTextEditor: (request) => textEditor.open(request),
     closeAll: () => textEditor.close(),

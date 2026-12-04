@@ -52,6 +52,7 @@ import {
   FRAME_TITLE_LEFT,
   FRAME_TITLE_MIDDLE_Y,
   FRAME_TITLE_RIGHT_INSET,
+  descriptionBandOf,
   descriptionFont,
   frameTitleFont,
   handFontAt,
@@ -399,6 +400,10 @@ export class ScenePainter {
     return node.id != null && node.id === this.hiddenTitles.nodeId;
   }
 
+  private descriptionIsHidden(node: FlowNode): boolean {
+    return node.id != null && node.id === this.hiddenTitles.descriptionNodeId;
+  }
+
   // The canvas layer's colour outranks the edge kind's default.
   private edgeColor(edge: ModelEdge, style: EdgeStyle): string {
     if (style.color) return resolveLayerColor(style.color);
@@ -631,26 +636,21 @@ export class ScenePainter {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    let lineY = layout.firstLineMiddleY;
     if (!this.titleIsHidden(node)) {
       ctx.font = titleFont(typography);
       ctx.fillStyle = canvasPalette.ink;
-      for (const line of layout.titleLines) {
-        ctx.fillText(line, centerX, lineY, layout.maxWidth);
-        lineY += typography.titleLineHeight;
-      }
-    } else {
-      lineY += layout.titleLines.length * typography.titleLineHeight;
+      layout.titleLines.forEach((line, index) => {
+        ctx.fillText(line, centerX, layout.firstLineMiddleY + index * typography.titleLineHeight, layout.maxWidth);
+      });
     }
 
-    if (layout.descriptionLines.length) {
-      lineY += typography.descriptionFirstLineNudge;
+    if (!this.descriptionIsHidden(node)) {
+      const firstLineMiddleY = descriptionBandOf(rect, layout).y + typography.descriptionLineHeight / 2;
       ctx.font = descriptionFont(typography);
       ctx.fillStyle = canvasPalette.muted;
-      for (const line of layout.descriptionLines) {
-        ctx.fillText(line, centerX, lineY, layout.maxWidth);
-        lineY += typography.descriptionLineHeight;
-      }
+      layout.descriptionLines.forEach((line, index) => {
+        ctx.fillText(line, centerX, firstLineMiddleY + index * typography.descriptionLineHeight, layout.maxWidth);
+      });
     }
   }
 
