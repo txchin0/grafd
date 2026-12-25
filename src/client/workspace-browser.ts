@@ -4,7 +4,8 @@
 // its own).
 
 import { isImageFilePath } from '../shared/canvas-image.js';
-import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath } from '../shared/canvas-layer.js';
+import { canvasLayerPathOf, companionLayerOf, flowPathOfCanvasLayer, isCanvasLayerPath } from '../shared/canvas-layer.js';
+import { flowPathProblem } from '../shared/flow-path-rules.js';
 import { MANIFEST_FILE_NAME } from '../shared/manifest.js';
 import { newUuid } from '../shared/flow-format.js';
 import type { Workspace, WorkspaceDelegate } from './workspace.js';
@@ -73,16 +74,43 @@ export class BrowserWorkspace implements Workspace {
   }
 
   writeFile(path: string, text: string): void {
-    const request = this.fileStore('readwrite').put({ path, text } satisfies StoredFile);
-    request.onsuccess = () => {
-      this.channel?.postMessage({ sender: this.clientId, kind: 'file', path, text } satisfies ChannelMessage);
+    const store = this.fileStore('readwrite');
+    const flowPath = isCanvasLayerPath(path) ? flowPathOfCanvasLayer(path) : path;
+    const put = (): void => {
+      const request = store.put({ path, text } satisfies StoredFile);
+      request.onsuccess = () => {
+        this.channel?.postMessage({ sender: this.clientId, kind: 'file', path, text } satisfies ChannelMessage);
+      };
+      request.onerror = () => {
+        this.delegate?.writeFailed?.(path, 'The browser could not store it — its storage may be full.');
+      };
+    };
+    if (flowPath === path && !this.knownFiles.includes(path)) {
+      this.addKnownFile(path);
+      put();
+      return;
+    }
+    // Another tab may have deleted the .flow with word of it still on the way here, and writing it
+    // — or its layer — would bring it back.
+    const stillThere = store.getKey(flowPath);
+    stillThere.onsuccess = () => {
+      if (stillThere.result != null) put();
     };
   }
 
+  private addKnownFile(path: string): void {
+    if (!isListedPath(path) || this.knownFiles.includes(path)) return;
+    this.knownFiles = [...this.knownFiles, path].sort();
+  }
+
+  private dropKnownFile(path: string): void {
+    this.knownFiles = this.knownFiles.filter((known) => known !== path);
+  }
+
   deleteFile(path: string): void {
+    this.dropKnownFile(path);
     const request = this.fileStore('readwrite').delete(path);
     request.onsuccess = () => {
-      this.knownFiles = this.knownFiles.filter((known) => known !== path);
       this.channel?.postMessage({ sender: this.clientId, kind: 'delete', path } satisfies ChannelMessage);
     };
     const layerPath = companionLayerOf(path);
@@ -90,6 +118,7 @@ export class BrowserWorkspace implements Workspace {
   }
 
   renameFile(from: string, to: string): Promise<boolean> {
+    if (flowPathProblem(to)) return Promise.resolve(false);
     return new Promise((resolve) => {
       const transaction = this.database!.transaction(FILE_STORE, 'readwrite');
       const store = transaction.objectStore(FILE_STORE);
@@ -128,11 +157,8 @@ export class BrowserWorkspace implements Workspace {
         // taken); the transaction still auto-commits, so the state only moves on a
         // completed, accepted move.
         if (settled) return;
-        this.knownFiles = this.knownFiles.filter((known) => known !== from);
-        if (!this.knownFiles.includes(to)) {
-          this.knownFiles.push(to);
-          this.knownFiles.sort();
-        }
+        this.dropKnownFile(from);
+        this.addKnownFile(to);
         this.channel?.postMessage({ sender: this.clientId, kind: 'rename', from, to } satisfies ChannelMessage);
         finish(true);
       };
@@ -182,17 +208,13 @@ export class BrowserWorkspace implements Workspace {
       return;
     }
     if (message.kind === 'rename') {
-      this.knownFiles = this.knownFiles.filter((known) => known !== message.from);
-      if (!this.knownFiles.includes(message.to)) {
-        this.knownFiles.push(message.to);
-        this.knownFiles.sort();
-      }
+      this.dropKnownFile(message.from);
+      this.addKnownFile(message.to);
       this.delegate?.fileRenamed?.(message.from, message.to);
       return;
     }
     if (isListedPath(message.path) && !this.knownFiles.includes(message.path)) {
-      this.knownFiles.push(message.path);
-      this.knownFiles.sort();
+      this.addKnownFile(message.path);
       this.delegate?.filesChanged([...this.knownFiles]);
     }
     this.delegate?.fileChanged(message.path, message.text);
@@ -204,7 +226,7 @@ export class BrowserWorkspace implements Workspace {
       this.delegate?.fileDeleted?.(path);
       return;
     }
-    this.knownFiles = this.knownFiles.filter((known) => known !== path);
+    this.dropKnownFile(path);
     this.delegate?.filesChanged([...this.knownFiles]);
   }
 }

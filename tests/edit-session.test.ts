@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { parseFlow, serializeFlow, setProp, type FlowDocument } from '../src/shared/flow-format.js';
+import { parseFlow, serializeFlow, type FlowDocument } from '../src/shared/flow-format.js';
 import { allNodes } from '../src/client/flow-doc.js';
-import { EditSession, COMMIT_DEBOUNCE_MS } from '../src/client/edit-session.js';
+import { EditSession, COMMIT_DEBOUNCE_MS, HELD_EDIT_IDLE_MS } from '../src/client/edit-session.js';
 import { setNodeShape, type CanvasLayer } from '../src/shared/canvas-layer.js';
 import { CanvasLayerStore } from '../src/client/canvas-layer-store.js';
 import { createCanvasLayerSync } from '../src/client/canvas-layer-sync.js';
@@ -337,24 +337,100 @@ describe('an action spanning several documents', () => {
   });
 });
 
-describe('documents mutated in place before they are tracked', () => {
-  it('still writes the first commit, having no pre-edit text to diff against', () => {
+describe('a document loaded by the expansion layer', () => {
+  it('is undone back to what it held when it was first tracked', () => {
     const { session, lastWriteTo } = createHarness();
     const doc = parseFlow(flowText('Dragged'));
-    setProp(allNodes(doc)[0], 'pos', '40, 40, 200, 88');
+    const loaded = serializeFlow(doc);
+    session.trackWithBaseline('frame.flow', doc);
 
-    session.trackWithoutBaseline('frame.flow', doc);
+    allNodes(doc)[0].pos!.x = 40;
     session.commit('frame.flow');
-
     expect(lastWriteTo('frame.flow')).toBe(serializeFlow(doc));
+
+    expect(session.undo()).toEqual(['frame.flow']);
+    expect(lastWriteTo('frame.flow')).toBe(loaded);
   });
 
-  it('keeps the baseline of a document already tracked', () => {
+  it('is no edit for being laid out: a file without positions is neither written nor a step', () => {
+    const { session, writes } = createHarness();
+    session.trackWithBaseline('frame.flow', parseFlow('---\nname: demo\n---\n\nUnplaced\n  -> Other\n\nOther\n'));
+    session.flush();
+    expect(writes).toEqual([]);
+    expect(session.undoDepth).toBe(0);
+  });
+
+  it('keeps the baseline it already has', () => {
     const { session, writes } = createHarness();
     session.adoptText('frame.flow', flowText('Start'));
-    session.trackWithoutBaseline('frame.flow', session.documentAt('frame.flow')!);
+    session.trackWithBaseline('frame.flow', session.documentAt('frame.flow')!);
     session.commit('frame.flow');
     expect(writes).toHaveLength(0);
+  });
+});
+
+describe('an edit still pending when the next begins', () => {
+  it('is a step of its own, under the one made after it', () => {
+    const { session } = createHarness();
+    const doc = session.adoptText('main.flow', flowText('Start'));
+    const nodeName = () => allNodes(session.documentAt('main.flow')!)[0].name;
+    session.runEdit('debounce', () => {
+      renameFirstNode(doc, 'Typed');
+      session.scheduleCommit('main.flow');
+    });
+    session.runEdit('now', () => {
+      allNodes(doc)[0].pos!.x = 40;
+      session.commit('main.flow');
+    });
+
+    expect(session.undoDepth).toBe(2);
+    session.undo();
+    expect(nodeName()).toBe('Typed:');
+    session.undo();
+    expect(nodeName()).toBe('Start:');
+  });
+
+  it('is joined by typing that goes on', () => {
+    const { session } = createHarness();
+    const doc = session.adoptText('main.flow', flowText('Start'));
+    for (const name of ['T', 'Ty', 'Typed']) {
+      session.runEdit('debounce', () => {
+        renameFirstNode(doc, name);
+        session.scheduleCommit('main.flow');
+      });
+    }
+    vi.advanceTimersByTime(COMMIT_DEBOUNCE_MS);
+    expect(session.undoDepth).toBe(1);
+  });
+});
+
+describe('an edit held open', () => {
+  it('is finished once when it is left alone', () => {
+    const { session } = createHarness();
+    const finish = vi.fn();
+    session.holdOpen(finish);
+    vi.advanceTimersByTime(HELD_EDIT_IDLE_MS - 1);
+    session.holdOpen(finish);
+    vi.advanceTimersByTime(HELD_EDIT_IDLE_MS - 1);
+    expect(finish).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(finish).toHaveBeenCalledTimes(1);
+  });
+
+  it('is finished before another edit, an undo or a flush, and dropped by a reset', () => {
+    const { session } = createHarness();
+    const finish = vi.fn();
+    for (const next of [() => session.runAction(() => {}), () => session.undo(), () => session.flush(), () => session.settle()]) {
+      finish.mockClear();
+      session.holdOpen(finish);
+      next();
+      expect(finish).toHaveBeenCalledTimes(1);
+    }
+    finish.mockClear();
+    session.holdOpen(finish);
+    session.reset();
+    vi.advanceTimersByTime(HELD_EDIT_IDLE_MS);
+    expect(finish).not.toHaveBeenCalled();
   });
 });
 

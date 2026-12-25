@@ -30,6 +30,13 @@ export interface SavedFlowView {
   openExpansions: string[] | null;
 }
 
+// What the manifest holds about one flow, for putting back with the flow after a deletion.
+export interface RememberedFlow {
+  camera: View | null;
+  openExpansions: string[] | null;
+  isEntrypoint: boolean;
+}
+
 export interface WorkspaceUiStateOptions {
   writeFile(path: string, text: string): void;
   // What the editor currently looks like, sampled at save time rather than pushed on change.
@@ -122,6 +129,22 @@ export function createWorkspaceUiState(options: WorkspaceUiStateOptions) {
       delete manifest.ui.expansions[path];
       if (manifest.ui.activeFlow === path) manifest.ui.activeFlow = null;
       if (manifest.entrypoint === path) manifest.entrypoint = defaultEntrypoint(remainingFiles);
+      scheduleSave();
+    },
+
+    rememberedFlow(path: string): RememberedFlow {
+      if (options.activePath() === path) record();
+      return {
+        camera: manifest.ui.cameras[path] ?? null,
+        openExpansions: manifest.ui.expansions[path] ?? null,
+        isEntrypoint: manifest.entrypoint === path,
+      };
+    },
+
+    restoreFlow(path: string, { camera, openExpansions, isEntrypoint }: RememberedFlow): void {
+      if (camera) manifest.ui.cameras[path] = camera;
+      if (openExpansions) manifest.ui.expansions[path] = openExpansions;
+      if (isEntrypoint) manifest.entrypoint = path;
       scheduleSave();
     },
 

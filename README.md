@@ -32,7 +32,8 @@ work in the workspace.
 from the canvas to the referenced file.
 - **Themes** — several built-in themes, imported automatically from VS Code color themes
 via `npm run import:theme`.
-- **PNG export** — render the active graph to a PNG at up to 4x resolution.
+- **Image export** — copy the active graph as an image, or download it as a PNG at up to 4x
+resolution or as an SVG.
 - **Format linter** — a CLI that catches files the parser would silently drop or misread
 before a save destroys them, including cross-file checks.
 

@@ -1,27 +1,30 @@
 // The gestures that draw or reshape an edge: dragging from a port to draw one, dragging its grip to
-// bend it, and dragging one of its ends to pin it or pull it off its node. What each drag means is
-// settled by the pure modules beside the view (edge-bend-gesture.ts, edge-end-gesture.ts); these
-// hand them the pointer and write what they settle.
+// bend it, and dragging one of its ends to pin it or join it to another node. What each drag means
+// is settled by the modules beside these (edge-bend-gesture.ts, edge-end-gesture.ts, edge-drop.ts,
+// edge-reconnection.ts); these hand them the pointer and write what they settle.
 
-import type { EdgeEnd } from '../../../shared/canvas-edge-style.js';
+import type { EdgeBend } from '../../../shared/canvas-edge-style.js';
 import type { FlowNode } from '../../../shared/flow-format.js';
-import type { ModelEdge } from '../../flow-doc.js';
-import type { Point } from '../../geometry.js';
+import type { GhostNode, ModelEdge } from '../../flow-doc.js';
+import { rectCenter, type Point } from '../../geometry.js';
 import { edgeStyleIn } from '../../model-visuals.js';
-import { selectedNode } from '../canvas-selection.js';
+import { selectedEdge, selectedNode } from '../canvas-selection.js';
 import { bendOverridesOf, extendEdgeBend, type EdgeBendGesture } from '../edge-bend-gesture.js';
 import {
-  detachedArrowPoints,
-  detachedArrowStyle,
+  bendKeptInPlace,
   edgeEndOverridesOf,
-  extendEdgeEnd,
+  hasEdgeEndMoved,
+  pinnedAngleAt,
+  type EdgeEndDrop,
   type EdgeEndGesture,
 } from '../edge-end-gesture.js';
-import type { EdgeRouteOverrides } from '../edge-layout.js';
+import { edgeEndpointsOf, type EdgeRouteOverrides } from '../edge-layout.js';
+import { inverseTransformRect, transformPoint } from '../expansion.js';
 import type { ScenePainter } from '../scene-painter.js';
-import { dropAttachesToNode, resolveEdgeDrop } from './edge-drop.js';
-import { DRAG_THRESHOLD_PX, hasBecomeDrag, type CanvasGesture, type DragStart, type GestureHost } from './gesture.js';
-import { drawArrowPreview, drawEdgeInFlight } from './gesture-overlays.js';
+import { dropAttachesToNode, isAwayFrom, resolveEdgeDrop, type EdgeDrop } from './edge-drop.js';
+import { drawnNodeAt, isGhost, reconnectionOnto } from './edge-reconnection.js';
+import { DRAG_THRESHOLD_PX, clickPressed, hasBecomeDrag, type CanvasGesture, type DragStart, type GestureHost } from './gesture.js';
+import { drawEdgeInFlight, drawReconnectionInFlight } from './gesture-overlays.js';
 
 // A drag from a node's port, drawing an edge to wherever it is let go.
 export class PortDragGesture implements CanvasGesture {
@@ -30,6 +33,7 @@ export class PortDragGesture implements CanvasGesture {
   private toWorld: Point;
   // The node a release here would join, lit up while the pointer is over it.
   private hoverTarget: FlowNode | null = null;
+  private leftSource = false;
 
   constructor(
     private readonly host: GestureHost,
@@ -46,15 +50,13 @@ export class PortDragGesture implements CanvasGesture {
   extend(world: Point, screen: Point): void {
     if (!hasBecomeDrag(this.drag, screen)) return;
     this.toWorld = world;
-    const rawTarget = this.host.hitNode(world);
-    const drop = resolveEdgeDrop(this.host, this.from, rawTarget, world);
-    this.hoverTarget = dropAttachesToNode(drop) ? rawTarget : null;
+    this.hoverTarget = dropAttachesToNode(this.dropAt(world)) ? this.host.hitNode(world) : null;
     this.host.requestRender();
   }
 
   finish(world: Point): void {
     if (this.drag.moved) {
-      this.host.actions.completeEdge(this.from, resolveEdgeDrop(this.host, this.from, this.host.hitNode(world), world));
+      this.host.actions.completeEdge(this.from, this.dropAt(world));
     } else {
       this.clickNodeOfPort();
     }
@@ -64,6 +66,11 @@ export class PortDragGesture implements CanvasGesture {
 
   paintOverlay(ctx: CanvasRenderingContext2D, painter: ScenePainter): void {
     drawEdgeInFlight(this.host, ctx, painter, this.from, this.toWorld, this.hoverTarget);
+  }
+
+  private dropAt(world: Point): EdgeDrop {
+    this.leftSource ||= isAwayFrom(this.host, this.from, world);
+    return resolveEdgeDrop(this.host, this.from, this.host.hitNode(world), world, this.leftSource);
   }
 
   // A port is part of its node, so a port pressed and let go without dragging is a click on the
@@ -82,6 +89,26 @@ export class PortDragGesture implements CanvasGesture {
   }
 }
 
+// A press on an edge away from its grip. An edge is not carried by a drag, so this only tells a
+// click on it from a drag that began there and does nothing.
+export class EdgePress implements CanvasGesture {
+  private readonly drag: DragStart;
+
+  constructor(private readonly host: GestureHost, private readonly edge: ModelEdge, screen: Point) {
+    this.drag = { startScreen: screen, moved: false };
+  }
+
+  extend(_world: Point, screen: Point): void {
+    hasBecomeDrag(this.drag, screen);
+  }
+
+  finish(_world: Point, clickCount: number): void {
+    if (!this.drag.moved) clickPressed(this.host, selectedEdge(this.edge), { clickCount, additive: false });
+  }
+
+  abandon(): void {}
+}
+
 // A drag of an edge's grip. The bend is painted as an override and written once, on release.
 export class EdgeBendDrag implements CanvasGesture {
   constructor(private readonly host: GestureHost, private readonly bending: EdgeBendGesture) {}
@@ -92,8 +119,10 @@ export class EdgeBendDrag implements CanvasGesture {
     if (extendEdgeBend(this.bending, local, this.host.screenScaleOf(edge.from), screen, DRAG_THRESHOLD_PX)) this.host.requestRender();
   }
 
-  finish(): void {
-    if (this.bending.moved) this.host.actions.bendEdge(this.bending.edge, this.bending.bend);
+  finish(_world: Point, clickCount: number): void {
+    const { edge, bend, moved } = this.bending;
+    if (moved) this.host.actions.bendEdge(edge, bend);
+    else clickPressed(this.host, selectedEdge(edge), { clickCount, additive: false });
   }
 
   abandon(): void {}
@@ -103,27 +132,30 @@ export class EdgeBendDrag implements CanvasGesture {
   }
 }
 
-// A drag of the dot at one end of an edge: let go around its own node it pins that end, let go on
-// empty canvas the edge becomes a free arrow, and let go on another node nothing happens.
+// A drag of the dot at one end of an edge: let go on another node it joins that end to it, let go
+// around its own node it pins the end, and let go on empty canvas it changes nothing.
 export class EdgeEndDrag implements CanvasGesture {
+  // Where the pointer last had the end, in world coordinates.
+  private looseEnd: Point = { x: 0, y: 0 };
+
   constructor(private readonly host: GestureHost, private readonly pulling: EdgeEndGesture) {}
 
   extend(world: Point, screen: Point): void {
-    const { edge, end } = this.pulling;
-    const local = this.host.pointInEdgeModel(edge, world);
-    const overOtherNode = this.isOverNodeOtherThan(edge, end, world);
-    if (extendEdgeEnd(this.pulling, local, this.host.screenScaleOf(edge.from), screen, DRAG_THRESHOLD_PX, overOtherNode)) {
-      this.host.requestRender();
-    }
+    if (!hasEdgeEndMoved(this.pulling, screen, DRAG_THRESHOLD_PX)) return;
+    this.pulling.drop = this.dropAt(world);
+    this.host.requestRender();
   }
 
-  finish(): void {
-    const { edge, end, drop, moved } = this.pulling;
-    if (!moved) return;
-    if (drop.kind === 'pin') this.host.actions.pinEdgeEnd(edge, end, drop.angle);
-    else if (drop.kind === 'detach') {
-      this.host.actions.detachEdge(edge, detachedArrowPoints(this.pulling, drop.point), this.host.expansionLayer.hostOf(edge.from));
+  finish(world: Point, clickCount: number): void {
+    const { edge, end, moved } = this.pulling;
+    if (!moved) {
+      clickPressed(this.host, selectedEdge(edge), { clickCount, additive: false });
+      return;
     }
+    const drop = this.dropAt(world);
+    if (drop.kind === 'pin') this.host.actions.pinEdgeEnd(edge, end, drop.angle);
+    else if (drop.kind === 'reconnect') this.host.actions.reconnectEdge(edge, end, drop.declaration, drop.bend);
+    else if (drop.kind === 'refused') this.host.flashNotice(drop.reason);
   }
 
   abandon(): void {}
@@ -132,22 +164,60 @@ export class EdgeEndDrag implements CanvasGesture {
     return edgeEndOverridesOf(this.pulling);
   }
 
-  // The free arrow an edge pulled off its node would become, drawn where the edge was.
+  // The edge while its end is in the air, ending at the node it would join or at the pointer.
   paintOverlay(ctx: CanvasRenderingContext2D, painter: ScenePainter): void {
-    const { edge, drop, moved } = this.pulling;
-    if (!moved || drop.kind !== 'detach') return;
-    const style = edgeStyleIn(this.host.modelOfEdge(edge), edge);
-    drawArrowPreview(ctx, painter, this.host.edgeModelTransform(edge), {
-      ...detachedArrowStyle(edge, style),
-      points: detachedArrowPoints(this.pulling, drop.point),
+    const { edge, end, keptPoint, drop, moved } = this.pulling;
+    if (!moved || drop.kind === 'pin') return;
+    drawReconnectionInFlight(this.host, ctx, painter, {
+      kept: transformPoint(keptPoint, this.host.edgeModelTransform(edge)),
+      loose: this.looseEnd,
+      looseEnd: end,
+      onto: drop.kind === 'reconnect' ? drop.onto : null,
+      isLoop: drop.kind === 'reconnect' && drop.onto === this.keptNode(),
     });
   }
 
-  // A node other than the one this end meets, under the pointer: an unfolded frame's empty interior
-  // is canvas, as it is to every other drop.
-  private isOverNodeOtherThan(edge: ModelEdge, end: EdgeEnd, world: Point): boolean {
-    const hit = this.host.hitNode(world);
-    if (!hit || this.host.isFrameBackground(hit, world)) return false;
-    return hit !== (end === 'start' ? edge.from : edge.to);
+  // Something solid under the pointer is what the end would join, ahead of its own node's margin; a
+  // frame's empty interior stands for the frame, but only once the pointer is clear of the end's own
+  // node, and where nothing can be joined to it, it is canvas.
+  private dropAt(world: Point): EdgeEndDrop {
+    const { host, pulling: { edge, end, endpoint } } = this;
+    this.looseEnd = world;
+    const own = drawnNodeAt(host.modelOfEdge(edge), edge, end);
+    const node = host.hitNode(world);
+    const isBackground = node != null && host.isFrameBackground(node, world);
+    if (node && node !== own && !isBackground) return this.dropOnto(node);
+    const angle = pinnedAngleAt(endpoint, host.pointInEdgeModel(edge, world), host.screenScaleOf(edge.from));
+    if (angle != null) return { kind: 'pin', angle };
+    if (node && node !== own) {
+      const drop = this.dropOnto(node);
+      return drop.kind === 'refused' ? { kind: 'none' } : drop;
+    }
+    const ghost = host.hitGhost(world);
+    return ghost && ghost !== own ? this.dropOnto(ghost) : { kind: 'none' };
+  }
+
+  private dropOnto(onto: FlowNode | GhostNode): EdgeEndDrop {
+    const { host, pulling: { edge, end } } = this;
+    const reconnection = reconnectionOnto(host, host.modelOfEdge(edge), edge, end, onto);
+    if (reconnection.kind === 'refused') return reconnection;
+    if (reconnection.kind === 'unchanged') return { kind: 'none' };
+    return { kind: 'reconnect', onto, declaration: reconnection.declaration, bend: this.bendOnto(onto) };
+  }
+
+  private bendOnto(onto: FlowNode | GhostNode): EdgeBend | null {
+    const { host, pulling: { edge, end } } = this;
+    const model = host.modelOfEdge(edge);
+    const endpoints = edgeEndpointsOf(model, edge);
+    if (!endpoints || onto === this.keptNode()) return null;
+    const movedTo = inverseTransformRect(isGhost(onto) ? onto.pos : host.rect(onto), host.edgeModelTransform(edge));
+    const before = { from: rectCenter(endpoints.from.rect), to: rectCenter(endpoints.to.rect) };
+    const after = end === 'start' ? { ...before, from: rectCenter(movedTo) } : { ...before, to: rectCenter(movedTo) };
+    return bendKeptInPlace(edgeStyleIn(model, edge).bend, before, after, movedTo);
+  }
+
+  private keptNode(): FlowNode | GhostNode {
+    const { edge, end } = this.pulling;
+    return drawnNodeAt(this.host.modelOfEdge(edge), edge, end === 'start' ? 'end' : 'start');
   }
 }

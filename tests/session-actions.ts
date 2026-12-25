@@ -7,15 +7,15 @@
 import fc from 'fast-check';
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
 import type { SelectedKind } from '../src/client/canvas/canvas-selection.js';
-import { allContextBlocks, allNodes, regionRectOf, renameContextBlock, renameGraphBlock, type ModelEdge } from '../src/client/flow-doc.js';
+import { allContextBlocks, allNodes, displayRectOf, regionRectOf, renameContextBlock, renameGraphBlock, type ModelEdge } from '../src/client/flow-doc.js';
 import { collapseToSingleLine, parseFlow, serializeFlow, type FlowDocument, type FlowNode, type Rect } from '../src/shared/flow-format.js';
-import { LAYER_COLOR_SLOTS, NODE_SHAPES, NODE_TEXT_SIZES, type NodeShape, type NodeTextSize } from '../src/shared/canvas-layer.js';
-import { ARROWHEADS, LINE_STYLES, defaultEdgeStyle, type EdgeStylePatch } from '../src/shared/canvas-edge-style.js';
+import { LAYER_COLOR_SLOTS, NODE_SHAPES, NODE_TEXT_SIZES, isFlowPath, type NodeShape, type NodeTextSize } from '../src/shared/canvas-layer.js';
+import { ARROWHEADS, LINE_STYLES, angleFieldOf, defaultEdgeStyle, type EdgeEnd, type EdgeStyle, type EdgeStylePatch } from '../src/shared/canvas-edge-style.js';
 import { REGION_FILL_PATTERNS, defaultRegionStyle, type RegionStylePatch } from '../src/shared/canvas-region-style.js';
 import { rectContains, type Point } from '../src/client/geometry.js';
 import type { MenuItem } from '../src/client/context-menu.js';
 import { nodeBadges } from '../src/client/canvas/node-badges.js';
-import { EDITOR_COMMANDS, type EditorCommand } from '../src/client/editor-commands.js';
+import { EDITOR_COMMANDS, isNudgeCommand, type EditorCommand, type NudgeCommand } from '../src/client/editor-commands.js';
 import {
   DEFAULT_DRAWING_STYLE,
   STROKE_KIND,
@@ -32,7 +32,8 @@ import type { PreparedImage } from '../src/client/pasted-image.js';
 import type { TextEditRequest } from '../src/client/text-drawing-editor.js';
 import type { ResizeHandle } from '../src/client/canvas/resize-handles.js';
 import type { GraphUnit } from '../src/client/paste-transplant.js';
-import type { HeadlessEditor } from './editor-harness.js';
+import type { HeadlessEditor, InspectedEditor } from './editor-harness.js';
+import { SESSION_FLOW_PATH } from './session-fixtures.js';
 import { ARROW_KIND, type ArrowDrawing } from '../src/shared/canvas-arrow.js';
 
 // What a pick can aim at. Handles, ports and grips are all one kind, `affordance`, resolved
@@ -88,6 +89,7 @@ export const TYPED_NAMES = [
   '- item',
   'id: fake',
   '---',
+  'Is the payment already authenticated by the bank',
 ] as const;
 
 export const TYPED_DESCRIPTIONS = [
@@ -100,6 +102,7 @@ export const TYPED_DESCRIPTIONS = [
   'back\\slash',
   '# not a comment',
   'ends with a backslash\\',
+  'Asks the bank to confirm the card, waits for its answer, and retries twice before giving up on it',
 ] as const;
 
 // What people type as free text on the canvas: a word, several lines, nothing at all, only the
@@ -200,12 +203,26 @@ export type SessionAction =
   | { type: 'style-region'; region: number; edit: number }
   // A pick from the pen's style rows, which sets the pen and restyles the drawings selected.
   | { type: 'restyle-drawings'; edit: number }
+  // Selects an edge and drags one of its end dots to a pick, the node it would join.
+  | { type: 'reconnect-edge'; edge: number; end: EdgeEnd; to: TargetPick }
   // Typed into the edge editor's label box.
   | { type: 'relabel-edge'; edge: number; label: number }
   // Another tool rewrites the open file on disk: it relabels an edge, or renames a region or a
   // `graph:` block — the edits that change what a look is filed under.
   | { type: 'outside-edit'; edit: number; target: number }
-  | { type: 'command'; command: Command };
+  // Another tool deletes a .flow other than the one the session opened with — one a step before
+  // extracted a subgraph into, which may be unfolded in a frame or open.
+  | { type: 'outside-delete'; file: number }
+  | { type: 'command'; command: Command }
+  // An arrow key pressed several times in quick succession, or held down: one press of each command
+  // in turn, with no pause between them. A run moves the selection once.
+  | { type: 'nudge-run'; commands: NudgeCommand[] }
+  // Words typed into a node's description and, before the typing has been written, something
+  // dragged: two edits, each of which has to be a step of its own.
+  | { type: 'describe-then-drag'; target: TargetPick; text: number; from: TargetPick; by: Point };
+
+export const NUDGE_COMMANDS: readonly NudgeCommand[] = EDITOR_COMMANDS.filter(isNudgeCommand);
+const LONGEST_NUDGE_RUN = 6;
 
 export const STYLE_ACTIONS: ReadonlySet<SessionAction['type']> = new Set<SessionAction['type']>([
   'style-node',
@@ -232,6 +249,10 @@ export interface ActionTrace {
   menuItem: string | null;
   // The node a text edit went to, and what was typed.
   editedNode: FlowNode | null;
+  // The node a pick from its shape or text size row went to.
+  restyledNode: FlowNode | null;
+  // Where the canvas showed each node of the graph on screen, by id, as a drag was about to be let go.
+  nodesAsHeld: ReadonlyMap<string, Rect> | null;
   typed: string | null;
   // The free text the inline text editor was open on when it was typed into.
   textRequest: TextEditRequest | null;
@@ -240,10 +261,14 @@ export interface ActionTrace {
   // What the press that began a drag or a click landed on, as the view settled it just before
   // pressing.
   pressedKind: PressTargetKind | null;
+  // Whether a click landed on a badge, whatever it was aimed at.
+  pressedBadge: boolean;
   // What a command or a chosen menu entry warned of before it went ahead; null when it did not stop.
   warning: string | null;
   // Whether a right-click opened a menu.
   menuOpened: boolean | null;
+  // Every editor the step opened in the inspector.
+  inspected: InspectedEditor[];
   // What a right-click left selected just after it, before any entry of its menu was chosen: the
   // kinds of thing, and how many things. Null when it left the selection as it was.
   selectedByRightClick: { kinds: SelectedKind[]; things: number } | null;
@@ -255,11 +280,17 @@ export interface ActionTrace {
   styleTook: boolean | null;
   // The edge a relabel went to.
   relabelledEdge: EdgeAddress | null;
+  // Whether an edge whose end was dragged is still drawn as it was but for its route; null when no
+  // end was dragged, or the edge was not there afterwards.
+  lookHeldThroughReconnecting: boolean | null;
   // The file whose region a rename went to.
   renamedRegionIn: string | null;
   // Whether a relabelled edge or a renamed region read as the same look the moment the edit was
   // made, before anything had been given time to settle.
   lookHeldThroughEdit: boolean | null;
+  // Whether typing still waiting to be written had been, by the time a press on the canvas could
+  // change anything else. Null for a step that typed nothing.
+  typingWrittenByPress: boolean | null;
 }
 
 const ONE_PIXEL_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -342,9 +373,13 @@ export const sessionAction: fc.Arbitrary<SessionAction> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ type: fc.constant('style-edge' as const), edge: fc.nat(MAX_PICK_INDEX), edit: fc.nat(EDGE_STYLE_PATCHES.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('style-region' as const), region: fc.nat(MAX_PICK_INDEX), edit: fc.nat(REGION_STYLE_PATCHES.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('restyle-drawings' as const), edit: fc.nat(DRAWING_STYLE_PATCHES.length - 1) }) },
+  { weight: 2, arbitrary: fc.record({ type: fc.constant('reconnect-edge' as const), edge: fc.nat(MAX_PICK_INDEX), end: fc.constantFrom<EdgeEnd>('start', 'end'), to: targetPick }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('relabel-edge' as const), edge: fc.nat(MAX_PICK_INDEX), label: fc.nat(TYPED_LABELS.length - 1) }) },
   { weight: 1, arbitrary: fc.record({ type: fc.constant('outside-edit' as const), edit: fc.nat(OUTSIDE_EDITS.length - 1), target: fc.nat(MAX_PICK_INDEX) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('outside-delete' as const), file: fc.nat(MAX_PICK_INDEX) }) },
   { weight: 3, arbitrary: fc.record({ type: fc.constant('command' as const), command: fc.constantFrom(...COMMANDS) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('nudge-run' as const), commands: fc.array(fc.constantFrom(...NUDGE_COMMANDS), { minLength: 1, maxLength: LONGEST_NUDGE_RUN }) }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant('describe-then-drag' as const), target: targetPick, text: fc.nat(TYPED_DESCRIPTIONS.length - 1), from: targetPick, by: dragOffset }) },
 );
 
 // Where a pick lands on the canvas as it stands now, or null when nothing of that kind is there.
@@ -495,6 +530,11 @@ function drawingShowsPatch(drawing: CanvasDrawing, patch: DrawingStylePatch): bo
   return drawingStyleFieldsOf(drawing.kind).every((field) => patch[field] === undefined || look[field] === patch[field]);
 }
 
+// What dragging an end of an edge leaves alone: everything but its bend and that end's pin.
+function lookBesidesRoute(style: EdgeStyle, movedEnd: EdgeEnd): string {
+  return JSON.stringify({ ...style, bend: null, [angleFieldOf(movedEnd)]: null });
+}
+
 // Whether a look reads as a patch asked: every field the patch names at the value picked, or back
 // at its default when the pick cleared it.
 function showsPatch<Look extends object>(look: Look, defaults: Look, patch: { [Field in keyof Look]?: Look[Field] | null }): boolean {
@@ -512,23 +552,35 @@ function emptyTrace(): ActionTrace {
     menuAt: null,
     menuItem: null,
     editedNode: null,
+    restyledNode: null,
+    nodesAsHeld: null,
     typed: null,
     textRequest: null,
     grabbedHandle: null,
     pressedKind: null,
+    pressedBadge: false,
     warning: null,
     menuOpened: null,
+    inspected: [],
     selectedByRightClick: null,
     pastedInto: null,
     pastedImageAt: null,
     styleTook: null,
     relabelledEdge: null,
+    lookHeldThroughReconnecting: null,
     renamedRegionIn: null,
     lookHeldThroughEdit: null,
+    typingWrittenByPress: null,
   };
 }
 
 export async function performAction(editor: HeadlessEditor, action: SessionAction): Promise<ActionTrace> {
+  const inspectedBefore = editor.inspected.length;
+  const trace = await performTraced(editor, action);
+  return { ...trace, inspected: editor.inspected.slice(inspectedBefore) };
+}
+
+async function performTraced(editor: HeadlessEditor, action: SessionAction): Promise<ActionTrace> {
   const trace = emptyTrace();
   switch (action.type) {
     case 'tool':
@@ -539,6 +591,7 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       if (!point) return trace;
       trace.path = [point];
       trace.pressedKind = editor.core.view.pressTargetKindAt(point, action.shift);
+      trace.pressedBadge = editor.core.view.pressesBadgeAt(point);
       await editor.click(point, { shiftKey: action.shift });
       return trace;
     }
@@ -555,7 +608,7 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       if (!from || !to) return trace;
       trace.path = pathBetween(from, to);
       trace.pressedKind = editor.core.view.pressTargetKindAt(from, action.shift);
-      await editor.drag(trace.path, { shiftKey: action.shift });
+      await editor.drag(trace.path, { shiftKey: action.shift, beforeLettingGo: () => { trace.nodesAsHeld = nodesOnScreen(editor); } });
       return trace;
     }
     case 'nudge': {
@@ -563,7 +616,7 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       if (!from) return trace;
       trace.path = pathBetween(from, { x: from.x + action.by.x, y: from.y + action.by.y });
       trace.pressedKind = editor.core.view.pressTargetKindAt(from, action.shift);
-      await editor.drag(trace.path, { shiftKey: action.shift });
+      await editor.drag(trace.path, { shiftKey: action.shift, beforeLettingGo: () => { trace.nodesAsHeld = nodesOnScreen(editor); } });
       return trace;
     }
     case 'wiggle': {
@@ -676,6 +729,7 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       const { core } = editor;
       const node = pickedNode(editor, action.target);
       if (!node) return trace;
+      trace.restyledNode = node;
       const edit = NODE_STYLE_EDITS[action.edit];
       if ('shape' in edit) core.applyShapeEdit(node, edit.shape);
       else core.applyTextSizeEdit(node, edit.textSize);
@@ -714,6 +768,26 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       const tookOnThePen = showsPatch(core.view.drawStyle, DEFAULT_DRAWING_STYLE, patch);
       const tookOnTheSelection = !restylesSelection || core.selectedCanvasDrawings().every((drawing) => drawingShowsPatch(drawing, patch));
       trace.styleTook = tookOnThePen && tookOnTheSelection;
+      return trace;
+    }
+    case 'reconnect-edge': {
+      const { core } = editor;
+      const edge = drawnEdgeAt(editor, action.edge);
+      if (!edge) return trace;
+      core.view.selectEdge(edge);
+      const dots = core.view.affordances().filter((affordance) => affordance.kind === 'edge-end-handle');
+      const from = dots[action.end === 'start' ? 0 : 1]?.point;
+      const to = resolveTarget(editor, action.to);
+      if (!from || !to) return trace;
+      trace.path = pathBetween(from, to);
+      trace.pressedKind = core.view.pressTargetKindAt(from);
+      const lookBefore = lookBesidesRoute(core.edgeStyleOf(edge), action.end);
+      await editor.drag(trace.path);
+      const [dragged] = core.view.selected.edges();
+      if (dragged && editor.tool() === 'select') {
+        trace.lookHeldThroughReconnecting = lookBesidesRoute(core.edgeStyleOf(dragged), action.end) === lookBefore
+          || dragged.to === dragged.from;
+      }
       return trace;
     }
     case 'relabel-edge': {
@@ -761,6 +835,34 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       await editor.settle();
       return trace;
     }
+    case 'outside-delete': {
+      const path = itemAt([...editor.workspace.snapshot().keys()].filter((file) => isFlowPath(file) && file !== SESSION_FLOW_PATH), action.file);
+      if (!path) return trace;
+      editor.workspace.deleteExternally(path);
+      await editor.settle();
+      return trace;
+    }
+    case 'nudge-run':
+      for (const command of action.commands) editor.core.runCommand(command);
+      await editor.settle();
+      return trace;
+    case 'describe-then-drag': {
+      const node = pickedNode(editor, action.target);
+      const from = resolveTarget(editor, action.from);
+      if (!node || !from) return trace;
+      const start = editor.workspace.snapshot();
+      const textBefore = editor.core.descriptionOf(node);
+      editor.core.applyDescriptionEdit(node, collapseToSingleLine(TYPED_DESCRIPTIONS[action.text]));
+      const described = editor.core.descriptionOf(node) !== textBefore;
+      trace.pressedKind = editor.core.view.pressTargetKindAt(from);
+      editor.press(from);
+      const pressed = editor.workspace.snapshot();
+      for (const point of pathBetween(from, { x: from.x + action.by.x, y: from.y + action.by.y }).slice(1)) editor.moveTo(point);
+      editor.release({ x: from.x + action.by.x, y: from.y + action.by.y });
+      await editor.settle();
+      trace.typingWrittenByPress = !described || [...pressed].some(([path, text]) => start.get(path) !== text);
+      return trace;
+    }
     case 'command':
       if (action.command === 'paste') trace.pastedInto = pasteDestinationAt(editor, editor.core.view.pointerOrViewportCenter());
       const menusBeforeCommand = editor.menus.length;
@@ -769,6 +871,11 @@ export async function performAction(editor: HeadlessEditor, action: SessionActio
       await goAheadIfWarned(editor, menusBeforeCommand, trace);
       return trace;
   }
+}
+
+function nodesOnScreen(editor: HeadlessEditor): Map<string, Rect> {
+  const { model } = editor.core.view;
+  return new Map(model.nodes.map((node) => [node.id ?? node.name, { ...displayRectOf(model, node) }]));
 }
 
 // A command or a menu entry that would strip something beyond what it names stops to warn, in a
@@ -808,12 +915,18 @@ function unusedNameIn(doc: FlowDocument, stem: string): string {
 // An edit that is not the editor's own leaves no undo step: a step back or forward through
 // history, and another tool's edit to the file.
 export function leavesNoUndoStep(action: SessionAction): boolean {
-  return isHistoryAction(action) || action.type === 'outside-edit';
+  return isHistoryAction(action) || action.type === 'outside-edit' || action.type === 'outside-delete';
 }
 
 export function gesturesIn(action: SessionAction): number {
-  return action.type === 'double-click' || action.type === 'grab-affordance' ? 2 : 1;
+  return ACTIONS_OF_TWO_EDITS.has(action.type) ? 2 : 1;
 }
+
+const ACTIONS_OF_TWO_EDITS: ReadonlySet<SessionAction['type']> = new Set<SessionAction['type']>([
+  'double-click',
+  'grab-affordance',
+  'describe-then-drag',
+]);
 
 export function isHistoryAction(action: SessionAction): boolean {
   return action.type === 'command' && (action.command === 'undo' || action.command === 'redo');

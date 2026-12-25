@@ -16,7 +16,7 @@ import {
   serializeCanvasLayer,
   type CanvasLayer,
 } from '../shared/canvas-layer.js';
-import { arrangeDocument, assignMissingNodeIds, graphScopesOf, layerReadingOf, placeMissingPositions, setPlannedBends } from '../shared/document-layout.js';
+import { arrangeDocument, assignMissingNodeIds, graphScopesOf, layerReadingOf, placeMissingPositions, releasePinnedEnds, setPlannedBends } from '../shared/document-layout.js';
 import { parseFlow, serializeFlow, type FlowDocument } from '../shared/flow-format.js';
 import type { LayoutDirection } from '../shared/layered-layout.js';
 
@@ -37,7 +37,8 @@ at all, as a layered drawing of the whole graph. Nodes that already have a posit
 
 Options:
   --all     lay every graph out afresh, moving nodes that already have a position, and bend long
-            edges along the lanes kept clear for them (written to each graph's canvas layer)
+            edges along the lanes kept clear for them (written to each graph's canvas layer),
+            letting go of the sides the ends of moved edges were pinned to
   --direction=LR|TB
             with --all, flow left to right or top to bottom (default: the way each graph
             already flows; left to right for one with no positions)
@@ -105,7 +106,7 @@ export async function layOutWorkspace(absoluteRoot: string, all: boolean, direct
   return written;
 }
 
-// Arranges a document and writes the bends it settles to its layer, giving every node an id first,
+// Arranges a document and writes the bends it settles and the pins it releases to its layer, giving every node an id first,
 // since a bend is filed under the ids at both ends of its edge. An unreadable layer is left as it
 // is, and its edges straight. Says whether the document or its layer changed.
 async function arrangeFile(flowPath: string, doc: FlowDocument, direction?: LayoutDirection): Promise<boolean> {
@@ -114,9 +115,10 @@ async function arrangeFile(flowPath: string, doc: FlowDocument, direction?: Layo
   const idsAssigned = layer !== null && graphScopesOf(doc).map(assignMissingNodeIds).some((assigned) => assigned);
   // An edge relabelled since its look was given keeps it, and with it the bend this may replace.
   if (layer !== null) adoptOrphanedEdgeLooks(layer, doc);
-  const { moved, bends } = arrangeDocument(doc, layerReadingOf(doc, layer), direction);
+  const { moved, bends, unpinned } = arrangeDocument(doc, layerReadingOf(doc, layer), direction);
   if (layer === null) return moved;
   setPlannedBends(layer, doc, bends);
+  releasePinnedEnds(layer, doc, unpinned);
   const layerOut = serializeCanvasLayer(layer);
   const layerChanged = layerOut !== layerText;
   if (layerChanged && layerOut === null) await rm(layerPath, { force: true });

@@ -24,6 +24,7 @@ import type { BadgeHit } from '../node-badges.js';
 import type { ScaleLimits } from '../pinch-gesture.js';
 import type { RegionResizeSnapshot } from '../region-gestures.js';
 import type { ScenePainter } from '../scene-painter.js';
+import type { RestingRegion } from '../stretched-layout.js';
 import type { ViewDrawingSurface } from '../view-drawing-surface.js';
 
 export interface CanvasGesture {
@@ -47,6 +48,9 @@ export interface CanvasGesture {
   // gesture that leaves it alone.
   regionRects?(): ReadonlyMap<ContextBlock, Rect>;
   regionBeingResized?(): RegionResizeSnapshot;
+  // A graph's regions as letting go now would leave them. Around an unfolded subgraph, where a node
+  // is shown depends on which regions it is in, so what is dragged is laid out by these.
+  regionsIfLetGo?(model: FlowModel): RestingRegion[];
   // How far each drawing it carries has been moved or stretched so far, by stored key.
   drawingTransforms?(): ReadonlyMap<string, DrawingTransform>;
   // Drawings painted in place of the stored ones, by stored key.
@@ -66,6 +70,8 @@ export interface GestureHost {
   readonly selected: CanvasSelection;
   readonly drawStyle: DrawStyle;
   requestRender(): void;
+  // A short message beside the pointer, for a drag that could not do what it was let go to do.
+  flashNotice(text: string): void;
   setViewNow(view: View): void;
   // Every pointer currently down, at its latest position on the canvas.
   pointerPositions(): ReadonlyMap<number, Point>;
@@ -115,11 +121,13 @@ export function hasBecomeDrag(gesture: DragStart, screen: Point): boolean {
   return true;
 }
 
-// A click on something a drag could have carried — also what a handle let go without dragging is:
-// a handle is part of what it resizes, so the click is on its owner. The second click of a
-// double-click is the double-click's own.
-export function clickPressed(host: GestureHost, pressed: Movable, clickCount: number): void {
-  if (clickCount >= 2 || pressed.kind === 'drawing') return;
+// A click on something selectable — also what a handle or grip let go without dragging is: it is
+// part of what it reshapes, so the click is on its owner. The second click of a double-click is the
+// double-click's own, and a shift-click only gathers a selection: an editor opened by one would
+// cover what is to be added next.
+export function clickPressed(host: GestureHost, pressed: Selected, { clickCount, additive }: { clickCount: number; additive: boolean }): void {
+  if (clickCount >= 2 || additive || pressed.kind === 'drawing') return;
   if (pressed.kind === 'region') host.actions.regionClicked(host.regionTargetOf(pressed.context));
+  else if (pressed.kind === 'edge') host.actions.edgeClicked(pressed.edge);
   else host.actions.nodeClicked(pressed.node);
 }

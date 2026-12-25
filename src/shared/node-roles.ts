@@ -7,7 +7,7 @@
 // Some roles can be read off a graph's structure (`inferRoles`); the rest — what is a store, what
 // is outside the system — only whoever wrote the graph knows.
 
-import { DEFAULT_NODE_SHAPE, documentIdentities, nodeShapeOf, setNodeShape, type CanvasLayer, type NodeShape } from './canvas-layer.js';
+import { DEFAULT_NODE_SHAPE, documentIdentities, nodeShapeOf, nodeTextSizeOf, setNodeShape, type CanvasLayer, type NodeShape, type NodeTextSize } from './canvas-layer.js';
 import { ERROR_EDGE_COLOR, setEdgeStyle } from './canvas-edge-style.js';
 import { assignMissingNodeIds } from './document-layout.js';
 import { getPreambleField, getProp, parseEdgeExpression, readDescription, type FlowDocument, type FlowItem, type FlowNode, type Rect } from './flow-format.js';
@@ -114,7 +114,7 @@ export function styleByRoles(doc: FlowDocument, items: FlowItem[], layer: Canvas
     return { node, role, shape: ROLE_SHAPES[role] };
   });
   const resized = styled.flatMap(({ node, shape }) => {
-    const grown = grownToFit(node, shape);
+    const grown = grownToFit(node, shape, nodeTextSizeOf(layer, node.id));
     if (!grown) return [];
     node.pos = grown;
     return [{ node, size: { w: grown.w, h: grown.h } }];
@@ -130,11 +130,11 @@ export function styleByRoles(doc: FlowDocument, items: FlowItem[], layer: Canvas
 // A diamond, an ellipse or a hexagon leaves a node less room for text than the rectangle it was
 // sized as, so a node whose text no longer fits grows — about its centre, so it stays where it was
 // — to the size its shape needs. Null for a node that still fits, or has no place yet.
-function grownToFit(node: FlowNode, shape: NodeShape): Rect | null {
+function grownToFit(node: FlowNode, shape: NodeShape, textSize: NodeTextSize): Rect | null {
   const rect = node.pos;
   const description = readDescription(getProp(node, 'description')) || null;
-  if (!rect || !textCutOff(node.name, description, rect, shape)) return null;
-  const needed = estimateNodeSize(node.name, description, shape);
+  if (!rect || !textCutOff(node.name, description, rect, shape, textSize)) return null;
+  const needed = estimateNodeSize(node.name, description, shape, textSize);
   const w = Math.max(rect.w, needed.w);
   const h = Math.max(rect.h, needed.h);
   const center = rectCenter(rect);

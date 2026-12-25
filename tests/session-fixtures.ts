@@ -7,13 +7,15 @@
 // with a pinned end, and a look of their own on a node, on every region and on edges with and
 // without a label, to a ghost and inside a subgraph — so that a sequence of gestures has every
 // pairing of kind and destination within reach, and every edit that re-keys a look has one to
-// carry. A kind added to the canvas belongs here too, or no session ever touches it; the coverage
+// carry. One node expands into a second file, with a region and drawings of its own, so that what is
+// done inside its frame is an edit to a document nobody opened. A kind added to the canvas belongs here too, or no session ever touches it; the coverage
 // test in editor-sessions.test.ts fails until one is.
 
 import { parseFlow, serializeFlow } from '../src/shared/flow-format.js';
 import { canvasLayerPathOf, parseCanvasLayer, serializeCanvasLayer } from '../src/shared/canvas-layer.js';
 
 export const SESSION_FLOW_PATH = 'main.flow';
+export const SESSION_SUBFLOW_PATH = 'sub.flow';
 
 const ONE_PIXEL_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
@@ -59,6 +61,11 @@ Delta
   -> Gamma : "back"
   -> Missing
 
+External
+  id: external-1
+  pos: 80, 900, 180, 80
+  expand: [Sub](sub.flow)
+
 graph: Delta
   Inner
     id: inner-1
@@ -69,6 +76,35 @@ graph: Delta
     id: second-1
     pos: 260, 0, 160, 72
 `;
+
+const SESSION_SUBFLOW = `---
+name: Sub
+---
+
+context: Outer
+  pos: 0, 0, 300, 180
+  nodes:
+    - Kept
+
+Kept
+  id: kept-1
+  pos: 60, 50, 160, 72
+  -> Free : "out"
+
+Free
+  id: free-1
+  pos: 400, 50, 160, 72
+`;
+
+const SESSION_SUBFLOW_LAYER = {
+  format: 'grafd-canvas/1',
+  nodes: { 'free-1': { shape: 'rounded' } },
+  edges: { 'kept-1 -> #free-1 : "out"': { color: 'red' } },
+  regions: { Outer: { color: 'green' } },
+  drawings: [
+    { id: 'sub-stroke', kind: 'stroke', width: 'medium', points: [[360, 160], [420, 200], [500, 190]] },
+  ],
+};
 
 const SESSION_LAYER = {
   format: 'grafd-canvas/1',
@@ -111,7 +147,14 @@ const SESSION_LAYER = {
 // and one it rewrote are compared on equal terms.
 export function sessionWorkspaceFiles(): Record<string, string> {
   return {
-    [SESSION_FLOW_PATH]: serializeFlow(parseFlow(SESSION_FLOW)),
-    [canvasLayerPathOf(SESSION_FLOW_PATH)]: serializeCanvasLayer(parseCanvasLayer(JSON.stringify(SESSION_LAYER)))!,
+    ...canonicalFiles(SESSION_FLOW_PATH, SESSION_FLOW, SESSION_LAYER),
+    ...canonicalFiles(SESSION_SUBFLOW_PATH, SESSION_SUBFLOW, SESSION_SUBFLOW_LAYER),
+  };
+}
+
+function canonicalFiles(path: string, flow: string, layer: object): Record<string, string> {
+  return {
+    [path]: serializeFlow(parseFlow(flow)),
+    [canvasLayerPathOf(path)]: serializeCanvasLayer(parseCanvasLayer(JSON.stringify(layer)))!,
   };
 }

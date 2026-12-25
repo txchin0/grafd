@@ -5,6 +5,7 @@
 import { parseFlow, serializeFlow, type FlowDocument, type FlowNode } from '../src/shared/flow-format.js';
 import { allNodes, buildModel, contextBlockNamed, regionRectOf } from '../src/client/flow-doc.js';
 import { movingRegionGroupFor } from '../src/client/canvas/region-gestures.js';
+import { modelsOnScreen } from '../src/client/canvas/expansion.js';
 import { layOutModelEdges, type EdgeGeometryMap } from '../src/client/canvas/edge-layout.js';
 import type { Selected } from '../src/client/canvas/canvas-selection.js';
 import { rectContainsRect } from '../src/shared/rect-math.js';
@@ -44,6 +45,9 @@ export function differingPaths(expected: FileSnapshot, actual: FileSnapshot): st
 export function fileViolations(snapshot: FileSnapshot, imageFiles: ReadonlySet<string>): Violation[] {
   const violations: Violation[] = [];
   for (const [path, text] of snapshot) {
+    if (isCanvasLayerPath(path) && !snapshot.has(flowPathOfCanvasLayer(path))) {
+      violations.push({ invariant: 'a canvas layer goes with its .flow', detail: `${path} is left without the graph it dresses` });
+    }
     if (isFlowPath(path)) violations.push(...flowFileViolations(path, text));
     else if (isCanvasLayerPath(path)) violations.push(...layerFileViolations(path, text, snapshot.get(flowPathOfCanvasLayer(path)) ?? null, imageFiles));
   }
@@ -204,6 +208,17 @@ export function stalePaintViolations(editor: HeadlessEditor): Violation[] {
   });
 }
 
+// Once a step has settled, everything it did is in the files: each document the canvas draws, an
+// unfolded frame's as much as the open one, holds what its file does. An edit painted but never
+// written looks done until the file is next read.
+export function unwrittenEditViolations(editor: HeadlessEditor): Violation[] {
+  const drawn = new Map(modelsOnScreen(editor.core.view.model).map((model) => [model.sourcePath, model.sourceDoc]));
+  return [...drawn].flatMap(([path, doc]) => {
+    if (path == null || editor.workspace.file(path) === serializeFlow(doc)) return [];
+    return [{ invariant: 'what the canvas shows is in the files', detail: `${path} is drawn holding an edit its file does not` }];
+  });
+}
+
 export interface HistoryGrowth {
   // Undo steps the action added to the history.
   stepsAdded: number;
@@ -214,13 +229,17 @@ export interface HistoryGrowth {
 // Every gesture is at most one undo step, and an edit with no step at all is one the user cannot
 // take back. Undoing the steps an action added puts back every file exactly as it was before it;
 // redoing them puts back exactly what it wrote. A .flow file the action created is the one thing
-// undo may leave — an extracted subgraph's new file is not part of the step.
+// undo may leave — an extracted subgraph's new file is not part of the step, and a file made for a
+// broken link by itself is no step at all. Whether it was asked for is another rule's to judge
+// (flowFileNobodyAskedFor in session-expectations.ts).
 export async function undoViolations(
   editor: HeadlessEditor,
   before: FileSnapshot,
   after: FileSnapshot,
   { stepsAdded, gestures }: HistoryGrowth,
 ): Promise<Violation[]> {
+  const onlyMadeFlows = differingPaths(contentOf(before), contentOf(after)).every((path) => isFlowPath(path) && !before.has(path));
+  if (stepsAdded === 0 && onlyMadeFlows) return [];
   if (stepsAdded === 0) {
     return [{ invariant: 'every edit is undoable', detail: `the action changed ${differingPaths(contentOf(before), contentOf(after)).join(', ')} but added no undo step` }];
   }

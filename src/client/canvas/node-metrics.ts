@@ -10,7 +10,8 @@ import type { FlowNode, Rect } from '../../shared/flow-format.js';
 import {
   DESCRIPTION_FONT_PX,
   DESCRIPTION_LINE_HEIGHT,
-  DESCRIPTION_MAX_LINES,
+  NODE_TEXT_SCALES,
+
   NODE_TEXT_SIDE_PADDING,
   TITLE_DESCRIPTION_GAP,
   TITLE_FONT_PX,
@@ -20,17 +21,9 @@ import {
 } from '../../shared/node-text-metrics.js';
 import { handFontFamily } from '../canvas-font.js';
 
-// The medium text size (node-text-metrics.ts) is scaled as a whole for every other size.
 // Both text runs are drawn on a middle baseline, so the first description line sits a little
 // tighter under the title than the block-height gap suggests.
 const DESCRIPTION_FIRST_LINE_NUDGE = 4;
-
-export const NODE_TEXT_SCALES: Record<NodeTextSize, number> = {
-  small: 0.8,
-  medium: 1,
-  large: 1.3,
-  'x-large': 1.7,
-};
 
 export const FRAME_TITLE_FONT_PX = 13;
 export const FRAME_TITLE_LINE_HEIGHT = 18;
@@ -87,7 +80,28 @@ export interface NodeTextLayout {
   descriptionLines: string[];
   maxWidth: number;
   firstLineMiddleY: number;
+  // Whether everything the node has to say is drawn whole. Where it is not, what is drawn says so:
+  // a line cut short ends in an ellipsis, and a description with no room for even one line leaves
+  // an ellipsis in its place — on a line of its own, or after the title when there is none for it.
+  showsEverything: boolean;
+  // The middle of the ellipsis standing in for a description that is not drawn at all.
+  hiddenDescriptionMiddleY: number | null;
 }
+
+// What of a text box the text may use beyond what the box itself says.
+export interface NodeTextRoom {
+  // How far below the top of the box the text has to start to clear the badges — negative when they
+  // sit above the box and only keep a title from spilling up into them. Null without badges.
+  startsBelow: number | null;
+  // How far past the box, above and below, a title may reach and still be inside the outline: a
+  // diamond's text box is far shorter than the diamond is at its middle.
+  spill: number;
+}
+
+const WHOLE_BOX: NodeTextRoom = { startsBelow: null, spill: 0 };
+export const HIDDEN_TEXT_MARK = '…';
+// An ellipsis inks only the foot of its line, so one standing alone needs far less than a line.
+const HIDDEN_TEXT_MARK_HEIGHT = 8;
 
 // Measures against `ctx`'s current font, so callers set the font for the run being wrapped.
 function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] {
@@ -97,34 +111,58 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number,
 // Leaves ctx.font set to the description font.
 export function layOutNodeText(
   ctx: CanvasRenderingContext2D,
-  node: FlowNode,
+  node: Pick<FlowNode, 'name'>,
   rect: Rect,
   description: string | null,
   typography: NodeTypography,
+  room: NodeTextRoom = WHOLE_BOX,
 ): NodeTextLayout {
-  const { titleLineHeight, descriptionLineHeight } = typography;
-  const maxWidth = rect.w - 2 * NODE_TEXT_SIDE_PADDING;
+  const { titleLineHeight, descriptionLineHeight, titleDescriptionGap } = typography;
+  const maxWidth = Math.max(1, rect.w - 2 * NODE_TEXT_SIDE_PADDING);
+  const takenAtTop = Math.max(0, room.startsBelow ?? 0);
+  const linesFitWidth = (lines: string[]) => lines.every((line) => ctx.measureText(line).width <= maxWidth);
 
   ctx.font = titleFont(typography);
-  const titleLines = wrapText(ctx, node.name, maxWidth, TITLE_MAX_LINES);
+  const allTitleLines = wrapText(ctx, node.name, maxWidth, Infinity);
+  const titleHeight = rect.h - takenAtTop + Math.min(room.spill, titleLineHeight / 2);
+  const titleLineLimit = Math.max(1, Math.min(TITLE_MAX_LINES, Math.floor(titleHeight / titleLineHeight)));
+  const titleLines = wrapText(ctx, node.name, maxWidth, titleLineLimit);
+  const titleFits = allTitleLines.length <= titleLineLimit && linesFitWidth(allTitleLines);
+
   ctx.font = descriptionFont(typography);
+  const allDescriptionLines = description ? wrapText(ctx, description, maxWidth, Infinity) : [];
+  // Part of the height is kept clear of text, so it never touches the outline — or the badges.
+  const keptClear = Math.max(titleLineHeight, takenAtTop > 0 ? takenAtTop + titleDescriptionGap : 0);
   const descriptionLineBudget = Math.max(
     0,
-    Math.floor((rect.h - titleLineHeight - titleLines.length * titleLineHeight) / descriptionLineHeight),
+    Math.floor((rect.h - keptClear - titleLines.length * titleLineHeight) / descriptionLineHeight),
   );
-  const descriptionLines = description
-    ? wrapText(ctx, description, maxWidth, Math.min(DESCRIPTION_MAX_LINES, descriptionLineBudget))
-    : [];
+  const descriptionLines = description ? wrapText(ctx, description, maxWidth, descriptionLineBudget) : [];
+  const descriptionFits = allDescriptionLines.length <= descriptionLineBudget && linesFitWidth(allDescriptionLines);
 
-  const blockHeight = titleLines.length * titleLineHeight
-    + (descriptionLines.length ? typography.titleDescriptionGap + descriptionLines.length * descriptionLineHeight : 0);
+  const descriptionIsHidden = allDescriptionLines.length > 0 && descriptionLines.length === 0;
+  const hiddenMarkHeight = (HIDDEN_TEXT_MARK_HEIGHT * descriptionLineHeight) / DESCRIPTION_LINE_HEIGHT;
+  const titlesHeight = titleLines.length * titleLineHeight;
+  const marksHiddenBelow = descriptionIsHidden && titlesHeight + hiddenMarkHeight <= rect.h - takenAtTop + room.spill;
+  if (descriptionIsHidden && !marksHiddenBelow) {
+    const last = titleLines.length - 1;
+    titleLines[last] = `${titleLines[last].replace(/…$/, '')}${HIDDEN_TEXT_MARK}`;
+  }
+
+  const blockHeight = titlesHeight
+    + (descriptionLines.length ? titleDescriptionGap + descriptionLines.length * descriptionLineHeight : 0)
+    + (marksHiddenBelow ? hiddenMarkHeight : 0);
+  const centredTop = (rect.h - blockHeight) / 2;
+  const blockTop = rect.y + Math.max(room.startsBelow ?? centredTop, centredTop);
 
   return {
     typography,
     titleLines,
     descriptionLines,
     maxWidth,
-    firstLineMiddleY: rect.y + rect.h / 2 - blockHeight / 2 + titleLineHeight / 2,
+    firstLineMiddleY: blockTop + titleLineHeight / 2,
+    showsEverything: titleFits && descriptionFits,
+    hiddenDescriptionMiddleY: marksHiddenBelow ? blockTop + titlesHeight : null,
   };
 }
 

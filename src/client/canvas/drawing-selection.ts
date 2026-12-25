@@ -24,6 +24,9 @@ export interface StoredDrawing {
 
 export interface DrawingMove extends DrawingSelection {
   offset: Point;
+  // The offset is how far the drawing went on screen, which is not how far it goes in the file while
+  // a subgraph is unfolded beside it.
+  onScreen?: boolean;
 }
 
 // The drawings of one file that a write touches.

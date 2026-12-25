@@ -14,11 +14,13 @@ import type { ImageDecoder } from '../src/client/canvas/image-cache.js';
 import type { PreparedImage } from '../src/client/pasted-image.js';
 import type { Workspace, WorkspaceDelegate } from '../src/client/workspace.js';
 import type { MenuItem } from '../src/client/context-menu.js';
+import type { Notice } from '../src/client/notice-bar.js';
 import type { Point } from '../src/client/geometry.js';
 import type { Tool } from '../src/client/canvas/canvas-view.js';
 import type { TextEditRequest } from '../src/client/text-drawing-editor.js';
 import { companionLayerOf, isFlowPath } from '../src/shared/canvas-layer.js';
 import { VIEWPORT } from './canvas-mock.js';
+import { proportionalWidthOf } from './proportional-context.js';
 
 // Long enough for every timer the editor runs to fire: the commit debounce, the manifest save,
 // an unfold animation, a dive.
@@ -73,6 +75,8 @@ export class MemoryWorkspace implements Workspace {
     return true;
   }
 
+  // Written as the editor asks, whether or not the file is still there: that a deleted file never
+  // comes back has to hold without a backend's help.
   writeFile(path: string, text: string): void {
     this.files.set(path, text);
   }
@@ -112,6 +116,28 @@ export class MemoryWorkspace implements Workspace {
     this.delegate?.fileChanged(path, text);
   }
 
+  // Another tool deleting a file, as a watcher would report it.
+  deleteExternally(path: string): void {
+    this.deleteFile(path);
+    this.delegate?.filesChanged(this.flowPaths());
+  }
+
+  reportFiles(): void {
+    this.delegate?.filesChanged(this.flowPaths());
+  }
+
+  // A file list made just before `path` landed on disk: it is there, but not listed.
+  listWithout(path: string): void {
+    this.delegate?.filesChanged(this.flowPaths().filter((listed) => listed !== path));
+  }
+
+  // The write just made turns out not to have been possible: the file is as it was before it.
+  refuseLastWriteOf(path: string, was: string | null, reason: string): void {
+    if (was == null) this.files.delete(path);
+    else this.files.set(path, was);
+    this.delegate?.writeFailed?.(path, reason);
+  }
+
   private flowPaths(): string[] {
     return [...this.files.keys()].filter(isFlowPath).sort();
   }
@@ -124,12 +150,22 @@ export interface PointerOptions {
   clickCount?: number;
 }
 
+// An editor the core opened in the inspector, and whether an edge's opened ready for its label.
+export interface InspectedEditor {
+  kind: 'node' | 'region' | 'edge';
+  focusLabel: boolean;
+}
+
 export interface HeadlessEditor {
   core: EditorCore;
   workspace: MemoryWorkspace;
   canvas: HTMLCanvasElement;
   // Every menu the core has asked the shell to show, newest last.
   menus: MenuItem[][];
+  // Every notice the core has asked the shell to show, newest last.
+  notices: Notice[];
+  // Every editor the core has opened in the inspector, newest last.
+  inspected: InspectedEditor[];
   settle(): Promise<void>;
   setTool(tool: Tool): void;
   tool(): Tool;
@@ -138,7 +174,8 @@ export interface HeadlessEditor {
   press(world: Point, options?: PointerOptions): void;
   moveTo(world: Point): void;
   release(world: Point): void;
-  drag(path: Point[], options?: PointerOptions): Promise<void>;
+  // `beforeLettingGo` runs once the drag has been painted at the end of its path, still held.
+  drag(path: Point[], options?: PointerOptions & { beforeLettingGo?: () => void }): Promise<void>;
   click(world: Point, options?: PointerOptions): Promise<void>;
   doubleClick(world: Point): Promise<void>;
   rightClick(world: Point): Promise<void>;
@@ -148,6 +185,11 @@ export interface HeadlessEditor {
   // (Ctrl+Enter), committing what was typed as the real editor does.
   openText(): TextEditRequest | null;
   finishText(text: string): Promise<void>;
+  // Types into the open text editor without finishing.
+  typeText(text: string): void;
+  // The kind of object editor open, if one is, and how many editors of any kind have been opened.
+  objectEditor(): ObjectEditorKind | null;
+  editorsOpened(): number;
   // An image off the system clipboard, already prepared as the page prepares one, pasted at a
   // point as Ctrl+V pastes it at the pointer.
   pasteImage(image: PreparedImage, world: Point): Promise<void>;
@@ -168,18 +210,31 @@ export async function createHeadlessEditor(
   let idsIssued = 0;
   vi.spyOn(globalThis.crypto, 'randomUUID').mockImplementation(() => countedUuid(++idsIssued));
 
+  let currentTool: Tool = 'select';
+  function pickTool(tool: Tool): void {
+    currentTool = tool;
+    core.view.setTool(tool);
+  }
+
   const { canvas, listeners } = createHeadlessCanvas();
   const menus: MenuItem[][] = [];
+  const notices: Notice[] = [];
+  const inspected: InspectedEditor[] = [];
   const textEditor = new StandInTextEditor({
     commit: (request, text) => core.commitText(request, text),
     shownText: (request) => (request.kind === 'existing' ? core.view.laidOutText(request.drawing)?.text.text ?? '' : ''),
   });
-  const core = createEditorCore({ canvas, shell: createInertShell(menus, textEditor), decodeImage: decodeAtOnce });
+  const editors = new StandInEditors(textEditor, inspected);
+  const putDownTool = () => {
+    if (currentTool === 'select') return false;
+    pickTool('select');
+    return true;
+  };
+  const core = createEditorCore({ canvas, shell: createInertShell(menus, notices, editors, putDownTool), decodeImage: decodeAtOnce });
   const workspace = new MemoryWorkspace(files);
   await core.switchWorkspace(workspace, { preferredPath: open });
 
   let pointerId = 1;
-  let currentTool: Tool = 'select';
   let activePointer = pointerId;
 
   function screenOf(world: Point): Point {
@@ -227,11 +282,10 @@ export async function createHeadlessEditor(
     workspace,
     canvas,
     menus,
+    notices,
+    inspected,
     settle,
-    setTool: (tool) => {
-      currentTool = tool;
-      core.view.setTool(tool);
-    },
+    setTool: pickTool,
     tool: () => currentTool,
     screenOf,
     hover: (world) => dispatch('pointermove', pointerEvent(world, 0)),
@@ -244,6 +298,7 @@ export async function createHeadlessEditor(
       press(first, options);
       for (const point of rest) moveTo(point);
       await vi.advanceTimersByTimeAsync(FRAME_MS);
+      options.beforeLettingGo?.();
       release(path[path.length - 1]);
       await settle();
     },
@@ -281,6 +336,9 @@ export async function createHeadlessEditor(
     },
     cursor: () => String(canvas.style.cursor ?? ''),
     openText: () => textEditor.request,
+    typeText: (text) => textEditor.type(text),
+    objectEditor: () => editors.openOn,
+    editorsOpened: () => editors.opened,
     async finishText(text) {
       textEditor.type(text);
       textEditor.close();
@@ -330,9 +388,10 @@ function createHeadlessContext() {
     'bezierCurveTo', 'quadraticCurveTo', 'ellipse', 'stroke', 'fill', 'fillText', 'setLineDash', 'clip', 'rect',
     'roundRect', 'arc', 'closePath', 'translate', 'scale', 'transform', 'drawImage',
   ];
-  return {
+  const context = {
     ...Object.fromEntries(drawingCalls.map((name) => [name, doNothing])),
-    measureText: () => ({ width: 0 }),
+    // Text has a width here, so what depends on whether it fits is exercised as it is on the page.
+    measureText: (text: string) => ({ width: proportionalWidthOf(text, context.font) }),
     createPattern: () => ({ setTransform: doNothing }),
     globalAlpha: 1,
     fillStyle: '',
@@ -344,6 +403,7 @@ function createHeadlessContext() {
     lineCap: 'butt',
     lineJoin: 'miter',
   };
+  return context;
 }
 
 // Every image decodes at once into a stand-in its painter draws nothing from: what a session checks
@@ -384,30 +444,65 @@ class StandInTextEditor {
   }
 }
 
-// The chrome a headless run has no use for: editors open into nothing and menus are recorded so
-// a test can pick from them. The text editor alone is stood in for, since it is what writes text.
-function createInertShell(menus: MenuItem[][], textEditor: StandInTextEditor): EditorShell {
-  const editors: EditorOverlays = {
-    openNodeEditor: () => {},
-    openEdgeEditor: () => {},
-    openRegionEditor: () => {},
-    openTitleEditor: () => {},
-    openDescriptionEditor: () => {},
-    openRegionNameEditor: () => {},
-    openTextEditor: (request) => textEditor.open(request),
-    closeAll: () => textEditor.close(),
-    reposition: () => {},
-    refreshFromDoc: () => {},
+export type ObjectEditorKind = 'node' | 'edge' | 'region';
+
+// The page's editors as far as anything headless can tell: which object editor is open and how
+// often any editor has opened. Opening one closes the others, as on the page. The text editor alone
+// is stood in for further, since it is what writes text.
+class StandInEditors implements EditorOverlays {
+  openOn: ObjectEditorKind | null = null;
+  opened = 0;
+
+  constructor(private readonly textEditor: StandInTextEditor, private readonly inspected: InspectedEditor[]) {}
+
+  openNodeEditor = () => this.inspect({ kind: 'node', focusLabel: false });
+  openEdgeEditor: EditorOverlays['openEdgeEditor'] = (_edge, options) => this.inspect({ kind: 'edge', focusLabel: options?.focusLabel ?? false });
+  openRegionEditor = () => this.inspect({ kind: 'region', focusLabel: false });
+  openTitleEditor = () => this.open(null);
+  openDescriptionEditor = () => this.open(null);
+  openRegionNameEditor = () => this.open(null);
+
+  openTextEditor = (request: TextEditRequest) => {
+    this.open(null);
+    this.textEditor.open(request);
   };
+
+  closeAll = () => {
+    this.textEditor.close();
+    this.closeObjectEditors();
+  };
+
+  closeObjectEditors = () => {
+    this.openOn = null;
+  };
+
+  reposition = () => {};
+  refreshFromDoc = () => {};
+
+  private inspect(editor: InspectedEditor): void {
+    this.inspected.push(editor);
+    this.open(editor.kind);
+  }
+
+  private open(on: ObjectEditorKind | null): void {
+    this.openOn = on;
+    this.opened += 1;
+  }
+}
+
+// The chrome a headless run has no use for. Menus are recorded so a test can pick from them.
+function createInertShell(menus: MenuItem[][], notices: Notice[], editors: EditorOverlays, putDownTool: () => boolean): EditorShell {
   return {
     editors,
     openMenu: (items) => menus.push(items),
-    closePopups: () => false,
+    closePopups: () => {},
+    putDownTool,
     openFlowChanged: () => {},
     trailChanged: () => {},
     fileListChanged: () => {},
     workspaceChanged: () => {},
     connectionChanged: () => {},
+    showNotice: (notice) => notices.push(notice),
     flowShown: () => {},
     workspaceEmpty: () => {},
     canvasRendered: () => {},

@@ -54,5 +54,6 @@ export function paintSceneSnapshot(request: SceneSnapshotRequest): void {
     edgeGeometry: new Map(),
     expansions: request.expansions,
     images: request.images,
+    drawsButtons: false,
   }).drawScene(request.model);
 }

@@ -1,10 +1,11 @@
 // Arrows end to end through the editor core: the arrow tool, a free arrow's end dots, and an edge's
-// end dots — pinning the side an edge meets its node at, and pulling an edge off its node into a
-// free arrow. Judged on the files the workspace holds afterwards, and on the one undo step that
+// end dots — pinning the side an edge meets its node at. Moving an edge's end to another node is in
+// edge-reconnection.test.ts. Judged on the files the workspace holds afterwards, and on the one undo step that
 // puts each back.
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { allNodes } from '../src/client/flow-doc.js';
+import type { MenuItem } from '../src/client/context-menu.js';
 import type { Point } from '../src/client/geometry.js';
 import { arrowDrawingOf, type ArrowDrawing } from '../src/shared/canvas-arrow.js';
 import { canvasLayerPathOf, parseCanvasLayer } from '../src/shared/canvas-layer.js';
@@ -103,55 +104,79 @@ describe("an edge's end dots", () => {
     expect(editor.workspace.file(LAYER_PATH)).toBeNull();
   });
 
-  it('pull the edge off into a lone free arrow, its label gone with it, when dropped on empty canvas', async () => {
+  it('change nothing when dropped on empty canvas: the edge snaps back, label and all', async () => {
     const editor = await openEditor();
-    const [start, end] = await selectTheEdge(editor);
+    const before = editor.workspace.snapshot();
+    const [, end] = await selectTheEdge(editor);
     await editor.drag(pathBetween(end, EMPTY));
+    expect(editor.workspace.snapshot()).toEqual(before);
+    expect(editor.core.session.undoDepth).toBe(0);
+    expect(editor.core.view.edgeGeometryOf(editor.core.view.model.edges[0])).toBeDefined();
+    expect(endDots(editor, 'edge-end-handle')).toHaveLength(2);
+  });
+
+  it('write nothing when the edge was removed on disk mid-drag', async () => {
+    const editor = await openEditor();
+    const [, end] = await selectTheEdge(editor);
+    const [first, ...rest] = pathBetween(end, C_CENTER);
+    editor.press(first);
+    editor.moveTo(rest[0]);
+    const withoutTheEdge = FLOW.replace('  -> B : "go"\n', '');
+    editor.workspace.writeExternally(FLOW_PATH, withoutTheEdge);
+    for (const point of rest.slice(1)) editor.moveTo(point);
+    editor.release(C_CENTER);
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toBe(withoutTheEdge);
+    expect(arrowsIn(editor)).toEqual([]);
+  });
+});
+
+describe("the edge menu's free arrow entry", () => {
+  function arrowEntryOf(menu: MenuItem[]): { label: string; onSelect: () => void } {
+    const entry = menu.find((item) => 'label' in item && item.label.startsWith('Turn into a free arrow'));
+    return entry as { label: string; onSelect: () => void };
+  }
+
+  async function arrowEntryIn(editor: HeadlessEditor): Promise<{ label: string; onSelect: () => void }> {
+    await editor.rightClick(ON_THE_EDGE);
+    return arrowEntryOf(editor.menus[editor.menus.length - 1]);
+  }
+
+  it('leaves an arrow where the edge ran, in one undo step, and says the label goes', async () => {
+    const editor = await openEditor();
+    const entry = await arrowEntryIn(editor);
+    expect(entry.label).toBe('Turn into a free arrow (loses its label)');
+    entry.onSelect();
+    await editor.settle();
+
     expect(edgesOfA(editor)).toEqual([]);
     const [arrow] = arrowsIn(editor);
-    expect(arrow.points[0].x).toBeCloseTo(start.x, 0);
-    expect(arrow.points[0].y).toBeCloseTo(start.y, 0);
-    expect(arrow.points[1]).toEqual(EMPTY);
+    expect(arrow.points).toEqual([{ x: 200, y: 44 }, { x: 800, y: 44 }]);
     expect(arrow.endHead).toBe('arrow');
     const layer = parseCanvasLayer(editor.workspace.file(LAYER_PATH));
     expect(layer.drawings.flatMap((drawing) => textDrawingOf(drawing) ?? [])).toEqual([]);
-    expect(layer.groups).toEqual([]);
     expect(editor.core.view.selected.drawings().map((drawing) => drawing.id)).toEqual([arrow.id]);
     expect(endDots(editor, 'arrow-end-handle')).toHaveLength(2);
+    expect(editor.core.session.undoDepth).toBe(1);
 
     await undo(editor);
     expect(edgesOfA(editor)).toEqual(['B']);
     expect(arrowsIn(editor)).toEqual([]);
   });
 
-  it('keep an error edge red once pulled off', async () => {
+  it('keeps an error edge red, and promises no loss where there is none', async () => {
     const editor = await createHeadlessEditor({ [FLOW_PATH]: FLOW.replace('  -> B : "go"', '  on_error: -> B') }, { open: FLOW_PATH });
-    const [, end] = await selectTheEdge(editor);
-    await editor.drag(pathBetween(end, EMPTY));
+    const entry = await arrowEntryIn(editor);
+    expect(entry.label).toBe('Turn into a free arrow');
+    entry.onSelect();
+    await editor.settle();
     expect(arrowsIn(editor).map((arrow) => [arrow.color, arrow.line])).toEqual([['red', 'dashed']]);
   });
 
-  it('write nothing when the edge was removed on disk mid-drag', async () => {
-    const editor = await openEditor();
-    const [, end] = await selectTheEdge(editor);
-    const [first, ...rest] = pathBetween(end, EMPTY);
-    editor.press(first);
-    editor.moveTo(rest[0]);
-    const withoutTheEdge = FLOW.replace('  -> B : "go"\n', '');
-    editor.workspace.writeExternally(FLOW_PATH, withoutTheEdge);
-    for (const point of rest.slice(1)) editor.moveTo(point);
-    editor.release(EMPTY);
-    await editor.settle();
-    expect(editor.workspace.file(FLOW_PATH)).toBe(withoutTheEdge);
-    expect(arrowsIn(editor)).toEqual([]);
-  });
-
-  it('change nothing when dropped on another node', async () => {
-    const editor = await openEditor();
-    const before = editor.workspace.snapshot();
-    const [, end] = await selectTheEdge(editor);
-    await editor.drag(pathBetween(end, C_CENTER));
-    expect(editor.workspace.snapshot()).toEqual(before);
+  it('names the data fields among what is lost', async () => {
+    const withData = FLOW.replace('  -> B : "go"', '  -> B : "go"\n    data:\n      id: string');
+    const editor = await createHeadlessEditor({ [FLOW_PATH]: withData }, { open: FLOW_PATH });
+    expect((await arrowEntryIn(editor)).label).toBe('Turn into a free arrow (loses its label and data fields)');
   });
 });
 
@@ -180,6 +205,22 @@ describe('the arrow tool', () => {
     await editor.drag(pathBetween(A_CENTER, EMPTY));
     expect(edgesOfA(editor)).toEqual(['B']);
     expect(arrowsIn(editor).map((arrow) => arrow.points)).toEqual([[A_CENTER, EMPTY]]);
+  });
+
+  it('adds an edge from a node to itself once the drag has left it and come back', async () => {
+    const editor = await openEditor();
+    editor.setTool('arrow');
+    await editor.drag([...pathBetween(A_CENTER, { x: 100, y: 300 }), ...pathBetween({ x: 100, y: 300 }, { x: 140, y: 44 })]);
+    expect(edgesOfA(editor)).toEqual(['B', 'A']);
+    expect(arrowsIn(editor)).toEqual([]);
+  });
+
+  it('draws a free arrow for a drag that never left its node', async () => {
+    const editor = await openEditor();
+    editor.setTool('arrow');
+    await editor.drag(pathBetween(A_CENTER, { x: 160, y: 60 }));
+    expect(edgesOfA(editor)).toEqual(['B']);
+    expect(arrowsIn(editor)).toHaveLength(1);
   });
 
   it('makes no node and opens no editor on a double-click', async () => {

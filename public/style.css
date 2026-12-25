@@ -36,9 +36,17 @@
   --weight-normal: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
+  --inspector-width: 292px;
+  --canvas-chrome-margin: 12px;
+  /* Room for the collapsed graph-info button at the bottom left of the canvas. */
+  --graph-button-clearance: 60px;
+  --dialog-margin: 16px;
 }
 
 * { box-sizing: border-box; }
+
+/* Any `display` set by a class would otherwise outrank the attribute. */
+[hidden] { display: none !important; }
 
 html, body {
   margin: 0;
@@ -199,11 +207,17 @@ html, body {
 
 .file-rename-error {
   flex-basis: 100%;
+  min-width: 0;
   color: var(--danger);
   font-size: var(--text-caption);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#file-list.drop-target,
+#file-list li.drop-target {
+  box-shadow: inset 0 0 0 1px var(--accent);
+  border-radius: 8px;
 }
 
 .file-delete {
@@ -220,7 +234,8 @@ html, body {
 }
 
 #file-list li:hover .file-delete { visibility: visible; }
-.file-delete:hover, .file-delete.armed { color: var(--danger); }
+#file-list li .file-delete:focus-visible { visibility: visible; }
+.file-delete:hover { color: var(--danger); }
 
 #new-file-button {
   margin: 8px;
@@ -337,31 +352,37 @@ html, body {
   padding: 8px 14px;
   border-bottom: 1px solid var(--panel-border);
   background: var(--panel);
+  container: topbar / inline-size;
 }
 
 /* Flexes rather than relying on the topbar's space-between: #sidebar-reveal appears as a third
    child, which would otherwise push the breadcrumb to the middle whenever it is shown. */
 #breadcrumb {
   flex: 1;
+  display: flex;
   min-width: 0;
   margin-right: 12px;
   font-size: var(--text-body);
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
+/* Short of room, the trail gives way long before the name of the flow on screen does. */
 #breadcrumb .crumb {
+  flex: 0 1000 auto;
+  min-width: 1.5em;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   color: var(--muted);
 }
 
 #breadcrumb .crumb:hover { color: var(--ink); text-decoration: underline; }
-#breadcrumb .crumb.current { color: var(--ink); cursor: default; text-decoration: none; }
+#breadcrumb .crumb.current { flex-shrink: 1; color: var(--ink); cursor: default; text-decoration: none; }
 #breadcrumb .separator { margin: 0 6px; opacity: 0.5; }
 
-#topbar-actions { display: flex; gap: 12px; align-items: center; }
+#topbar-actions { display: flex; flex-shrink: 0; gap: 12px; align-items: center; }
 
 #toolbar,
 #view-controls { display: flex; gap: 4px; }
@@ -376,19 +397,34 @@ html, body {
   font-size: var(--text-body);
   min-width: 28px;
   padding: 3px 7px;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.tool-label { margin-left: 0.35em; }
+
+/* With the labels gone the breadcrumb keeps room for the file name. */
+@container topbar (max-width: 820px) {
+  .tool-label { display: none; }
 }
 
 #toolbar button:hover,
 #view-controls button:hover { color: var(--ink); border-color: var(--muted); }
 
+/* Marked by colour alone: a heavier weight would widen the button and move the ones after it. */
 #toolbar button.active {
   color: var(--accent);
   border-color: var(--accent);
-  font-weight: var(--weight-medium);
+  background: var(--row-active);
 }
 
-#zoom-level-button { font-variant-numeric: tabular-nums; }
+/* Wide enough for the largest zoom, so its digits never move the buttons beside it. */
+#view-controls #zoom-level-button {
+  width: 52px;
+  padding-inline: 0;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
 
 #canvas-container {
   position: relative;
@@ -423,6 +459,81 @@ html, body {
 }
 
 #empty-state p { margin: 0; font-size: var(--text-body); }
+
+/* Over the canvas rather than above it, so appearing never shifts what is being edited. */
+#connection-banner,
+#notice-bar {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100% - 32px));
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-floating);
+  color: var(--ink);
+  font-size: var(--text-body);
+  overflow-wrap: anywhere;
+  z-index: 20;
+}
+
+#connection-banner {
+  top: 12px;
+  padding: 6px 12px;
+  border-color: var(--danger);
+  pointer-events: none;
+}
+
+#notice-bar {
+  bottom: 20px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+}
+
+.notice-action {
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+
+.notice-action:hover { text-decoration: underline; }
+
+/* Says how to begin while the graph on screen is empty. It never takes a press meant for the canvas.
+   Held back a moment, so diving into an empty subgraph lands before it appears. */
+#empty-graph-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 24px;
+  color: var(--muted);
+  font-size: var(--text-body);
+  text-align: center;
+  pointer-events: none;
+  animation: appear 200ms 600ms both;
+}
+
+#empty-graph-hint p { margin: 0; }
+#empty-graph-hint p:first-child { font-size: var(--text-title); }
+
+@keyframes appear { from { opacity: 0; } }
+
+kbd {
+  padding: 0 5px;
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  font-family: inherit;
+}
 
 .hidden { display: none !important; }
 
@@ -500,7 +611,7 @@ html, body {
 #region-name-error {
   display: none;
   max-width: 240px;
-  background: var(--panel-bg);
+  background: var(--panel);
   border: 1px solid var(--danger);
   border-radius: 4px;
   color: var(--danger);
@@ -510,13 +621,77 @@ html, body {
 
 #region-name-editor.rejected #region-name-error { display: block; }
 
-#node-editor { width: 264px; display: flex; flex-direction: column; gap: 8px; }
+/* The one editor for whatever is selected: docked to a side of the canvas, over it rather than beside
+   it, so opening and closing it never moves the canvas. The side is stamped on the container
+   (inspector.ts), which is how what else floats there keeps clear of it. */
+#inspector {
+  position: absolute;
+  z-index: 13;
+  top: var(--canvas-chrome-margin);
+  right: var(--canvas-chrome-margin);
+  display: flex;
+  flex-direction: column;
+  width: var(--inspector-width);
+  max-height: calc(100% - 2 * var(--canvas-chrome-margin));
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-floating);
+}
 
-#node-editor input[type="text"],
-#node-editor input:not([type]),
-#node-editor textarea,
-#edge-editor input,
-#edge-editor select,
+[data-inspector="left"] #inspector {
+  right: auto;
+  left: var(--canvas-chrome-margin);
+  max-height: calc(100% - var(--canvas-chrome-margin) - var(--graph-button-clearance));
+}
+
+#inspector-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 8px 8px 12px;
+  border-bottom: 1px solid var(--panel-border);
+}
+
+#inspector-title {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+}
+
+.close-button { flex-shrink: 0; padding: 2px 8px; }
+
+.inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 12px 12px 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  /* Opening Behaviour must not narrow, and so rewrap, everything above it. */
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+/* Kept in reach however far the fields above are scrolled. */
+.inspector-section > .editor-actions {
+  position: sticky;
+  bottom: 0;
+  flex-shrink: 0;
+  padding: 8px 0 12px;
+  background: var(--panel);
+}
+
+.field { display: flex; flex-direction: column; gap: 4px; }
+
+/* How the .flow file spells what a plain label names. */
+.format-term { font-family: ui-monospace, Consolas, monospace; font-size: 0.625rem; opacity: 0.75; }
+
+#inspector input:not([type="checkbox"]),
+#inspector textarea,
+#inspector select,
 #graph-panel input:not([type]),
 #graph-panel textarea,
 #preferences-options select {
@@ -532,10 +707,9 @@ html, body {
   resize: vertical;
 }
 
-#node-editor input:focus,
-#node-editor textarea:focus,
-#edge-editor input:focus,
-#edge-editor select:focus,
+#inspector input:focus,
+#inspector textarea:focus,
+#inspector select:focus,
 #graph-panel input:focus,
 #graph-panel textarea:focus,
 #preferences-options select:focus {
@@ -545,7 +719,7 @@ html, body {
 /* The native control's arrow is drawn by the platform and ignores the theme, so it is
    replaced: two gradient wedges make a chevron out of the theme's own tokens, which is why
    the background colour has to be set separately from the background images. */
-#edge-editor select,
+#inspector select,
 #preferences-options select {
   appearance: none;
   padding-right: 26px;
@@ -559,29 +733,23 @@ html, body {
   cursor: pointer;
 }
 
-#edge-editor select:hover,
+#inspector select:hover,
 #preferences-options select:hover { border-color: var(--muted); }
 
-#ne-title { font-size: var(--text-title); }
+#inspector #ne-title,
+#inspector #re-name { font-size: var(--text-title); }
 
-#ne-advanced summary {
+#ne-behaviour summary {
   cursor: pointer;
   color: var(--muted);
   font-size: var(--text-body);
   user-select: none;
 }
 
-#ne-advanced[open] summary { margin-bottom: 6px; }
-
-#ne-advanced label,
-#graph-panel label {
-  display: block;
-  font-size: var(--text-caption);
-  color: var(--muted);
-  margin-bottom: 6px;
-}
+#ne-behaviour .field { margin-top: 10px; }
 
 .check-row { display: flex; align-items: center; gap: 6px; }
+.field .check-row { color: var(--muted); font-size: var(--text-body); }
 .check-row input { accent-color: var(--accent); }
 
 .editor-actions { display: flex; align-items: center; gap: 6px; }
@@ -602,8 +770,6 @@ html, body {
 .quiet-button:hover { color: var(--accent); border-color: var(--accent); }
 .danger-button:hover { color: var(--danger); border-color: var(--danger); }
 
-#edge-editor { width: 248px; display: flex; flex-direction: column; gap: 8px; }
-
 #ee-data { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 #ee-data-rows { display: flex; flex-direction: column; gap: 4px; width: 100%; }
 
@@ -611,14 +777,6 @@ html, body {
 
 /* Canvas-layer choices: shape and text size buttons, edge and region colour swatches, line styles,
    arrowheads and region fill patterns. */
-#ne-shape-field,
-#ne-text-size-field,
-#ee-color-field,
-#ee-line-field,
-#ee-heads-field,
-#re-color-field,
-#re-background-field { display: flex; flex-direction: column; gap: 4px; }
-#ee-heads-field .choice-row + .choice-row,
 #re-background-field .choice-row + .choice-row { margin-top: 2px; }
 .choice svg .filled { fill: currentColor; }
 .choice svg text { fill: currentColor; stroke: none; font-family: inherit; font-weight: 600; }
@@ -645,52 +803,47 @@ html, body {
   border-radius: 50%;
   background: var(--swatch-color, var(--canvas-edge));
 }
+/* The default is told by its form, a dot in a ring: its colour may be a slot's too in some theme. */
+.swatch-default { --swatch-default-color: var(--swatch-color, var(--canvas-edge)); }
+.swatch-default::after {
+  background: radial-gradient(circle closest-side, var(--swatch-default-color) 0 36%, transparent 44% 64%, var(--swatch-default-color) 72%);
+}
 .swatch.chosen { background: transparent; border-width: 2px; }
 
-/* The draw tool's pen: its colour and width, shown while drawing or while strokes are selected. */
-#draw-style { position: relative; display: flex; gap: 8px; align-items: center; }
-#draw-style[hidden] { display: none; }
-/* An arrow has a line and two heads to choose as well, too many rows for the bar: they hang in a
-   strip of their own just under it, only while an arrow is being drawn or is selected. */
-#draw-arrow-style {
+/* The draw tool's pen: its colour, width and an arrow's line and heads, shown while drawing or while
+   drawings are selected. A strip of its own over the top of the canvas, so choosing a tool or a
+   drawing moves neither the tool buttons nor the canvas. */
+#draw-style {
   position: absolute;
-  top: calc(100% + 14px);
-  right: 0;
-  z-index: 5;
+  z-index: 12;
+  top: var(--canvas-chrome-margin);
+  right: var(--canvas-chrome-margin);
+  left: var(--canvas-chrome-margin);
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  width: fit-content;
+  margin-inline: auto;
   padding: 6px 8px;
   background: var(--panel);
   border: 1px solid var(--panel-border);
   border-radius: 8px;
+  box-shadow: var(--shadow-floating);
 }
-#draw-arrow-style[hidden] { display: none; }
-#draw-arrow-style .choice-row { flex-wrap: nowrap; }
-#draw-style .swatch-default::after { background: var(--canvas-ink); }
+[data-inspector="right"] #draw-style { right: calc(var(--inspector-width) + 2 * var(--canvas-chrome-margin)); }
+[data-inspector="left"] #draw-style { left: calc(var(--inspector-width) + 2 * var(--canvas-chrome-margin)); }
+#draw-arrow-style { display: contents; }
 
 /* A region's default colour is the theme's; its default background follows the region's colour,
    so that swatch is a hollow ring rather than a colour of its own. */
-#re-color .swatch-default::after { background: var(--canvas-region-stroke); }
+#re-color .swatch-default { --swatch-color: var(--canvas-region-stroke); }
 #re-fill-color .swatch-default::after { background: transparent; border: 1.5px dashed var(--muted); box-sizing: border-box; }
 
 /* Read-only lines in an editor: what the file already says, and why an edit was refused. */
 .field-note { font-size: var(--text-caption); color: var(--muted); margin: 0; }
 .field-error { font-size: var(--text-caption); color: var(--danger); margin: 0; }
 
-#region-editor { width: 264px; display: flex; flex-direction: column; gap: 8px; }
-#region-editor textarea {
-  width: 100%;
-  background: var(--field-bg);
-  border: 1px solid var(--panel-border);
-  border-radius: 6px;
-  color: var(--text);
-  font-family: inherit;
-  font-size: var(--text-body);
-  padding: 6px 8px;
-  resize: vertical;
-}
-
-#re-name { color: var(--canvas-region-stroke); font-size: var(--text-body); margin: 0; }
 #re-members { display: flex; flex-direction: column; gap: 4px; }
 
 #re-member-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -699,7 +852,7 @@ html, body {
 #re-member-list button {
   background: transparent;
   border: none;
-  color: var(--text);
+  color: var(--ink);
   cursor: pointer;
   font-family: inherit;
   font-size: var(--text-body);
@@ -710,7 +863,7 @@ html, body {
 #re-member-list .missing { color: var(--danger); cursor: default; }
 
 .data-row { display: flex; align-items: center; gap: 4px; }
-.data-row input { flex: 1 1 0; min-width: 0; }
+#inspector .data-row input { flex: 1 1 0; width: auto; min-width: 0; }
 
 .row-remove,
 .row-edit {
@@ -769,8 +922,7 @@ html, body {
 }
 .reference-display a:hover { color: var(--ink); }
 
-#node-editor .reference-row .reference-editor,
-#region-editor .reference-row .reference-editor,
+#inspector .reference-row .reference-editor,
 #graph-panel .reference-row .reference-editor {
   width: auto;
 }
@@ -783,7 +935,25 @@ html, body {
 #graph-panel {
   left: 14px;
   bottom: 14px;
+  display: flex;
+  flex-direction: column;
   width: 250px;
+  max-height: calc(100% - 28px);
+}
+
+/* Collapsed, it is a button the inspector stops short of; opened out, it stands beside it. */
+[data-inspector="left"] #graph-panel:not(.collapsed) {
+  left: calc(var(--inspector-width) + 2 * var(--canvas-chrome-margin));
+}
+
+#gp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding-top: 6px;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 #graph-panel.collapsed #gp-body { display: none; }
@@ -803,36 +973,16 @@ html, body {
 
 #gp-toggle:hover { color: var(--ink); }
 
-#help-overlay {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  background: var(--panel);
-  border: 1px solid var(--panel-border);
-  border-radius: 12px;
-  padding: 18px 24px;
-  box-shadow: var(--shadow-modal);
-  z-index: 20;
-}
-
-#help-close {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  padding: 2px 8px;
-}
-
-#help-overlay h2 {
-  margin: 0 0 10px;
-  font-size: var(--text-heading);
+#help-panel table { border-collapse: collapse; font-size: var(--text-body); }
+#help-panel th {
+  padding: 14px 8px 4px;
   font-weight: var(--weight-semibold);
+  text-align: left;
 }
-
-#help-overlay table { border-collapse: collapse; font-size: var(--text-body); }
-#help-overlay td { padding: 3px 8px; }
-#help-overlay td:first-child { color: var(--accent); white-space: nowrap; }
-#help-overlay td:last-child { color: var(--muted); }
+#help-panel tr:first-child th { padding-top: 0; }
+#help-panel td { padding: 3px 8px; vertical-align: top; }
+#help-panel td:first-child { color: var(--accent); }
+#help-panel td:last-child { color: var(--muted); }
 
 .modal {
   position: fixed;
@@ -853,7 +1003,20 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* Never larger than the window: a dialog's `.modal-body` scrolls, its heading and buttons stay in
+     reach. A dialog without one scrolls whole. */
+  max-width: calc(100vw - 2 * var(--dialog-margin));
+  max-height: calc(100vh - 2 * var(--dialog-margin));
+  max-height: calc(100dvh - 2 * var(--dialog-margin));
+  overflow-y: auto;
 }
+
+/* Focused when it opens, for the keyboard to start from; the outline is for controls. */
+.modal-panel:focus { outline: none; }
+
+.modal-body { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+
+.modal-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 
 .modal-panel h2 {
   margin: 0;
@@ -862,6 +1025,7 @@ html, body {
 }
 
 #preferences-panel { min-width: 280px; }
+#help-panel { width: 640px; }
 
 #preferences-options {
   display: flex;
@@ -945,11 +1109,16 @@ html, body {
 #screenshot-width:focus { border-color: var(--accent); }
 #screenshot-dimensions { margin-left: auto; }
 #screenshot-error { margin: 0; font-size: var(--text-body); color: var(--danger); }
+#screenshot-status { font-size: var(--text-body); color: var(--muted); }
+#screenshot-copy:disabled,
 #screenshot-download:disabled { color: var(--disabled); border-color: var(--disabled); cursor: default; }
 
 .context-menu {
   position: fixed;
   min-width: 168px;
+  max-width: calc(100vw - 2 * var(--dialog-margin));
+  max-height: calc(100vh - 2 * var(--dialog-margin));
+  overflow-y: auto;
   background: var(--panel);
   border: 1px solid var(--panel-border);
   border-radius: 10px;
@@ -975,6 +1144,7 @@ html, body {
 .context-menu-item:hover { background: var(--row-hover); color: var(--ink); }
 .context-menu-item.danger:hover { background: var(--row-hover); color: var(--danger); }
 .context-menu-item.disabled { color: var(--disabled); cursor: default; pointer-events: none; }
+.context-menu-item.explains { color: var(--ink); font-weight: var(--weight-semibold); cursor: default; pointer-events: none; }
 
 .context-menu-separator {
   height: 1px;

@@ -2,7 +2,10 @@
 // it. The page's keyboard handler (main.ts) and the random test sessions both go through this
 // list, so a shortcut added here is one the sessions press too. What each command does lives in
 // the editor core (`runCommand`); shortcuts that only touch the page — the sidebar, the tool
-// keys, the help overlay — stay in main.ts.
+// keys, the shortcuts — stay in main.ts.
+
+import { CANVAS_SNAP } from '../shared/rect-math.js';
+import type { Point } from './geometry.js';
 
 export const EDITOR_COMMANDS = [
   'undo',
@@ -20,8 +23,41 @@ export const EDITOR_COMMANDS = [
   'zoom-out',
   'escape',
   'arrange',
+  'nudge-left',
+  'nudge-right',
+  'nudge-up',
+  'nudge-down',
+  'nudge-far-left',
+  'nudge-far-right',
+  'nudge-far-up',
+  'nudge-far-down',
 ] as const;
 export type EditorCommand = (typeof EDITOR_COMMANDS)[number];
+
+// An arrow key moves the selection one step of the grid nodes land on; with Shift, a longer one.
+const NUDGE_STEP = CANVAS_SNAP;
+const FAR_NUDGE_STEP = 5 * CANVAS_SNAP;
+
+export type NudgeCommand = Extract<EditorCommand, `nudge-${string}`>;
+
+export const NUDGES: Readonly<Record<NudgeCommand, Point>> = {
+  'nudge-left': { x: -NUDGE_STEP, y: 0 },
+  'nudge-right': { x: NUDGE_STEP, y: 0 },
+  'nudge-up': { x: 0, y: -NUDGE_STEP },
+  'nudge-down': { x: 0, y: NUDGE_STEP },
+  'nudge-far-left': { x: -FAR_NUDGE_STEP, y: 0 },
+  'nudge-far-right': { x: FAR_NUDGE_STEP, y: 0 },
+  'nudge-far-up': { x: 0, y: -FAR_NUDGE_STEP },
+  'nudge-far-down': { x: 0, y: FAR_NUDGE_STEP },
+};
+
+export function isNudgeCommand(command: EditorCommand): command is NudgeCommand {
+  return command in NUDGES;
+}
+
+// The commands whose keys belong to a control that has focus — a list, a slider, a button in a
+// row of them — which uses the arrow keys for itself.
+export const COMMANDS_LEFT_TO_CONTROLS: ReadonlySet<EditorCommand> = new Set(EDITOR_COMMANDS.filter(isNudgeCommand));
 
 // The commands a floating editor lets through to the canvas while focus sits on one of its
 // controls rather than in a text field — a shape button just clicked, say. The edit that button
@@ -38,7 +74,14 @@ interface KeyBinding {
   key: string;
   ctrl?: boolean;
   shift?: boolean;
+  alt?: boolean;
   command: EditorCommand;
+}
+
+// Alt+Left is the browser's own way back, and Ctrl with an arrow the system's, so a nudge is an
+// arrow key alone or with Shift.
+function nudgeBinding(key: string, shift: boolean, command: EditorCommand): KeyBinding {
+  return { key, ctrl: false, alt: false, shift, command };
 }
 
 const KEY_BINDINGS: readonly KeyBinding[] = [
@@ -60,6 +103,14 @@ const KEY_BINDINGS: readonly KeyBinding[] = [
   { key: '-', ctrl: true, command: 'zoom-out' },
   { key: 'escape', command: 'escape' },
   { key: 'l', ctrl: true, shift: true, command: 'arrange' },
+  nudgeBinding('arrowleft', false, 'nudge-left'),
+  nudgeBinding('arrowright', false, 'nudge-right'),
+  nudgeBinding('arrowup', false, 'nudge-up'),
+  nudgeBinding('arrowdown', false, 'nudge-down'),
+  nudgeBinding('arrowleft', true, 'nudge-far-left'),
+  nudgeBinding('arrowright', true, 'nudge-far-right'),
+  nudgeBinding('arrowup', true, 'nudge-far-up'),
+  nudgeBinding('arrowdown', true, 'nudge-far-down'),
 ];
 
 export interface KeyPress {
@@ -67,6 +118,7 @@ export interface KeyPress {
   ctrlKey: boolean;
   metaKey: boolean;
   shiftKey: boolean;
+  altKey?: boolean;
 }
 
 // Command on macOS is Ctrl everywhere else.
@@ -75,6 +127,7 @@ export function commandForKey(press: KeyPress): EditorCommand | null {
   const ctrl = press.ctrlKey || press.metaKey;
   const binding = KEY_BINDINGS.find((candidate) => candidate.key === key
     && (candidate.ctrl === undefined || candidate.ctrl === ctrl)
+    && (candidate.alt === undefined || candidate.alt === (press.altKey ?? false))
     && (candidate.shift === undefined || candidate.shift === press.shiftKey));
   return binding?.command ?? null;
 }

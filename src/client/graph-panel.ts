@@ -23,6 +23,7 @@ import * as FlowDoc from './flow-doc.js';
 import { createReferenceRows } from './reference-rows.js';
 import type { LinkContext } from './reference-link.js';
 import type { OpenFlow } from './open-flow.js';
+import { revertOneLineFieldsOnEscape } from './text-field-keys.js';
 
 // Each text-shaped preamble field is the same round trip — read the field out of the document
 // to show it, write the box's text back on edit — differing only in the preamble key and how
@@ -88,7 +89,7 @@ export function createGraphPanel(options: GraphPanelOptions): GraphPanel {
       key: 'on_error',
       commitOn: 'change',
       display: (doc) => getPreambleField(doc, 'on_error') ?? '',
-      store: (text) => text.trim() || null,
+      store: FlowDoc.errorHandlerValueOf,
     },
   ];
 
@@ -161,8 +162,11 @@ export function createGraphPanel(options: GraphPanelOptions): GraphPanel {
   }
 
   elements.toggle.addEventListener('click', () => {
-    elements.panel.classList.toggle('collapsed');
+    const collapsed = elements.panel.classList.toggle('collapsed');
+    elements.toggle.setAttribute('aria-expanded', String(!collapsed));
   });
+
+  revertOneLineFieldsOnEscape(elements.panel);
 
   elements.name.addEventListener('change', () => {
     const flow = options.openFlow();

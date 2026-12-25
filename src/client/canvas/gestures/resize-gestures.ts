@@ -17,7 +17,8 @@ import {
   rollbackRegionResize,
   type RegionResizeSnapshot,
 } from '../region-gestures.js';
-import { axesOf, type ResizeHandle } from '../resize-handles.js';
+import { axesOf, type AxisSide, type ResizeHandle } from '../resize-handles.js';
+import type { SpaceWarp } from '../space-warp.js';
 import { resizedDrawingTransform } from '../stroke-gesture.js';
 import type { ViewDrawingSurface } from '../view-drawing-surface.js';
 import { clickPressed, hasBecomeDrag, type CanvasGesture, type DragStart, type GestureHost } from './gesture.js';
@@ -52,7 +53,7 @@ export class NodeResizeGesture implements CanvasGesture {
 
   finish(_world: Point, clickCount: number): void {
     if (this.drag.moved) this.host.actions.moveCommitted([this.node]);
-    else clickPressed(this.host, selectedNode(this.node), clickCount);
+    else clickPressed(this.host, selectedNode(this.node), { clickCount, additive: false });
   }
 
   abandon(): void {
@@ -84,6 +85,7 @@ export class NodeResizeGesture implements CanvasGesture {
 export class RegionResizeGesture implements CanvasGesture {
   private readonly snapshot: RegionResizeSnapshot & DragStart;
   private readonly regionRectsAtStart: Map<ContextBlock, Rect>;
+  private readonly warp: SpaceWarp | null;
 
   constructor(private readonly host: GestureHost, context: ModelContext, handle: ResizeHandle, world: Point, screen: Point) {
     // Copied: the frame of a region with no members is its `pos` object itself, which the resize
@@ -101,11 +103,15 @@ export class RegionResizeGesture implements CanvasGesture {
       moved: false,
     };
     this.regionRectsAtStart = frozenRegionRects(host.model);
+    this.warp = host.model.display?.warp ?? null;
   }
 
   extend(world: Point, screen: Point): void {
     if (!hasBecomeDrag(this.snapshot, screen)) return;
-    applyRegionResize(this.snapshot, world, snapToCanvasGrid);
+    applyRegionResize(this.snapshot, this.layoutPointerAt(world), snapToCanvasGrid);
+    // Painted where the warp shows the rectangle now written, so it neither jumps when the drag
+    // lands nor parts from the pointer on the way.
+    if (this.warp) this.snapshot.displayRect = this.warp.areaToDisplay(this.snapshot.context.block.pos!);
     this.host.requestRender();
     this.host.actions.viewChanged?.();
   }
@@ -113,7 +119,7 @@ export class RegionResizeGesture implements CanvasGesture {
   finish(_world: Point, clickCount: number): void {
     const { context } = this.snapshot;
     if (!this.snapshot.moved) {
-      clickPressed(this.host, selectedRegion(context), clickCount);
+      clickPressed(this.host, selectedRegion(context), { clickCount, additive: false });
       return;
     }
     // Measured against the rectangle the user dragged rather than the drawn union, so shrinking
@@ -126,6 +132,19 @@ export class RegionResizeGesture implements CanvasGesture {
     rollbackRegionResize(this.snapshot);
   }
 
+  // While a subgraph is unfolded the dragged sides cross a stretched picture: the point given back
+  // is as far from the press as those sides have to travel in the file to stay under the pointer.
+  private layoutPointerAt(world: Point): Point {
+    const { warp } = this;
+    if (!warp) return world;
+    const { handle, startRect, displayStartRect, startWorld } = this.snapshot;
+    const axes = axesOf(handle);
+    const resting = draggedCornerOf(startRect, axes);
+    const shown = draggedCornerOf(displayStartRect, axes);
+    const reached = warp.toLayout({ x: shown.x + world.x - startWorld.x, y: shown.y + world.y - startWorld.y });
+    return { x: startWorld.x + reached.x - resting.x, y: startWorld.y + reached.y - resting.y };
+  }
+
   regionRects(): ReadonlyMap<ContextBlock, Rect> {
     return regionRectsWithDrawnResize(this.snapshot, this.regionRectsAtStart);
   }
@@ -133,6 +152,11 @@ export class RegionResizeGesture implements CanvasGesture {
   regionBeingResized(): RegionResizeSnapshot {
     return this.snapshot;
   }
+}
+
+// The corner where the sides a handle drags meet; along an axis it leaves alone, either will do.
+function draggedCornerOf(rect: Rect, axes: { x: AxisSide; y: AxisSide }): Point {
+  return { x: axes.x === 1 ? rect.x + rect.w : rect.x, y: axes.y === 1 ? rect.y + rect.h : rect.y };
 }
 
 // What a drawing's handles resize: a lone drawing, or exactly one whole group.

@@ -144,7 +144,10 @@ describe('pasting out of an unfolded frame', () => {
 
     const doc = docOnDisk(editor);
     const pasted = nodesIn(doc.items).find((node) => node.name === 'Inner')!;
-    expect(pasted.pos).toMatchObject(EMPTY_SPOT);
+    // On screen: the unfolded frame carries what is around it aside, and a paste allows for that.
+    const shown = editor.core.view.rect(editor.core.findNode(pasted.id!)!);
+    expect(shown.x).toBeCloseTo(EMPTY_SPOT.x, 0);
+    expect(shown.y).toBeCloseTo(EMPTY_SPOT.y, 0);
     expect(pasted.edges).toEqual([]);
     expect(nodesIn(scopeItems(doc, 'Delta')).map((node) => node.name)).toEqual(['Inner', 'Second']);
   });

@@ -12,45 +12,80 @@ import {
   parseExpandLink,
   resolveLinkPath,
   setProp,
+  type ExpandLink,
   type FlowDocument,
   type Reference,
 } from '../shared/flow-format.js';
 import type { WorkspaceManifest } from '../shared/manifest.js';
 import { parseReferenceTarget } from '../shared/reference-target.js';
 import { allNodes, allContextBlocks } from './flow-doc.js';
-import { folderOf, normalizeFlowPath, relativizePath } from './flow-paths.js';
+import {
+  folderOf,
+  namesAFolder,
+  newFlowPathProblem,
+  normalizeFlowPath,
+  relativizePath,
+  withExistingFolderSpelling,
+} from './flow-paths.js';
 
-// The path a same-folder rename resolves to: the normalized requested name rejoined to the
-// source file's folder, so renaming "auth/login.flow" to "signin" moves to "auth/signin.flow"
-// rather than the workspace root. Returns '' for a blank request, matching normalizeFlowPath.
-export function renameTargetPath(from: string, requested: string): string {
+// The path a rename resolves to. A bare name stays in the file's folder, so renaming
+// "auth/login.flow" to "signin" gives "auth/signin.flow". A path moves the file there, counted from
+// the top of the workspace, which "/signin" names on its own. Returns '' for a blank request,
+// matching normalizeFlowPath.
+export function renameTargetPath(from: string, requested: string, files: string[] = []): string {
   const name = normalizeFlowPath(requested);
-  if (!name || name.includes('/')) return name;
+  if (!name) return '';
+  if (namesAFolder(requested)) return withExistingFolderSpelling(files, name);
   const folder = folderOf(from);
   return folder ? `${folder}/${name}` : name;
+}
+
+// What a rename has to be asked for to put a file in `folder` ('' for the top of the workspace).
+export function moveRequestFor(path: string, folder: string): string {
+  return `${folder}/${path.split('/').pop()!}`.replace(/^\/*/, '/');
 }
 
 // Returns why the rename cannot happen, or null when the editor should close: a valid rename
 // and an unchanged no-op both close the editor; only an error keeps it open.
 export function validateFlowRename(files: string[], from: string, requested: string): string | null {
-  const name = normalizeFlowPath(requested);
-  if (!name) return null;
-  const to = renameTargetPath(from, requested);
-  if (to === from) return null;
-  if (name.includes('/')) return 'Rename keeps the file in its current folder — pick a file name, not a path.';
-  if (name.startsWith('.')) return 'File names starting with “.” are hidden from the workspace.';
+  const to = renameTargetPath(from, requested, files);
+  if (!to || to === from) return null;
   // The source file itself is the one case-insensitive match a rename may take over — a
   // case-only rename. Any other match is a real collision.
-  const collision = files.find((file) => file.toLowerCase() === to.toLowerCase() && file !== from);
-  if (collision) return `${collision} already exists — pick another name.`;
-  return null;
+  return newFlowPathProblem(files.filter((file) => file !== from), to);
+}
+
+// The flows that link to `target`, as an `expand` or in a `references:` row, `target` itself aside.
+export function pathsLinkingTo(
+  documents: Iterable<{ doc: FlowDocument; path: string }>,
+  target: string,
+  workspacePrefix = '',
+): string[] {
+  const linking: string[] = [];
+  for (const { doc, path } of documents) {
+    if (path !== target && linksTo(doc, path, target, workspacePrefix)) linking.push(path);
+  }
+  return linking.sort();
+}
+
+function linksTo(doc: FlowDocument, containingPath: string, target: string, workspacePrefix: string): boolean {
+  const prefixedTarget = joinReferencePrefix(workspacePrefix, target);
+  const refersToTarget = (reference: Reference): boolean =>
+    renamedReferenceTarget(reference.target, prefixedTarget, prefixedTarget, target, target) != null;
+  const expandsTarget = (link: ExpandLink | null): boolean =>
+    link != null && pathsEqual(resolveLinkPath(containingPath, link.path), target);
+  return allNodes(doc).some((node) => expandsTarget(parseExpandLink(getProp(node, 'expand'))) || node.references.some(refersToTarget))
+    || (doc.preamble?.references.some(refersToTarget) ?? false)
+    || allContextBlocks(doc).some((block) => block.references.some(refersToTarget));
 }
 
 // Rewrites every reference to `from` so it spells `to`: `expand: [Label](path)` links become
 // the relative path from the containing file's folder, and references rows get the new
 // project-root-relative path (prefixed with `workspacePrefix`, e.g. ".grafd", when the
 // workspace sits under the project root) with their `:line` / `:start-end` suffix and label
-// preserved. Returns whether anything changed.
+// preserved. In the moved file itself — `containingPath` is where it is now — every link is
+// relative to a folder it may have left, so each is respelled to reach what it reached before.
+// Returns whether anything changed.
 export function rewriteFileReferences(
   doc: FlowDocument,
   containingPath: string,
@@ -67,11 +102,18 @@ export function rewriteFileReferences(
     reference.target = rewritten;
     changed = true;
   };
+  const linksWrittenAt = containingPath === to ? from : containingPath;
+  const leftItsFolder = folderOf(linksWrittenAt) !== folderOf(containingPath);
   for (const node of allNodes(doc)) {
     const link = parseExpandLink(getProp(node, 'expand'));
-    if (link && pathsEqual(resolveLinkPath(containingPath, link.path), from)) {
-      setProp(node, 'expand', `[${link.label}](${relativizePath(folderOf(containingPath), to)})`);
-      changed = true;
+    const linked = link ? resolveLinkPath(linksWrittenAt, link.path) : null;
+    const reachesRenamed = linked != null && pathsEqual(linked, from);
+    if (link && linked && (reachesRenamed || leftItsFolder)) {
+      const spelled = relativizePath(folderOf(containingPath), reachesRenamed ? to : linked);
+      if (spelled !== link.path) {
+        setProp(node, 'expand', `[${link.label}](${spelled})`);
+        changed = true;
+      }
     }
     node.references.forEach(rewriteReference);
   }

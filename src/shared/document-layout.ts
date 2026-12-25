@@ -8,8 +8,8 @@ import { arrangeScope, arrangeSelected, placeNodes, type Arrangement, type Layou
 import { polishPlacement } from './layout-polish.js';
 import type { LayoutDirection } from './layered-layout.js';
 import { bendThroughPoint, edgeStyleOf, setEdgeStyle, type EdgeBend } from './canvas-edge-style.js';
-import type { PinnedEnds } from './edge-sketch.js';
-import { documentIdentities, nodeShapeOf, type CanvasLayer, type NodeShape } from './canvas-layer.js';
+import { UNPINNED_ENDS, type PinnedEnds } from './edge-sketch.js';
+import { documentIdentities, nodeShapeOf, nodeTextSizeOf, type CanvasLayer, type NodeShape, type NodeTextSize } from './canvas-layer.js';
 import {
   getProp,
   newUuid,
@@ -44,6 +44,10 @@ export interface ArrangeOutcome {
   moved: boolean;
   // The bends the arrangement settles, to be written to the graph's canvas layer.
   bends: PlannedBend[];
+  // The edges with an end on a node that moved. An angle an end was pinned to was picked for where
+  // the nodes stood, so the canvas layer lets go of both; an edge between nodes left where they were
+  // keeps its pins.
+  unpinned: DocumentEdge[];
 }
 
 // What a scope's canvas layer says about how it is drawn, for the steps that read the layer: the
@@ -52,8 +56,9 @@ export interface ArrangeOutcome {
 // reads the layer.
 export interface LayerReading {
   shapeOf?(node: FlowNode): NodeShape;
+  textSizeOf?(node: FlowNode): NodeTextSize;
   bendOf?(edge: DocumentEdge): EdgeBend | null;
-  // The angles the edge's ends are pinned to; arranging leaves them where they are.
+  // The angles the edge's ends are pinned to.
   pinnedEndsOf?(edge: DocumentEdge): PinnedEnds;
 }
 
@@ -63,6 +68,7 @@ export function layerReadingOf(doc: FlowDocument, layer: CanvasLayer | null): Re
   const identities = documentIdentities(doc);
   return {
     shapeOf: (node) => nodeShapeOf(layer, node.id),
+    textSizeOf: (node) => nodeTextSizeOf(layer, node.id),
     bendOf: ({ node, spec }) => edgeStyleOf(layer, identities.edgeKeys.get(spec ?? node) ?? null, spec ? 'flow' : 'error').bend,
     pinnedEndsOf: ({ node, spec }) => {
       const { startAngle, endAngle } = edgeStyleOf(layer, identities.edgeKeys.get(spec ?? node) ?? null, spec ? 'flow' : 'error');
@@ -78,7 +84,7 @@ export function layoutScopeOfItems(items: FlowItem[]): LayoutScope {
 // `edges` names, for each of the scope's edges, the document edge it was read from.
 export function layoutScopeWithEdgesOf(
   items: FlowItem[],
-  { shapeOf, bendOf }: LayerReading = {},
+  { shapeOf, textSizeOf, bendOf }: LayerReading = {},
 ): { scope: LayoutScope; edges: DocumentEdge[] } {
   const nodes = nodesOf(items);
   const edges = nodes.flatMap((node) => [
@@ -94,6 +100,7 @@ export function layoutScopeWithEdgesOf(
         description: readDescription(getProp(node, 'description')) || null,
         entrypoint: getProp(node, 'entrypoint') === 'true',
         shape: shapeOf?.(node),
+        textSize: textSizeOf?.(node),
       })),
       edges: edges.map((edge) => ({
         from: indexOf.get(edge.node)!,
@@ -168,14 +175,18 @@ export function arrangeGraphScope(
   const wholeScope = !chosenIndices || chosenIndices.size === nodes.length;
   const arrangement = wholeScope ? arrangeScope(scope, direction) : arrangeSelected(scope, chosenIndices);
 
-  let moved = false;
+  const movedNames = new Set<string>();
   nodes.forEach((node, index) => {
     if (node.pos && sameRect(node.pos, arrangement.rects[index])) return;
     node.pos = arrangement.rects[index];
-    moved = true;
+    movedNames.add(node.name);
   });
-  if (wholeScope) moved = releaseReservedAreas(items, nodes) || moved;
-  return { moved, bends: plannedBends(scope, edges, arrangement) };
+  const areasReleased = wholeScope && releaseReservedAreas(items, nodes);
+  return {
+    moved: movedNames.size > 0 || areasReleased,
+    bends: plannedBends(scope, edges, arrangement),
+    unpinned: edges.filter((edge, index) => movedNames.has(edge.node.name) || movedNames.has(scope.edges[index].target)),
+  };
 }
 
 function plannedBends(scope: LayoutScope, edges: DocumentEdge[], arrangement: Arrangement): PlannedBend[] {
@@ -196,11 +207,15 @@ function worthwhileBend(bend: EdgeBend | null, from: { x: number; y: number }, t
   return Math.abs(bend.across) * chordLength < MIN_BEND_DEVIATION ? null : bend;
 }
 
-// Arranges every graph scope of a document. The bends it settles are for the document's canvas
-// layer, through `setPlannedBends`.
+// Arranges every graph scope of a document. The bends it settles and the pins it releases are for
+// the document's canvas layer, through `setPlannedBends` and `releasePinnedEnds`.
 export function arrangeDocument(doc: FlowDocument, reading?: LayerReading, direction?: LayoutDirection): ArrangeOutcome {
   const outcomes = graphScopesOf(doc).map((items) => arrangeGraphScope(items, undefined, reading, direction));
-  return { moved: outcomes.some((outcome) => outcome.moved), bends: outcomes.flatMap((outcome) => outcome.bends) };
+  return {
+    moved: outcomes.some((outcome) => outcome.moved),
+    bends: outcomes.flatMap((outcome) => outcome.bends),
+    unpinned: outcomes.flatMap((outcome) => outcome.unpinned),
+  };
 }
 
 // Files each planned bend in the layer where the editor files it. An edge is keyed by the ids at
@@ -211,6 +226,15 @@ export function setPlannedBends(layer: CanvasLayer, doc: FlowDocument, bends: re
   for (const { node, spec, bend } of bends) {
     const key = identities.edgeKeys.get(spec ?? node);
     if (key) setEdgeStyle(layer, key, { bend }, spec ? 'flow' : 'error');
+  }
+}
+
+// Lets go of the angles the ends of `edges` are pinned to, filed as `setPlannedBends` files a bend.
+export function releasePinnedEnds(layer: CanvasLayer, doc: FlowDocument, edges: readonly DocumentEdge[]): void {
+  const identities = documentIdentities(doc);
+  for (const { node, spec } of edges) {
+    const key = identities.edgeKeys.get(spec ?? node);
+    if (key) setEdgeStyle(layer, key, UNPINNED_ENDS, spec ? 'flow' : 'error');
   }
 }
 

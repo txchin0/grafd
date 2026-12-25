@@ -22,7 +22,7 @@ export type ShapeOutline =
 export function shapeOutline(shape: NodeShape, rect: Rect): ShapeOutline {
   switch (shape) {
     case 'rounded':
-      return { kind: 'rect', rect, radius: Math.min(ROUNDED_CORNER_RADIUS, rect.w / 3, rect.h / 3) };
+      return { kind: 'rect', rect, radius: roundedCornerRadius(rect) };
     case 'ellipse':
       return { kind: 'ellipse', center: rectCenter(rect), width: rect.w, height: rect.h };
     case 'diamond':
@@ -34,6 +34,10 @@ export function shapeOutline(shape: NodeShape, rect: Rect): ShapeOutline {
     case 'rectangle':
       return { kind: 'rect', rect, radius: 0 };
   }
+}
+
+function roundedCornerRadius(rect: Rect): number {
+  return Math.min(ROUNDED_CORNER_RADIUS, rect.w / 3, rect.h / 3);
 }
 
 function polygonPoints(shape: 'diamond' | 'hexagon' | 'parallelogram', rect: Rect): Point[] {
@@ -59,6 +63,45 @@ function polygonPoints(shape: 'diamond' | 'hexagon' | 'parallelogram', rect: Rec
   return [{ x: x + slant, y }, { x: right, y }, { x: right - slant, y: bottom }, { x, y: bottom }];
 }
 
+// How far across the inside of the outline reaches at height `y`, or null where nothing is inside.
+// Under a cylinder's lid counts as inside; the lid itself does not, being drawn over the body.
+export function outlineSpanAt(shape: NodeShape, rect: Rect, y: number): { left: number; right: number } | null {
+  const { x, w, h } = rect;
+  const right = x + w;
+  const down = y - rect.y;
+  if (down < 0 || down > h) return null;
+  const fromMiddle = Math.abs(down - h / 2) / (h / 2);
+  const inset = (depth: number) => ({ left: x + depth, right: right - depth });
+  switch (shape) {
+    case 'rectangle':
+      return inset(0);
+    case 'rounded': {
+      const radius = roundedCornerRadius(rect);
+      return inset(radius * (1 - quarterCircleReach((radius - Math.min(down, h - down)) / radius)));
+    }
+    case 'ellipse':
+      return inset((w / 2) * (1 - quarterCircleReach(fromMiddle)));
+    case 'diamond':
+      return inset((w / 2) * fromMiddle);
+    case 'hexagon':
+      return inset(hexagonPointDepth(rect) * fromMiddle);
+    case 'parallelogram': {
+      const slant = parallelogramSlant(rect);
+      return { left: x + slant * (1 - down / h), right: right - slant * (down / h) };
+    }
+    case 'cylinder': {
+      const capHeight = cylinderCapHeight(rect);
+      if (down < capHeight) return null;
+      return inset((w / 2) * (1 - quarterCircleReach((down - (h - capHeight / 2)) / (capHeight / 2))));
+    }
+  }
+}
+
+// How far a quarter circle of radius 1 still reaches across at `along` of the way up it: 1 before
+// it begins, 0 at its tip.
+function quarterCircleReach(along: number): number {
+  return along <= 0 ? 1 : Math.sqrt(Math.max(0, 1 - along * along));
+}
 
 // Where a ray cast from `origin` (inside the shape) along `direction` leaves the outline. The
 // rounded rectangle and the cylinder are close enough to their rectangle that edges meeting the

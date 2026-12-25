@@ -329,14 +329,20 @@ describe('pinned ends', () => {
     return { model, geometry, rects: model.nodes.map((node) => node.pos!) };
   }
 
-  it('leave the node at the angle they are pinned to, and run straight from there', () => {
+  it('leave the node at the angle they are pinned to', () => {
     const { model, geometry } = layOutWith(PAIR, { [FIRST_KEY]: { startAngle: 180, endAngle: 0 } });
     const pinned = geometry.get(model.edges[0])!;
     expect(edgeStart(pinned).x).toBeCloseTo(100, 6);
     expect(edgeStart(pinned).y).toBeCloseTo(88, 6);
     expect(edgeEnd(pinned).x).toBeCloseTo(900, 6);
     expect(edgeEnd(pinned).y).toBeCloseTo(0, 6);
-    expect(distanceToEdgePath({ x: 500, y: 44 }, pinned.path)).toBeCloseTo(0, 6);
+  });
+
+  it('run straight between sides that face each other', () => {
+    const { model, geometry } = layOutWith(PAIR, { [FIRST_KEY]: { startAngle: 100, endAngle: 280 } });
+    const pinned = geometry.get(model.edges[0])!;
+    const [start, end] = [edgeStart(pinned), edgeEnd(pinned)];
+    expect(pinned.through).toEqual([start, { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 }, end]);
   });
 
   it('meet a diamond on its outline, not its rectangle', () => {
@@ -360,9 +366,9 @@ describe('pinned ends', () => {
   });
 
   it('aim a free end at the other end\'s pinned point', () => {
-    const { model, geometry } = layOutWith(PAIR, { [FIRST_KEY]: { endAngle: 180 } });
+    const { model, geometry } = layOutWith(PAIR, { [FIRST_KEY]: { endAngle: 285 } });
     const edge = geometry.get(model.edges[0])!;
-    const toward = unitVectorBetween(rectCenter({ x: 0, y: 0, w: 200, h: 88 }), { x: 900, y: 88 });
+    const toward = unitVectorBetween(rectCenter({ x: 0, y: 0, w: 200, h: 88 }), edgeEnd(edge));
     const leaving = unitVectorBetween({ x: 100, y: 44 }, edgeStart(edge));
     expect(leaving.x).toBeCloseTo(toward.x, 6);
     expect(leaving.y).toBeCloseTo(toward.y, 6);

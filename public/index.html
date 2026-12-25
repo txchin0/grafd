@@ -45,8 +45,8 @@
         <button id="workspace-menu-button" type="button" aria-haspopup="menu" title="Workspace actions">☰</button>
       </div>
       <footer id="sidebar-footer">
-        <button id="help-toggle" type="button">? Shortcuts</button>
-        <span id="connection-dot" title="Workspace connection"></span>
+        <button id="help-toggle" type="button" aria-haspopup="dialog">? Shortcuts</button>
+        <span id="connection-dot" role="img" title="Connecting…" aria-label="Connecting…"></span>
       </footer>
     </aside>
 
@@ -55,28 +55,19 @@
         <button id="sidebar-reveal" type="button" aria-controls="sidebar" title="Show sidebar (Ctrl+B)">☰</button>
         <nav id="breadcrumb"></nav>
         <div id="topbar-actions">
-          <div id="toolbar">
-            <button id="tool-select-button" type="button" title="Select tool (V / 1) — drag to multi-select">⬚ Select</button>
-            <button id="tool-node-button" type="button" title="Add-node tool (N / 2) — drag to create a node">▢ Node</button>
-            <button id="tool-context-button" type="button" title="Region tool (C / 3) — drag to enclose nodes in a region">◇ Region</button>
-            <button id="tool-draw-button" type="button" title="Draw tool (D / 4) — draw freehand on the canvas">✎ Draw</button>
-            <button id="tool-text-button" type="button" title="Text tool (T / 5) — click to write text anywhere on the canvas">T Text</button>
-            <button id="tool-arrow-button" type="button" title="Arrow tool (A / 6) — drag to draw a free arrow; node to node adds an edge">↗ Arrow</button>
-          </div>
-          <div id="draw-style" hidden>
-            <div id="draw-color" class="choice-row" role="group" aria-label="Drawing colour"></div>
-            <div id="draw-width" class="choice-row" role="group" aria-label="Stroke width"></div>
-            <div id="draw-arrow-style" hidden>
-              <div id="draw-line" class="choice-row" role="group" aria-label="Arrow line"></div>
-              <div id="draw-start-head" class="choice-row" role="group" aria-label="Arrow start"></div>
-              <div id="draw-end-head" class="choice-row" role="group" aria-label="Arrow end"></div>
-            </div>
+          <div id="toolbar" role="group" aria-label="Tools">
+            <button id="tool-select-button" type="button" aria-label="Select tool" title="Select tool (V / 1) — drag to multi-select"><span class="tool-icon" aria-hidden="true">⬚</span><span class="tool-label">Select</span></button>
+            <button id="tool-node-button" type="button" aria-label="Node tool" title="Node tool (N / 2) — drag to create a node"><span class="tool-icon" aria-hidden="true">▢</span><span class="tool-label">Node</span></button>
+            <button id="tool-context-button" type="button" aria-label="Region tool" title="Region tool (C / 3) — drag to enclose nodes in a region"><span class="tool-icon" aria-hidden="true">◇</span><span class="tool-label">Region</span></button>
+            <button id="tool-draw-button" type="button" aria-label="Draw tool" title="Draw tool (D / 4) — draw freehand on the canvas"><span class="tool-icon" aria-hidden="true">✎</span><span class="tool-label">Draw</span></button>
+            <button id="tool-text-button" type="button" aria-label="Text tool" title="Text tool (T / 5) — click to write text anywhere on the canvas"><span class="tool-icon" aria-hidden="true">T</span><span class="tool-label">Text</span></button>
+            <button id="tool-arrow-button" type="button" aria-label="Arrow tool" title="Arrow tool (A / 6) — drag to draw a free arrow; node to node adds an edge"><span class="tool-icon" aria-hidden="true">↗</span><span class="tool-label">Arrow</span></button>
           </div>
           <div id="view-controls">
-            <button id="zoom-out-button" type="button" title="Zoom out">−</button>
+            <button id="zoom-out-button" type="button" title="Zoom out" aria-label="Zoom out">−</button>
             <button id="zoom-level-button" type="button" title="Reset zoom">100%</button>
-            <button id="zoom-in-button" type="button" title="Zoom in">+</button>
-            <button id="zoom-fit-button" type="button" title="Zoom to fit (Ctrl+0)">⛶</button>
+            <button id="zoom-in-button" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+            <button id="zoom-fit-button" type="button" title="Zoom to fit (Ctrl+0)" aria-label="Zoom to fit">⛶</button>
           </div>
         </div>
       </div>
@@ -89,98 +80,148 @@
           <p id="empty-state-hint">Select a flow from the sidebar, or create a new one.</p>
         </div>
 
-        <div id="node-editor" class="floating hidden">
-          <input id="ne-title" placeholder="Node title" spellcheck="false" autocomplete="off" />
-          <textarea id="ne-description" rows="3" placeholder="Description — guidance for the LLM" spellcheck="false"></textarea>
-          <div id="ne-references">
-            <span class="field-caption">references</span>
-            <div id="ne-reference-rows"></div>
-            <button id="ne-add-reference" type="button" class="quiet-button">+ reference</button>
-          </div>
-          <div id="ne-shape-field">
-            <span class="field-caption">shape</span>
-            <div id="ne-shape" class="choice-row" role="group" aria-label="Node shape"></div>
-          </div>
-          <div id="ne-text-size-field">
-            <span class="field-caption">text size</span>
-            <div id="ne-text-size" class="choice-row" role="group" aria-label="Text size"></div>
-          </div>
-          <details id="ne-advanced">
-            <summary>Advanced</summary>
-            <label>expand <input id="ne-expand" list="ne-expand-options" placeholder="Graph name or [Label](path.flow)" spellcheck="false" /></label>
-            <datalist id="ne-expand-options"></datalist>
-            <label>on_error <input id="ne-on-error" placeholder='-&gt; Handler : "label"' spellcheck="false" /></label>
-            <label>updates <input id="ne-updates" list="ne-updates-options" placeholder="Auth, Cart" spellcheck="false" /></label>
-            <datalist id="ne-updates-options"></datalist>
-            <p id="ne-updates-error" class="field-error hidden"></p>
-            <label class="check-row"><input type="checkbox" id="ne-entrypoint" /> entrypoint</label>
-          </details>
-          <p id="ne-contexts" class="field-note"></p>
-          <div class="editor-actions">
-            <button id="ne-open-expand" type="button" class="quiet-button hidden">Open ⤢</button>
-            <button id="ne-inline-expand" type="button" class="quiet-button hidden">Expand ⊞</button>
-            <span class="spacer"></span>
-            <button id="ne-delete" type="button" class="danger-button">Delete</button>
+        <div id="connection-banner" class="hidden" role="status"></div>
+        <div id="notice-bar" class="hidden" role="status"></div>
+
+        <div id="empty-graph-hint" class="hidden">
+          <p>Double-click to add a node</p>
+          <p>Drag from a node's edge to connect it to another</p>
+          <p>Press <kbd>?</kbd> for shortcuts</p>
+        </div>
+
+        <div id="draw-style" role="group" aria-label="Drawing style" hidden>
+          <div id="draw-color" class="choice-row" role="group" aria-label="Drawing colour"></div>
+          <div id="draw-width" class="choice-row" role="group" aria-label="Stroke width"></div>
+          <div id="draw-arrow-style" hidden>
+            <div id="draw-line" class="choice-row" role="group" aria-label="Arrow line"></div>
+            <div id="draw-start-head" class="choice-row" role="group" aria-label="Arrow start"></div>
+            <div id="draw-end-head" class="choice-row" role="group" aria-label="Arrow end"></div>
           </div>
         </div>
 
-        <div id="region-editor" class="floating hidden">
-          <p id="re-name" class="field-caption"></p>
-          <textarea id="re-description" rows="3" placeholder="Description — what this region holds" spellcheck="false"></textarea>
-          <div id="re-references">
-            <span class="field-caption">references</span>
-            <div id="re-reference-rows"></div>
-            <button id="re-add-reference" type="button" class="quiet-button">+ reference</button>
-          </div>
-          <div id="re-members">
-            <span class="field-caption">nodes that can read it</span>
-            <ul id="re-member-list"></ul>
-            <p class="field-note">Membership follows the canvas: drag a node into the region to add it.</p>
-          </div>
-          <div id="re-color-field">
-            <span class="field-caption">colour</span>
-            <div id="re-color" class="choice-row" role="group" aria-label="Region colour"></div>
-          </div>
-          <div id="re-background-field">
-            <span class="field-caption">background</span>
-            <div id="re-fill-color" class="choice-row" role="group" aria-label="Background colour"></div>
-            <div id="re-fill" class="choice-row" role="group" aria-label="Background pattern"></div>
-          </div>
-          <div class="editor-actions">
-            <span class="spacer"></span>
-            <button id="re-delete" type="button" class="danger-button">Delete region</button>
-          </div>
-        </div>
+        <aside id="inspector" class="hidden" aria-labelledby="inspector-title">
+          <header id="inspector-header">
+            <h2 id="inspector-title"></h2>
+            <button id="inspector-close" type="button" class="quiet-button close-button" title="Close (Esc)" aria-label="Close editor">✕</button>
+          </header>
 
-        <div id="edge-editor" class="floating hidden">
-          <select id="ee-inner-source" class="hidden" title="Leave subgraph from"></select>
-          <input id="ee-label" placeholder='edge label, e.g. "on success"' spellcheck="false" autocomplete="off" />
-          <select id="ee-inner-target" class="hidden" title="Enter subgraph at"></select>
-          <div id="ee-color-field">
-            <span class="field-caption">colour</span>
-            <div id="ee-color" class="choice-row" role="group" aria-label="Edge colour"></div>
+          <div id="node-editor" class="inspector-section hidden">
+            <input id="ne-title" aria-label="Node title" placeholder="Node title" spellcheck="false" autocomplete="off" />
+            <div class="field">
+              <textarea id="ne-description" rows="3" aria-label="Description" aria-describedby="ne-description-note" placeholder="Description — what happens at this step" spellcheck="false"></textarea>
+              <p id="ne-description-note" class="field-note hidden"></p>
+            </div>
+            <div id="ne-references">
+              <span class="field-caption">References</span>
+              <div id="ne-reference-rows"></div>
+              <button id="ne-add-reference" type="button" class="quiet-button">+ Reference</button>
+            </div>
+            <div class="field">
+              <span class="field-caption">Shape</span>
+              <div id="ne-shape" class="choice-row" role="group" aria-label="Node shape"></div>
+            </div>
+            <div class="field">
+              <span class="field-caption">Text size</span>
+              <div id="ne-text-size" class="choice-row" role="group" aria-label="Text size"></div>
+            </div>
+            <details id="ne-behaviour">
+              <summary>Behaviour</summary>
+              <div class="field">
+                <label class="field-caption" for="ne-expand">Subgraph <code class="format-term" title="Written as “expand” in the file">expand</code></label>
+                <input id="ne-expand" list="ne-expand-options" aria-describedby="ne-expand-note" placeholder="Name or [Label](path.flow)" spellcheck="false" />
+                <datalist id="ne-expand-options"></datalist>
+                <p id="ne-expand-note" class="field-note">The smaller flow inside this node: one kept in this file, or another file.</p>
+              </div>
+              <div class="field">
+                <label class="field-caption" for="ne-on-error">If it fails, go to <code class="format-term" title="Written as “on_error” in the file">on_error</code></label>
+                <input id="ne-on-error" aria-describedby="ne-on-error-note" placeholder="Name of a node" spellcheck="false" />
+                <p id="ne-on-error-note" class="field-note">The node that handles an error here. Add : "why" after its name to label the edge.</p>
+              </div>
+              <div class="field">
+                <label class="field-caption" for="ne-updates">Changes these regions <code class="format-term" title="Written as “updates” in the file">updates</code></label>
+                <input id="ne-updates" list="ne-updates-options" aria-describedby="ne-updates-note ne-updates-error" placeholder="Auth, Cart" spellcheck="false" />
+                <datalist id="ne-updates-options"></datalist>
+                <p id="ne-updates-note" class="field-note">Regions whose shared information this node changes.</p>
+                <p id="ne-updates-error" class="field-error hidden" role="alert"></p>
+              </div>
+              <div class="field">
+                <label class="check-row"><input type="checkbox" id="ne-entrypoint" aria-describedby="ne-entrypoint-note" /> The flow starts here <code class="format-term" title="Written as “entrypoint” in the file">entrypoint</code></label>
+                <p id="ne-entrypoint-note" class="field-note">A node that nothing leads to starts the flow without this.</p>
+              </div>
+            </details>
+            <p id="ne-contexts" class="field-note"></p>
+            <div class="editor-actions">
+              <button id="ne-open-expand" type="button" class="quiet-button hidden" title="Go into the subgraph">Open ⤢</button>
+              <button id="ne-inline-expand" type="button" class="quiet-button hidden" title="Show or hide the subgraph in place">Expand ⊞</button>
+              <span class="spacer"></span>
+              <button id="ne-delete" type="button" class="danger-button">Delete</button>
+            </div>
           </div>
-          <div id="ee-line-field">
-            <span class="field-caption">line</span>
-            <div id="ee-line" class="choice-row" role="group" aria-label="Line style"></div>
+
+          <div id="region-editor" class="inspector-section hidden">
+            <div class="field">
+              <input id="re-name" aria-label="Region name" aria-describedby="re-name-error" placeholder="Region name" spellcheck="false" autocomplete="off" />
+              <p id="re-name-error" class="field-error hidden" role="alert"></p>
+            </div>
+            <textarea id="re-description" rows="3" aria-label="Description" placeholder="Description — what the nodes in this region share" spellcheck="false"></textarea>
+            <div id="re-references">
+              <span class="field-caption">References</span>
+              <div id="re-reference-rows"></div>
+              <button id="re-add-reference" type="button" class="quiet-button">+ Reference</button>
+            </div>
+            <div id="re-members">
+              <span class="field-caption">Nodes in this region <code class="format-term" title="Written as “nodes” in the file">nodes</code></span>
+              <ul id="re-member-list"></ul>
+              <p class="field-note">These nodes can use what the region shares. Drag a node in or out to change the list.</p>
+            </div>
+            <div class="field">
+              <span class="field-caption">Colour</span>
+              <div id="re-color" class="choice-row" role="group" aria-label="Region colour"></div>
+            </div>
+            <div id="re-background-field" class="field">
+              <span class="field-caption">Background</span>
+              <div id="re-fill-color" class="choice-row" role="group" aria-label="Background colour"></div>
+              <div id="re-fill" class="choice-row" role="group" aria-label="Background pattern"></div>
+            </div>
+            <div class="editor-actions">
+              <span class="spacer"></span>
+              <button id="re-delete" type="button" class="danger-button">Delete region</button>
+            </div>
           </div>
-          <div id="ee-heads-field">
-            <span class="field-caption">arrowheads — start, end</span>
-            <div id="ee-start-head" class="choice-row" role="group" aria-label="Start arrowhead"></div>
-            <div id="ee-end-head" class="choice-row" role="group" aria-label="End arrowhead"></div>
+
+          <div id="edge-editor" class="inspector-section hidden">
+            <input id="ee-label" aria-label="Edge label" placeholder='Label, e.g. "on success"' spellcheck="false" autocomplete="off" />
+            <select id="ee-inner-source" class="hidden" aria-label="Node inside the subgraph this edge leaves from" title="Which node inside the subgraph this edge leaves from"></select>
+            <select id="ee-inner-target" class="hidden" aria-label="Node inside the subgraph this edge goes to" title="Which node inside the subgraph this edge goes to"></select>
+            <div class="field">
+              <span class="field-caption">Colour</span>
+              <div id="ee-color" class="choice-row" role="group" aria-label="Edge colour"></div>
+            </div>
+            <div class="field">
+              <span class="field-caption">Line</span>
+              <div id="ee-line" class="choice-row" role="group" aria-label="Line style"></div>
+            </div>
+            <div class="field">
+              <span class="field-caption">Start of the line</span>
+              <div id="ee-start-head" class="choice-row" role="group" aria-label="Start arrowhead"></div>
+            </div>
+            <div class="field">
+              <span class="field-caption">End of the line</span>
+              <div id="ee-end-head" class="choice-row" role="group" aria-label="End arrowhead"></div>
+            </div>
+            <div id="ee-data">
+              <span class="field-caption">Information passed along <code class="format-term" title="Written as “data” in the file">data</code></span>
+              <div id="ee-data-rows"></div>
+              <button id="ee-add-field" type="button" class="quiet-button">+ Field</button>
+            </div>
+            <div class="editor-actions">
+              <button id="ee-straighten" type="button" class="quiet-button hidden">Straighten</button>
+              <button id="ee-reset-ends" type="button" class="quiet-button hidden" title="Let both ends meet their nodes where the edge's route puts them">Reset ends</button>
+              <span class="spacer"></span>
+              <button id="ee-delete" type="button" class="danger-button">Delete edge</button>
+            </div>
           </div>
-          <div id="ee-data">
-            <span class="field-caption">data</span>
-            <div id="ee-data-rows"></div>
-            <button id="ee-add-field" type="button" class="quiet-button">+ field</button>
-          </div>
-          <div class="editor-actions">
-            <button id="ee-straighten" type="button" class="quiet-button hidden">Straighten</button>
-            <button id="ee-reset-ends" type="button" class="quiet-button hidden" title="Let both ends meet their nodes where the edge's route puts them">Reset ends</button>
-            <span class="spacer"></span>
-            <button id="ee-delete" type="button" class="danger-button">Delete edge</button>
-          </div>
-        </div>
+        </aside>
 
         <input id="title-editor" class="hidden" spellcheck="false" autocomplete="off" />
 
@@ -194,65 +235,101 @@
         </div>
 
         <div id="graph-panel" class="floating collapsed">
-          <button id="gp-toggle" type="button">graph info</button>
+          <button id="gp-toggle" type="button" aria-expanded="false" aria-controls="gp-body" title="About this flow">graph info</button>
           <div id="gp-body">
-            <label>name <input id="gp-name" spellcheck="false" /></label>
-            <label>description <textarea id="gp-description" rows="2" spellcheck="false"></textarea></label>
-            <label>on_error <input id="gp-on-error" placeholder='-&gt; Handler' spellcheck="false" /></label>
-            <label class="check-row"><input type="checkbox" id="gp-entrypoint" /> entrypoint</label>
+            <div class="field">
+              <label class="field-caption" for="gp-name">Name</label>
+              <input id="gp-name" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label class="field-caption" for="gp-description">Description</label>
+              <textarea id="gp-description" rows="2" spellcheck="false"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-caption" for="gp-on-error">If anything fails, go to <code class="format-term" title="Written as “on_error” in the file">on_error</code></label>
+              <input id="gp-on-error" aria-describedby="gp-on-error-note" placeholder="Name of a node" spellcheck="false" />
+              <p id="gp-on-error-note" class="field-note">Used by nodes that do not handle their own errors.</p>
+            </div>
+            <div class="field">
+              <label class="check-row"><input type="checkbox" id="gp-entrypoint" aria-describedby="gp-entrypoint-note" /> A flow starts here <code class="format-term" title="Written as “entrypoint” in the file">entrypoint</code></label>
+              <p id="gp-entrypoint-note" class="field-note">For a file that something outside the diagrams triggers.</p>
+            </div>
             <div id="gp-references">
-              <span class="field-caption">references</span>
+              <span class="field-caption">References</span>
               <div id="gp-reference-rows"></div>
-              <button id="gp-add-reference" type="button" class="quiet-button">+ reference</button>
+              <button id="gp-add-reference" type="button" class="quiet-button">+ Reference</button>
             </div>
           </div>
-        </div>
-
-        <div id="help-overlay" class="hidden">
-          <button id="help-close" type="button" class="quiet-button" title="Close" aria-label="Close shortcuts">✕</button>
-          <h2>Shortcuts</h2>
-          <table>
-            <tr><td>V / 1, N / 2, C / 3, D / 4, T / 5, A / 6</td><td>switch between the Select, Add-node, Region, Draw, Text and Arrow tools</td></tr>
-            <tr><td>Drag empty canvas (C)</td><td>draw a region around the nodes it encloses</td></tr>
-            <tr><td>Drag anywhere (D)</td><td>draw freehand in the picked colour and width — inside an open subgraph, the drawing belongs to it</td></tr>
-            <tr><td>Drag anywhere (A)</td><td>draw a free arrow in the picked colour and width — from one node onto another it adds an edge to the .flow instead</td></tr>
-            <tr><td>Drag a selected arrow's end dot ●</td><td>move that end anywhere</td></tr>
-            <tr><td>Drag a selected edge's end dot ●</td><td>around its node: pin the side the edge leaves or meets it at (0° top, 90° right, 180° bottom) / onto empty canvas: turn the edge into a free arrow</td></tr>
-            <tr><td>Click empty canvas (T)</td><td>write text there — Enter starts a new line, Ctrl+Enter, Esc or clicking away finishes</td></tr>
-            <tr><td>Double-click a text</td><td>edit it in place (emptying it deletes it)</td></tr>
-            <tr><td>Click / drag a drawing / its corners or sides</td><td>select / move / resize it — text grows and shrinks with its corners, top and bottom, and wraps to the width its left and right sides give it (Delete removes it, a colour swatch recolours it)</td></tr>
-            <tr><td>Ctrl+G / Ctrl+Shift+G</td><td>group the selected drawings, so they select, move and resize as one / ungroup them</td></tr>
-            <tr><td>Drag a region's frame / corners or sides</td><td>move it, with its members and the drawings inside it / resize it (its interior still multi-selects)</td></tr>
-            <tr><td>Drag empty canvas</td><td>multi-select (Select tool) / create a node (Add-node tool)</td></tr>
-            <tr><td>Click a node</td><td>edit title &amp; description</td></tr>
-            <tr><td>Drag a node / its corners or sides</td><td>move / resize (a side moves only that side)</td></tr>
-            <tr><td>Hover a node, drag a port ○</td><td>draw an edge (drop on empty space to spawn a node)</td></tr>
-            <tr><td>Double-click a node's title</td><td>rename it on the node (Enter saves, Esc cancels)</td></tr>
-            <tr><td>Double-click an edge</td><td>edit its label</td></tr>
-            <tr><td>Double-click empty canvas</td><td>quick-create a node</td></tr>
-            <tr><td>Click ⤢ badge</td><td>open a node's subgraph (breadcrumb navigates back)</td></tr>
-            <tr><td>Click ⊞ / ⊟ badge</td><td>expand / collapse the subgraph in place (its nodes stay fully editable)</td></tr>
-            <tr><td>Right-click</td><td>context menu (node, edge, canvas, or a sidebar file)</td></tr>
-            <tr><td>Shift + click</td><td>add to / take out of the selection — nodes, regions, drawings and edges alike</td></tr>
-            <tr><td>Ctrl+A</td><td>select everything in the graph on screen</td></tr>
-            <tr><td>Delete</td><td>delete selection</td></tr>
-            <tr><td>Esc while dragging</td><td>cancel the drag — nothing moves or is created</td></tr>
-            <tr><td>Ctrl+C / Ctrl+X / Ctrl+V</td><td>copy / cut / paste nodes</td></tr>
-            <tr><td>Ctrl+D</td><td>duplicate selection</td></tr>
-            <tr><td>Ctrl+Z / Ctrl+Y</td><td>undo / redo</td></tr>
-            <tr><td>Wheel</td><td>zoom</td></tr>
-            <tr><td>Space + drag, middle drag</td><td>pan</td></tr>
-            <tr><td>Ctrl+Shift+L</td><td>arrange the selected nodes, or the whole graph when none are</td></tr>
-            <tr><td>Ctrl+0</td><td>zoom to fit</td></tr>
-            <tr><td>Ctrl+B</td><td>show / hide the sidebar</td></tr>
-          </table>
         </div>
       </div>
     </main>
 
+    <div id="help-modal" class="modal hidden">
+      <div id="help-panel" class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="help-title">
+        <header class="modal-header">
+          <h2 id="help-title">Shortcuts</h2>
+          <button id="help-close" type="button" class="quiet-button close-button" title="Close (Esc)" aria-label="Close shortcuts">✕</button>
+        </header>
+        <div class="modal-body" tabindex="0">
+          <table>
+            <tr><th colspan="2" scope="colgroup">Tools</th></tr>
+            <tr><td>V N C D T A, or 1 – 6</td><td>Select, Node, Region, Draw, Text and Arrow tools</td></tr>
+            <tr><td>Drag empty canvas</td><td>Select: multi-select / Node: create a node / Region: enclose nodes</td></tr>
+            <tr><td>Drag anywhere (Draw)</td><td>draw freehand; inside an open subgraph, the drawing belongs to it</td></tr>
+            <tr><td>Drag anywhere (Arrow)</td><td>draw a free arrow; from node to node it adds an edge</td></tr>
+            <tr><td>Click empty canvas (Text)</td><td>write text there</td></tr>
+            <tr><th colspan="2" scope="colgroup">Nodes and edges</th></tr>
+            <tr><td>Double-click empty canvas, or click it (Node)</td><td>add a node</td></tr>
+            <tr><td>Click a node, edge or region</td><td>open its editor</td></tr>
+            <tr><td>Double-click a node's title</td><td>rename it on the node</td></tr>
+            <tr><td>Double-click the rest of a node</td><td>edit its description on the node</td></tr>
+            <tr><td>Double-click an edge</td><td>edit its label</td></tr>
+            <tr><td>Hover a node, drag a port ○</td><td>draw an edge (on empty space, to a new node)</td></tr>
+            <tr><td>Drag a node / its corners or sides</td><td>move / resize it</td></tr>
+            <tr><td>Drag a selected edge's end dot ●</td><td>onto another node: join it there / around its own node: pin the side it meets</td></tr>
+            <tr><td>Drag from a port out and back onto its node</td><td>draw an edge from the node to itself</td></tr>
+            <tr><td>Right-click an edge → Turn into a free arrow</td><td>take it out of the flow, without its label and data</td></tr>
+            <tr><th colspan="2" scope="colgroup">While typing</th></tr>
+            <tr><td>Enter / Esc</td><td>a title, name or label: save / cancel</td></tr>
+            <tr><td>Enter</td><td>a description or text: start a new line</td></tr>
+            <tr><td>Esc, Ctrl+Enter or click away</td><td>a description or text: save</td></tr>
+            <tr><th colspan="2" scope="colgroup">Regions and drawings</th></tr>
+            <tr><td>Drag a region's frame / corners or sides</td><td>move it with what is inside / resize it</td></tr>
+            <tr><td>Drag a drawing / its corners or sides</td><td>move / resize it; text wraps to the width its sides give it</td></tr>
+            <tr><td>Drag a selected arrow's end dot ●</td><td>move that end anywhere</td></tr>
+            <tr><td>Double-click a text</td><td>edit it (emptying it deletes it)</td></tr>
+            <tr><td>Ctrl+G / Ctrl+Shift+G</td><td>group / ungroup the selected drawings</td></tr>
+            <tr><th colspan="2" scope="colgroup">Subgraphs</th></tr>
+            <tr><td>Click ⤢ badge</td><td>open a node's subgraph (the breadcrumb leads back)</td></tr>
+            <tr><td>Click ⊞ / ⊟ badge</td><td>expand / collapse the subgraph in place, still editable</td></tr>
+            <tr><td>Click ⚠ badge</td><td>the subgraph is missing: offers to create it</td></tr>
+            <tr><th colspan="2" scope="colgroup">Selecting and editing</th></tr>
+            <tr><td>Shift + click</td><td>add to / take out of the selection</td></tr>
+            <tr><td>Ctrl+A</td><td>select everything in the graph on screen</td></tr>
+            <tr><td>Right-click</td><td>menu for a node, edge, region, drawing, the canvas or a sidebar file</td></tr>
+            <tr><td>Arrow keys / Shift + arrow keys</td><td>move the selection a step / five steps</td></tr>
+            <tr><td>Delete</td><td>delete the selection</td></tr>
+            <tr><td>Esc while dragging</td><td>cancel the drag</td></tr>
+            <tr><td>Esc</td><td>one thing a press: back to the Select tool, then clear the selection, then leave the subgraph</td></tr>
+            <tr><td>Ctrl+C / Ctrl+X / Ctrl+V</td><td>copy / cut / paste</td></tr>
+            <tr><td>Ctrl+D</td><td>duplicate the selection</td></tr>
+            <tr><td>Ctrl+Z / Ctrl+Y</td><td>undo / redo</td></tr>
+            <tr><td>Ctrl+Shift+L</td><td>arrange the selected nodes, or the whole graph when none are</td></tr>
+            <tr><th colspan="2" scope="colgroup">View</th></tr>
+            <tr><td>Wheel</td><td>zoom</td></tr>
+            <tr><td>Space + drag, middle drag</td><td>pan</td></tr>
+            <tr><td>Ctrl+0</td><td>zoom to fit</td></tr>
+            <tr><td>Ctrl+B</td><td>show / hide the sidebar</td></tr>
+            <tr><td>Drag a file onto a folder</td><td>move it there in the sidebar; links to it follow</td></tr>
+            <tr><td>?</td><td>show / hide these shortcuts</td></tr>
+          </table>
+        </div>
+      </div>
+    </div>
+
     <div id="screenshot-modal" class="modal hidden">
-      <div id="screenshot-panel" class="modal-panel">
-        <h2>Export image</h2>
+      <div id="screenshot-panel" class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="screenshot-title">
+        <h2 id="screenshot-title">Export image</h2>
         <div id="screenshot-preview-frame">
           <canvas id="screenshot-preview"></canvas>
         </div>
@@ -267,17 +344,20 @@
         </div>
         <p id="screenshot-error" class="hidden"></p>
         <div class="editor-actions">
+          <span id="screenshot-status" role="status"></span>
           <span class="spacer"></span>
           <button id="screenshot-close" type="button" class="quiet-button">Close</button>
+          <button id="screenshot-copy" type="button" class="quiet-button" title="Copy the picture as a PNG">Copy image</button>
+          <button id="screenshot-download-svg" type="button" class="quiet-button" title="A picture that stays sharp at any size">Download SVG</button>
           <button id="screenshot-download" type="button" class="quiet-button">Download PNG</button>
         </div>
       </div>
     </div>
 
     <div id="preferences-modal" class="modal hidden">
-      <div id="preferences-panel" class="modal-panel">
-        <h2>Preferences</h2>
-        <div id="preferences-options">
+      <div id="preferences-panel" class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="preferences-title">
+        <h2 id="preferences-title">Preferences</h2>
+        <div id="preferences-options" class="modal-body">
           <label class="check-row"><input type="checkbox" id="pref-canvas-grid" /> Show canvas grid</label>
           <label class="check-row"><input type="checkbox" id="pref-open-subgraph-dblclick" /> Double-click a subgraph to open it</label>
           <label>Theme

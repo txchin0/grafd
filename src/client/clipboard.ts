@@ -18,7 +18,8 @@ import { drawingAnchorPoints, type CarriedDrawings } from '../shared/canvas-draw
 import { imageFilePathsIn } from '../shared/canvas-image.js';
 import { textDrawingOf } from '../shared/canvas-text.js';
 import type { CapturedRegionVisuals, CapturedVisuals } from '../shared/canvas-layer.js';
-import type { ContextBlock, FlowDocument, FlowItem, FlowNode } from '../shared/flow-format.js';
+import type { ContextBlock, FlowDocument, FlowItem, FlowNode, Rect } from '../shared/flow-format.js';
+import { boundsOfRects } from '../shared/rect-math.js';
 import * as FlowDoc from './flow-doc.js';
 import type { Point } from './geometry.js';
 import type { DocumentOwner } from './canvas/expansion.js';
@@ -52,6 +53,9 @@ export interface PasteRequest {
   // In the target graph's own coordinates.
   point: Point;
   placement: PastePlacement;
+  // Where the top-left of something shown at a rectangle is in the file. Given while a subgraph is
+  // unfolded beside it, when that is elsewhere.
+  restingTopLeft?(shown: Rect): Point;
 }
 
 interface ClipboardGroup {
@@ -311,28 +315,29 @@ export function createClipboard(options: ClipboardOptions): Clipboard {
 
   // The top-left corner of everything copied lands where it is asked to, the rest kept in
   // formation — whatever order it was selected in.
-  function pasteOffset({ target, point, placement }: PasteRequest): Point {
-    if (placement === 'at-point') return offsetPlacingTopLeftAt(point) ?? IN_PLACE;
+  function pasteOffset({ target, point, placement, restingTopLeft }: PasteRequest): Point {
+    if (placement === 'at-point') return offsetPlacingTopLeftAt(point, restingTopLeft) ?? IN_PLACE;
     besidePasteCount += 1;
     const stepsOn = DUPLICATE_STEP * besidePasteCount;
     const destination = unitOf(target);
     if (groups.every((group) => sameGraph(group.source, destination))) return { x: stepsOn, y: stepsOn };
-    const atPoint = offsetPlacingTopLeftAt(point) ?? IN_PLACE;
+    const atPoint = offsetPlacingTopLeftAt(point, restingTopLeft) ?? IN_PLACE;
     const stepsPastThePoint = stepsOn - DUPLICATE_STEP;
     return { x: atPoint.x + stepsPastThePoint, y: atPoint.y + stepsPastThePoint };
   }
 
-  function offsetPlacingTopLeftAt(point: Point): Point | null {
-    const corners = groups
+  function offsetPlacingTopLeftAt(point: Point, restingTopLeft: PasteRequest['restingTopLeft'] = (shown) => shown): Point | null {
+    const copied = groups
       .flatMap((group) => [
         ...group.nodes.map((node) => node.pos),
         ...group.regions.map((region) => region.pos),
-        ...group.drawings.drawings.flatMap(drawingAnchorPoints),
+        ...group.drawings.drawings.flatMap(drawingAnchorPoints).map((anchor) => ({ ...anchor, w: 0, h: 0 })),
       ])
-      .filter((pos): pos is Point => pos != null);
-    if (corners.length === 0) return null;
-    const topLeft = { x: Math.min(...corners.map((corner) => corner.x)), y: Math.min(...corners.map((corner) => corner.y)) };
-    return { x: Math.round(point.x - topLeft.x), y: Math.round(point.y - topLeft.y) };
+      .filter((rect): rect is Rect => rect != null);
+    const bounds = boundsOfRects(copied);
+    if (!bounds) return null;
+    const topLeft = restingTopLeft({ ...bounds, x: point.x, y: point.y });
+    return { x: Math.round(topLeft.x - bounds.x), y: Math.round(topLeft.y - bounds.y) };
   }
 
   function paste(request: PasteRequest): void {

@@ -3,6 +3,8 @@ import { parseFlow, serializeFlow, type FlowDocument } from '../src/shared/flow-
 import { emptyManifest } from '../src/shared/manifest.js';
 import { relativizePath } from '../src/client/flow-paths.js';
 import {
+  moveRequestFor,
+  pathsLinkingTo,
   renameTargetPath,
   renameManifestPaths,
   rewriteFileReferences,
@@ -59,8 +61,21 @@ describe('validateFlowRename', () => {
     expect(validateFlowRename(files, 'auth/login.flow', '   ')).toBeNull();
   });
 
-  it('keeps the file in its current folder', () => {
-    expect(validateFlowRename(files, 'auth/login.flow', 'auth/signin')).toMatch(/current folder/);
+  it('takes a path as somewhere to move the file, counted from the top of the workspace', () => {
+    expect(validateFlowRename(files, 'auth/login.flow', 'billing/login')).toBeNull();
+    expect(renameTargetPath('auth/login.flow', '/login')).toBe('login.flow');
+    expect(renameTargetPath('auth/login.flow', moveRequestFor('auth/login.flow', ''))).toBe('login.flow');
+    expect(renameTargetPath('main.flow', moveRequestFor('main.flow', 'auth'))).toBe('auth/main.flow');
+  });
+
+  it('moves into an existing folder as it is spelled, not into a second one in other capitals', () => {
+    expect(renameTargetPath('main.flow', 'Auth/main', files)).toBe('auth/main.flow');
+  });
+
+  it('refuses a name no file may have, and a path through a file', () => {
+    expect(validateFlowRename(files, 'main.flow', 'what now?')).toMatch(/cannot contain \?/);
+    expect(validateFlowRename(files, 'main.flow', '../main')).toMatch(/top of the workspace/);
+    expect(validateFlowRename(files, 'main.flow', 'auth/login.flow/main')).toMatch(/is a file/);
   });
 
   it('rejects a case-insensitive collision with another file', () => {
@@ -95,6 +110,20 @@ describe('rewriteFileReferences', () => {
     const flow = doc('Host\n  id: h-1\n  expand: [Auth](../auth/login.flow)\n');
     expect(rewriteFileReferences(flow, 'billing/checkout.flow', from, to)).toBe(true);
     expect(serializeFlow(flow)).toContain('expand: [Auth](../auth/signin.flow)');
+  });
+
+  it('respells the links in a moved file, which are relative to the folder it left', () => {
+    const flow = doc('A\n  id: a\n  expand: [Out](logout.flow)\n\nB\n  id: b\n  expand: [Main](../main.flow)\n\nC\n  id: c\n  expand: [Self](login.flow)\n');
+    expect(rewriteFileReferences(flow, 'login.flow', from, 'login.flow')).toBe(true);
+    const text = serializeFlow(flow);
+    expect(text).toContain('[Out](auth/logout.flow)');
+    expect(text).toContain('[Main](main.flow)');
+    expect(text).toContain('[Self](login.flow)');
+  });
+
+  it('leaves a renamed file\'s own links alone while it stays in its folder', () => {
+    const flow = doc('A\n  id: a\n  expand: [Out](./logout.flow)\n');
+    expect(rewriteFileReferences(flow, to, from, to)).toBe(false);
   });
 
   it('leaves expand links and references to other files alone', () => {
@@ -160,6 +189,20 @@ context: Zone
     const flow = doc('Host\n  id: h-1\n  references:\n    - [Other](docs/auth/login.flow)\n');
     expect(rewriteFileReferences(flow, 'main.flow', from, to, '.grafd')).toBe(false);
     expect(serializeFlow(flow)).toContain('[Other](docs/auth/login.flow)');
+  });
+});
+
+describe('pathsLinkingTo', () => {
+  it('finds the flows that expand a file or refer to it, the file itself aside', () => {
+    const documents = [
+      { path: 'main.flow', doc: doc('A\n  id: a\n  expand: [Login](auth/login.flow)\n') },
+      { path: 'auth/other.flow', doc: doc('A\n  id: a\n  expand: [Login](login.flow)\n') },
+      { path: 'notes.flow', doc: doc('A\n  id: a\n  references:\n    - .grafd/auth/login.flow:3\n') },
+      { path: 'auth/login.flow', doc: doc('A\n  id: a\n  expand: [Self](login.flow)\n') },
+      { path: 'login.flow', doc: doc('A\n  id: a\n') },
+    ];
+    expect(pathsLinkingTo(documents, 'auth/login.flow', '.grafd')).toEqual(['auth/other.flow', 'main.flow', 'notes.flow']);
+    expect(pathsLinkingTo(documents, 'login.flow')).toEqual([]);
   });
 });
 

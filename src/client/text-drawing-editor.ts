@@ -5,16 +5,19 @@
 // text while it is open so the two never show through each other.
 //
 // An existing text is held by where it is stored and re-found on every access, because each edit
-// rebuilds the models that lay it out.
+// rebuilds the models that lay it out. Where it is no longer laid out — its frame was folded, or
+// another tool rewrote its file — the editor closes, and closing always commits: there is no way
+// to close it that drops what was typed. What becomes of the words then is the commit's to settle.
 
 import type { CanvasView } from './canvas/canvas-view.js';
 import type { StoredDrawing } from './canvas/drawing-selection.js';
 import { transformRect, type FrameTransform } from './canvas/expansion.js';
 import { drawingInkColor } from './canvas/stroke-painter.js';
 import { textBoxFor, textFontAt, textLayout } from './canvas/text-drawing-layout.js';
-import { TEXT_LINE_HEIGHT_RATIO } from '../shared/canvas-text.js';
+import { TEXT_LINE_HEIGHT_RATIO, type TextDrawing } from '../shared/canvas-text.js';
 import type { FlowNode } from '../shared/flow-format.js';
 import type { Point } from './geometry.js';
+import { isCtrlEnter } from './text-field-keys.js';
 
 // Deeply nested or zoomed-out text is drawn far too small to type into, so the overlay stops
 // shrinking well before the canvas text does.
@@ -25,7 +28,8 @@ const CARET_ROOM_EM = 0.6;
 export type TextEditRequest =
   // Points and sizes in the coordinate space of the graph that will own the text.
   | { kind: 'new'; frameHost: FlowNode | null; topLeft: Point; fontPx: number; color: string | null }
-  | { kind: 'existing'; drawing: StoredDrawing };
+  // `asOpened` is the text as it was when the editor opened on it.
+  | { kind: 'existing'; drawing: StoredDrawing; asOpened: TextDrawing };
 
 export interface TextDrawingEditorContext {
   view: CanvasView;
@@ -34,7 +38,7 @@ export interface TextDrawingEditorContext {
 
 export interface TextDrawingEditor {
   open(request: TextEditRequest): void;
-  close(options?: { commit?: boolean }): void;
+  close(): void;
   reposition(): void;
   refreshFromDoc(): void;
   isOpen(): boolean;
@@ -67,7 +71,7 @@ export function createTextDrawingEditor(context: TextDrawingEditorContext): Text
       return;
     }
     context.view.hiddenTitles.drawingId = request.kind === 'existing' ? request.drawing.id : null;
-    textarea.value = request.kind === 'existing' ? context.view.laidOutText(request.drawing)!.text.text : '';
+    textarea.value = request.kind === 'existing' ? request.asOpened.text : '';
     textarea.classList.remove('hidden');
     reposition();
     textarea.focus();
@@ -77,14 +81,14 @@ export function createTextDrawingEditor(context: TextDrawingEditorContext): Text
 
   // Clearing the editing state before committing keeps the commit's re-render — and the blur it
   // triggers — from re-entering this function.
-  function close({ commit = true }: { commit?: boolean } = {}): void {
+  function close(): void {
     const request = editing;
     if (!request) return;
     const text = textarea.value;
     editing = null;
     context.view.hiddenTitles.drawingId = null;
     textarea.classList.add('hidden');
-    if (commit) context.commitText(request, text);
+    context.commitText(request, text);
     context.view.requestRender();
   }
 
@@ -106,7 +110,7 @@ export function createTextDrawingEditor(context: TextDrawingEditorContext): Text
   function reposition(): void {
     const placement = editing && placementOf(editing);
     if (!placement) {
-      close({ commit: false });
+      close();
       return;
     }
     const localBox = textBoxFor(textarea.value || ' ', placement.topLeft, placement.fontPx, context.view.lineMeasurer(), placement.wrapWidth);
@@ -126,15 +130,12 @@ export function createTextDrawingEditor(context: TextDrawingEditorContext): Text
   }
 
   function refreshFromDoc(): void {
-    if (!editing) return;
-    if (!placementOf(editing)) close({ commit: false });
-    else reposition();
+    if (editing) reposition();
   }
 
   textarea.addEventListener('input', reposition);
   textarea.addEventListener('keydown', (event) => {
-    const commits = event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey));
-    if (commits) {
+    if (event.key === 'Escape' || isCtrlEnter(event)) {
       event.preventDefault();
       close();
     }

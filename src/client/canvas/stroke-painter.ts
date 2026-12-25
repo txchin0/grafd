@@ -5,16 +5,14 @@
 
 import { midpointOf, type Point } from '../geometry.js';
 import { canvasPalette, resolveLayerColor } from '../theme.js';
+import { DEFAULT_DRAWING_COLORS } from './default-colors.js';
 
-// A drawing without a colour of its own takes the theme's ink, so it reads in every theme.
 export function drawingInkColor(layerColor: string | null): string {
-  return layerColor ? resolveLayerColor(layerColor) : canvasPalette.ink;
+  return layerColor ? resolveLayerColor(layerColor) : canvasPalette[DEFAULT_DRAWING_COLORS.stroke];
 }
 
-// A free arrow without a colour of its own is drawn in the edges' colour, so it reads as the same
-// kind of mark as the edges beside it.
 export function arrowInkColor(layerColor: string | null): string {
-  return layerColor ? resolveLayerColor(layerColor) : canvasPalette.edge;
+  return layerColor ? resolveLayerColor(layerColor) : canvasPalette[DEFAULT_DRAWING_COLORS.arrow];
 }
 
 export function inkStroke(ctx: CanvasRenderingContext2D, points: readonly Point[], color: string, lineWidth: number): void {

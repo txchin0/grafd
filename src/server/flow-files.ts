@@ -6,10 +6,9 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { IMAGE_FOLDER, isImageFilePath } from '../shared/canvas-image.js';
-import { isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
+import { flowPathOfCanvasLayer, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
+import { flowPathProblem, IGNORED_DIRECTORIES } from '../shared/flow-path-rules.js';
 import { MANIFEST_FILE_NAME } from '../shared/manifest.js';
-
-export const IGNORED_DIRECTORIES = new Set(['node_modules', '.git', '.claude', 'dist']);
 
 // Only .flow files, their canvas layers and the workspace manifest at the root are readable
 // and writable; anything else — other extensions, traversal outside the root, non-string
@@ -20,6 +19,19 @@ export function resolveWorkspacePath(projectRoot: string, relativePath: unknown)
   const absolute = path.resolve(projectRoot, relativePath);
   if (!absolute.startsWith(projectRoot + path.sep)) return null;
   return absolute;
+}
+
+// Why the file at `relativePath` may not be written, renamed or deleted, or null when it may. A path
+// no .flow may be given (flow-path-rules.ts) is touched only when the workspace already lists that
+// very file: it was made on a system that allows the name, and has to stay editable. Asking the
+// disk whether the path exists would not do, since Windows answers for `bad:name.flow` with a
+// hidden stream of `bad`.
+export async function reasonNotToTouch(workspaceRoot: string, relativePath: string): Promise<string | null> {
+  if (relativePath === MANIFEST_FILE_NAME) return null;
+  const flowPath = isCanvasLayerPath(relativePath) ? flowPathOfCanvasLayer(relativePath) : relativePath;
+  const problem = flowPathProblem(flowPath);
+  if (!problem || (await listFlowFiles(workspaceRoot)).includes(flowPath)) return null;
+  return problem;
 }
 
 // A file in the workspace's image folder, which is reached only by a path of the one shape an
@@ -56,7 +68,11 @@ async function listWorkspaceFiles(
   matches: (fileName: string) => boolean,
   directory = projectRoot,
 ): Promise<string[]> {
-  const entries = await readdir(directory, { withFileTypes: true });
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    // A folder found a moment ago can be gone by now: the last file in it was moved or deleted.
+    if (directory !== projectRoot && isMissingFileError(error)) return [];
+    throw error;
+  });
   const files: string[] = [];
   for (const entry of entries) {
     if (entry.name.startsWith('.') || IGNORED_DIRECTORIES.has(entry.name)) continue;

@@ -14,6 +14,7 @@ import {
   type DocumentEdge,
   type LayerReading,
 } from './document-layout.js';
+import { UNPINNED_ENDS, type PinnedEnds } from './edge-sketch.js';
 import { parseFlow, type ContextItem, type FlowDocument, type FlowItem, type FlowNode, type GraphItem, type Rect } from './flow-format.js';
 import { scoreGraph, type GraphScore, type ScoredGraph } from './layout-score.js';
 
@@ -43,24 +44,33 @@ export function scoreDocumentText(text: string, layerAsRead: CanvasLayer | null)
   });
 }
 
-// Arranging leaves pinned ends where they are, so the copy reads them from the same layer: it was
-// parsed from the same text, so its ids — what the layer is keyed by — are the document's.
+// Arranging lets go of the pinned ends of edges whose nodes it moves; the rest the copy reads from
+// the same layer: it was parsed from the same text, so its ids — what the layer is keyed by — are
+// the document's.
 function arrangedScoreOf(items: FlowItem[], reading: Required<LayerReading>): number {
-  const { bends } = arrangeGraphScope(items, undefined, { shapeOf: reading.shapeOf });
+  const { bends, unpinned } = arrangeGraphScope(items, undefined, { shapeOf: reading.shapeOf, textSizeOf: reading.textSizeOf });
   const bendOf = ({ node, spec }: DocumentEdge): EdgeBend | null =>
     bends.find((plan) => plan.node === node && plan.spec === spec)?.bend ?? null;
+  const pinnedEndsOf = (edge: DocumentEdge): PinnedEnds =>
+    unpinned.some(({ node, spec }) => node === edge.node && spec === edge.spec) ? UNPINNED_ENDS : reading.pinnedEndsOf(edge);
   const rects = layoutScopeWithEdgesOf(items).scope.nodes.map((node) => node.pos!);
-  return scoreGraph(scoredGraphOf(items, rects, { ...reading, bendOf })).score;
+  return scoreGraph(scoredGraphOf(items, rects, { ...reading, bendOf, pinnedEndsOf })).score;
 }
 
 function scoredGraphOf(items: FlowItem[], rects: Rect[], reading: Required<LayerReading>): ScoredGraph {
-  const { bendOf, shapeOf, pinnedEndsOf } = reading;
+  const { bendOf, shapeOf, textSizeOf, pinnedEndsOf } = reading;
   const { scope, edges } = layoutScopeWithEdgesOf(items);
   const nodes = items.flatMap((item) => (item.kind === 'node' ? [item.node] : []));
   const indexOf = new Map(scope.nodes.map((node, index) => [node.name, index]));
   const regionNames = items.filter((item): item is ContextItem => item.kind === 'context').map((item) => item.block.name);
   return {
-    nodes: scope.nodes.map((node, index) => ({ name: node.name, rect: rects[index], description: node.description, shape: shapeOf(nodes[index]) })),
+    nodes: scope.nodes.map((node, index) => ({
+      name: node.name,
+      rect: rects[index],
+      description: node.description,
+      shape: shapeOf(nodes[index]),
+      textSize: textSizeOf(nodes[index]),
+    })),
     edges: scope.edges.flatMap((edge, index) => {
       const to = indexOf.get(edge.target);
       if (to === undefined) return [];

@@ -7,12 +7,13 @@ import { ARROW_KIND, withArrowEnd } from '../../../shared/canvas-arrow.js';
 import type { FlowNode } from '../../../shared/flow-format.js';
 import { distanceBetween, type Point } from '../../geometry.js';
 import { extendArrowEnd, extendArrowGesture, type ArrowEndGesture, type ArrowGesture } from '../arrow-gesture.js';
+import { shownDrawingIn } from '../drawing-displacement.js';
 import { storedDrawingKey } from '../drawing-selection.js';
 import { transformPoint } from '../expansion.js';
 import type { ScenePainter } from '../scene-painter.js';
 import { extendStrokeGesture, finishedStrokePoints, type StrokeGesture } from '../stroke-gesture.js';
 import { drawingInkColor, inkStroke } from '../stroke-painter.js';
-import { dropAttachesToNode, resolveEdgeDrop } from './edge-drop.js';
+import { dropAttachesToNode, isAwayFrom, resolveEdgeDrop, type EdgeDrop } from './edge-drop.js';
 import { DRAG_THRESHOLD_PX, hasBecomeDrag, type CanvasGesture, type GestureHost } from './gesture.js';
 import { drawArrowPreview, drawEdgeInFlight } from './gesture-overlays.js';
 
@@ -44,6 +45,8 @@ export class StrokeDrag implements CanvasGesture {
 // The arrow tool: a drag a port drag would turn into an edge onto a node already there writes that
 // edge to the .flow, and anything else draws a free arrow in the graph the press landed in.
 export class ArrowDrag implements CanvasGesture {
+  private leftSource = false;
+
   constructor(private readonly host: GestureHost, private readonly arrow: ArrowGesture) {}
 
   extend(world: Point, screen: Point): void {
@@ -58,8 +61,9 @@ export class ArrowDrag implements CanvasGesture {
     const { host, arrow } = this;
     if (!arrow.moved) return;
     extendArrowGesture(arrow, world);
-    if (arrow.fromNode && this.edgeTargetAt(world)) {
-      host.actions.completeEdge(arrow.fromNode, resolveEdgeDrop(host, arrow.fromNode, host.hitNode(world), world));
+    const drop = this.edgeDropAt(world);
+    if (arrow.fromNode && drop && dropAttachesToNode(drop)) {
+      host.actions.completeEdge(arrow.fromNode, drop);
       return;
     }
     const screenLength = distanceBetween(arrow.start, arrow.end) * arrow.transform.scale * host.view.scale;
@@ -83,10 +87,15 @@ export class ArrowDrag implements CanvasGesture {
   // The node a drag from a node would join it to, released here — a release a port drag would turn
   // into an edge onto a node already on the canvas.
   private edgeTargetAt(world: Point): FlowNode | null {
+    const drop = this.edgeDropAt(world);
+    return drop && dropAttachesToNode(drop) ? this.host.hitNode(world) : null;
+  }
+
+  private edgeDropAt(world: Point): EdgeDrop | null {
     const { fromNode } = this.arrow;
     if (!fromNode) return null;
-    const rawTarget = this.host.hitNode(world);
-    return dropAttachesToNode(resolveEdgeDrop(this.host, fromNode, rawTarget, world)) ? rawTarget : null;
+    this.leftSource ||= isAwayFrom(this.host, fromNode, world);
+    return resolveEdgeDrop(this.host, fromNode, this.host.hitNode(world), world, this.leftSource);
   }
 }
 
@@ -112,7 +121,7 @@ export class ArrowEndDrag implements CanvasGesture {
   drawingReplacements(): ReadonlyMap<string, CanvasDrawing> | null {
     const { drawing: { model, id }, end, point, moved } = this.reshaping;
     if (!moved) return null;
-    const arrow = model.visuals?.drawings().find((drawing) => drawing.id === id);
+    const arrow = shownDrawingIn(model, id);
     if (arrow?.kind !== ARROW_KIND) return null;
     return new Map([[storedDrawingKey(model, id), { ...arrow, points: withArrowEnd(arrow.points, end, point) }]]);
   }

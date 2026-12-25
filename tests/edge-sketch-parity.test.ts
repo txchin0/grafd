@@ -43,6 +43,10 @@ const ROUTES: Record<string, Route> = {
   'pinned at its end': { bend: null, startAngle: null, endAngle: 0 },
   'pinned at both ends': { bend: null, startAngle: 90, endAngle: 270 },
   'bent and pinned': { bend: { along: 0.5, across: 0.25 }, startAngle: 180, endAngle: null },
+  'pinned to the top at its start and the bottom at its end': { bend: null, startAngle: 0, endAngle: 180 },
+  'pinned to the right at its end': { bend: null, startAngle: null, endAngle: 90 },
+  'pinned to the left at its start': { bend: null, startAngle: 270, endAngle: null },
+  'bent, its ends pinned to outer sides': { bend: { along: 0.4, across: -0.3 }, startAngle: 300, endAngle: 120 },
 };
 
 function posOf({ x, y, w, h }: Rect): string {

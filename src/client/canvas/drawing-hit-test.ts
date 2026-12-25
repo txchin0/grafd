@@ -10,6 +10,7 @@ import type { Rect } from '../../shared/flow-format.js';
 import { padRect, rectContainsRect } from '../../shared/rect-math.js';
 import type { FlowModel } from '../flow-doc.js';
 import { distanceToPolyline, rectContains, type Point } from '../geometry.js';
+import { shownDrawingsOf } from './drawing-displacement.js';
 import type { DrawingSelection } from './drawing-selection.js';
 import { inverseTransformPoint, transformRect, type FrameTransform } from './expansion.js';
 
@@ -30,7 +31,7 @@ export function hitDrawingAt(surfaces: readonly DrawingSurface[], world: Point, 
     if (surface.clip && !rectContains(surface.clip, world)) continue;
     const local = inverseTransformPoint(world, surface.transform);
     const localSlop = slop / surface.transform.scale;
-    const drawings = surface.model.visuals?.drawings() ?? [];
+    const drawings = shownDrawingsOf(surface.model);
     for (let drawingIndex = drawings.length - 1; drawingIndex >= 0; drawingIndex -= 1) {
       const drawing = drawings[drawingIndex];
       if (drawingIsWithin(drawing, local, localSlop)) return { model: surface.model, id: drawing.id };
@@ -54,7 +55,7 @@ function drawingIsWithin(drawing: CanvasDrawing, point: Point, slop: number): bo
 // Every drawing whose whole ink lies inside `worldRect`, as a marquee selects nodes.
 export function drawingsInsideRect(surfaces: readonly DrawingSurface[], worldRect: Rect): DrawingSelection[] {
   return surfaces.flatMap((surface) =>
-    (surface.model.visuals?.drawings() ?? [])
+    shownDrawingsOf(surface.model)
       .filter((drawing) => rectContainsRect(worldRect, worldBoundsOf(drawing, surface)))
       .map((drawing) => ({ model: surface.model, id: drawing.id })),
   );

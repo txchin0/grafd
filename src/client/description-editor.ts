@@ -1,8 +1,8 @@
 // In-place editing of a node's description: a textarea overlaid on the canvas exactly where the
 // description is drawn, opened by double-clicking a node anywhere but its title. A description
-// may span lines, so Enter starts a new one; Ctrl/Cmd+Enter or losing focus commits, Escape
-// reverts. The canvas suppresses its own painted description for the duration so the two never
-// show through each other.
+// may span lines, so Enter starts a new one; Ctrl/Cmd+Enter, Escape and losing focus all commit,
+// as they do for free text. The canvas suppresses its own painted description for the duration so
+// the two never show through each other.
 //
 // The node is held by id and re-resolved on every access, because undo/redo and external
 // file updates reparse the document and replace the node objects.
@@ -10,12 +10,15 @@
 import { tidyDescription, type FlowNode } from '../shared/flow-format.js';
 import type { CanvasView } from './canvas/canvas-view.js';
 import { positionInlineDescription } from './inline-title-overlay.js';
+import { isCtrlEnter } from './text-field-keys.js';
 
 export interface DescriptionEditorContext {
   view: CanvasView;
   findNode(nodeId: string): FlowNode | null;
   descriptionOf(node: FlowNode): string;
-  applyDescriptionEdit(node: FlowNode, text: string): void;
+  applyDescriptionEditInPlace(node: FlowNode, text: string): void;
+  // Shows the node as it would be with `typed` for its description; null shows it as it is.
+  previewDescription(node: FlowNode | null, typed: string | null): void;
 }
 
 export interface DescriptionEditor {
@@ -61,8 +64,9 @@ export function createDescriptionEditor(context: DescriptionEditorContext): Desc
     editingNodeId = null;
     context.view.hiddenTitles.descriptionNodeId = null;
     textarea.classList.add('hidden');
+    context.previewDescription(node, null);
     if (commit && node && description !== context.descriptionOf(node)) {
-      context.applyDescriptionEdit(node, description);
+      context.applyDescriptionEditInPlace(node, description);
     }
     context.view.requestRender();
   }
@@ -84,14 +88,15 @@ export function createDescriptionEditor(context: DescriptionEditorContext): Desc
     else reposition();
   }
 
-  textarea.addEventListener('input', reposition);
+  textarea.addEventListener('input', () => {
+    const node = editingNode();
+    if (node) context.previewDescription(node, textarea.value);
+    reposition();
+  });
   textarea.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+    if (event.key === 'Escape' || isCtrlEnter(event)) {
       event.preventDefault();
       close();
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      close({ commit: false });
     }
     event.stopPropagation();
   });
