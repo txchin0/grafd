@@ -13,6 +13,7 @@ import type { ContextBlock, EdgeDataField, FlowNode, Rect } from '../../shared/f
 import {
   displayGhostRectOf,
   displayRectOf,
+  graphIsBlank,
   regionRectOf,
   type FlowModel,
   type GhostNode,
@@ -637,7 +638,7 @@ export class ScenePainter {
       ctx.globalAlpha *= expansion.alpha;
       ctx.translate(transform.tx, transform.ty);
       ctx.scale(transform.scale, transform.scale);
-      if (subModel.nodes.length === 0) this.drawEmptySubgraphHint();
+      if (graphIsBlank(subModel)) this.drawEmptySubgraphHint();
       else this.drawScene(subModel);
       ctx.restore();
     }
