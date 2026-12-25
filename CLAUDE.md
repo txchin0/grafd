@@ -93,6 +93,12 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   in `public/index.html`). Watches `.grafd/` by default (override via CLI path argument), and
   reports the project root that node references resolve against — the launch directory,
   overridable with `--project-root=<path>` — over `/api/project-root`.
+- `src/shared/flow-path-rules.ts` — which paths a .flow may be given (`flowPathProblem`): one rule on
+  every platform, so a workspace made on one system opens on any other. Creating, renaming, moving,
+  duplicating and extracting go through `newFlowPathProblem` (`src/client/flow-paths.ts`), which adds
+  what is already there; every backend refuses a rename to a bad path, and the server a write or
+  delete too — except of a file already listed under an odd name, which stays editable
+  (`reasonNotToTouch`).
 - `src/server/flow-files.ts` — path safety (`.flow`, canvas layers and the manifest only,
   root-confined; a picture only by a path of the one shape `isImageFilePath` allows), portable
   path conversion, recursive `.flow` and canvas-layer discovery, content hashing. The server
@@ -111,7 +117,19 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   (File System Access API + polling watcher). Everything a workspace holds is text except its
   pictures, which each backend reads and writes through `readImage`/`writeImage`: the page
   hands a picture over as an inline `data:` source and gets back a URL it can draw from —
-  the server's own address for the file, or the picture inline again.
+  the server's own address for the file, or the picture inline again. `readFile` rejects when the
+  backend cannot tell, which is never taken for a missing file. No backend writes a .flow it knew
+  back once another tool has deleted it, nor a layer without its .flow. The server answers every
+  write and delete (`settled`); the client keeps those it has no answer for and sends them again
+  on reconnect. `tests/workspace-backends.test.ts` holds all three backends to the same rules.
+- `src/client/write-gate.ts` — every write of the editor passes it. A .flow that left the file list,
+  or is being renamed, has its writes held until it is known where it is; one that was deleted has
+  them dropped. `letGoOfDeletedFlow` (editor-core.ts) is the one way a deleted flow leaves the
+  session, its history, the layers and the expansion cache.
+- `src/client/flow-address.ts` / `connection-status.ts` / `notice-bar.ts` — the page's address and
+  history as a record of the open flow; whether edits are reaching their files; and a line saying
+  what happened to a file with one thing to do about it (`EditorShell.showNotice`), such as the
+  Undo of a deletion.
 - `src/client/zip.ts` / `src/client/export.ts` — dependency-free stored-method ZIP writer
   and the workspace .zip export (.grafd + manifest + SAVE-GUIDE.md), which carries each picture
   an exported layer draws as a real image file and leaves the unused ones behind.
@@ -209,6 +227,8 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   afresh (`arrangeScope`: flowing the way it already does, from its old top-left corner, releasing
   the areas its regions reserved) or only some of its nodes around the rest (`arrangeSelected`).
   Arranging an arranged scope changes nothing. `src/tools/flow-layout.ts` is `grafd layout`.
+  Arranging releases the pinned ends of every edge whose nodes it moves (`ArrangeOutcome.unpinned`),
+  in the same undo step, since an angle was picked for where the nodes stood.
   The gap between two ranks widens to fit the labels on the edges joining them (`rankGapFor`,
   measured from the same pill metrics the painter draws with). Arranging also settles bends: an
   edge spanning several ranks bends through the middle of the lane the layout kept clear for it,
@@ -240,7 +260,7 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   `ROLE_SHAPES` by a test. Node colour stays the trait colours — roles set shapes only.
 - `src/shared/shape-text-box.ts` — the box a shape leaves its text and the proportions its outline
   shares with it, used wherever a node is sized: the painter, `estimateNodeSize` (which takes a
-  shape), arranging (which reads the layer for each node's shape) and the score. Placing a node
+  shape and a text size), arranging (which reads the layer for both) and the score. Placing a node
   the canvas has never drawn sizes it as a rectangle, since the canvas and linter must agree and
   only one of them reads the layer.
 - `src/skill-install.ts` — `grafd install`: writes `.claude/skills/grafd-diagrams/SKILL.md` (shipped
@@ -277,7 +297,9 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     node edits its description in place — except on a node that dives on double-click, whose
     body still dives and only its description band edits. The pen draws over everything. Nodes,
     edges, regions and drawings share one selection (`view.selected`, canvas-selection.ts):
-    shift-click and marquee multi-select every kind, a mixed selection moves as one gesture,
+    shift-click and marquee multi-select every kind, and a shift-click opens no editor; a node's,
+    edge's or region's editor is open only while that is the one thing selected, which the core
+    asks after every paint. A mixed selection moves as one gesture,
     and resize handles appear only for a lone node, region, drawing or group. Selecting goes
     through a few verbs that never name a kind — `selectOnly`, `addToSelection`,
     `removeFromSelection`, and `selectForMenu` for a right-click — so a press, a shift-click and a
@@ -285,16 +307,21 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     (`selectedWith`). The view settles a press and hands whatever drag it starts to a gesture
     object (`gestures/`, below), holding at most one and never asking which kind. Every gesture
     that drags starts as a press and becomes a drag only past one threshold (`hasBecomeDrag`); until then
-    nothing moves or is written, and letting go is a click on what was pressed — a handle's or
+    nothing moves or is written, and letting go is a click on what was pressed — a handle's, grip's or
     port's owner included, and a ghost, which a click makes real. Dragging an edge's grip (its
     label, or the handle at its middle) bends it; the bend is painted as an override (keyed by
     the edge's identity, so a rebuild mid-drag does not lose it) and written to the layer once,
     on release, and dragging back onto the chord straightens it. What a press on a grip means is
     `edge-bend-gesture.ts`, pure like the other gesture modules. A lone selected edge also shows a
-    dot at each end (`edge-end-gesture.ts`): let go on or just around its own node, it pins that
-    end's angle (layer only); let go on empty canvas, the edge leaves the .flow and a free arrow
-    drawn the same way takes its place in one undo step (its label and data fields go with the
-    edge); let go on another node, nothing. A lone ungrouped free arrow shows end dots in place of box handles,
+    dot at each end (`edge-end-gesture.ts`): let go on another node, it joins that end to it —
+    wherever a port drag between the two nodes could have drawn the edge, by the same rules
+    (`edge-drop.ts`, `edge-reconnection.ts`) — keeping the edge's label, data fields and look, less
+    that end's pin, and its bend where it was if it still makes sense there; what the format cannot
+    say is refused with a notice; let go on or just around its own node, it pins that end's angle
+    (layer only); let go on empty canvas, nothing changes. Turning an edge into a free arrow is an
+    entry in its menu (`edge-as-arrow.ts`), which says when a label or data fields go with it. A
+    port drag, or an arrow-tool drag, that has really left its node (`isAwayFrom`) and comes back
+    draws an edge from the node to itself. A lone ungrouped free arrow shows end dots in place of box handles,
     each moving its end anywhere. The arrow tool (`arrow-gesture.ts`) draws over everything like
     the pen: a drag a port drag would turn into an edge onto a node already there writes that edge
     to the .flow, anything else draws a free arrow in the graph the press landed in. Zoom-to-fit
@@ -314,9 +341,11 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     bow that fans parallel edges apart, self-loops, and redirection onto a node inside an
     unfolded frame. A bent edge, or one with a pinned end, leaves its bundle and runs straight
     from each pinned end's border point through its bend point (`edge-bend.ts` holds the bend
-    arithmetic), an unpinned end facing whatever comes next along it; self-loops are never bent or
-    pinned. A drag in progress overrides the route by edge identity (`EdgeRouteOverrides`), or
-    hides an edge being pulled off into an arrow. Each geometry carries
+    arithmetic), an unpinned end facing whatever comes next along it; an end pinned to a side facing
+    away from where the edge comes from is taken round the outside of its node
+    (`src/shared/edge-route.ts`, which the score's sketch routes through too); self-loops are never
+    bent or pinned. A drag in progress overrides the route by edge identity (`EdgeRouteOverrides`), or
+    hides an edge whose end is in the air. Each geometry carries
     its `grip` — where the label sits and a bend is grabbed — and the `chord` a bend is measured
     against. Pure — the shape of an edge is settled before anything is drawn, so it is
     testable without a renderer.
@@ -330,16 +359,24 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     description bands. The inline title and description editors (`title-editor.ts`,
     `description-editor.ts`) overlay the bands this computes while the painter fills them, so both
     go through here — both laying out in the shape's text box — or an overlay drifts off the ink.
+    Text cut short always says so: a line ends in an ellipsis, and a description with no room for
+    a line leaves one in its place.
   - `node-badges.ts` — where the expand/collapse affordances sit and what they show. The
     contract between painting and hit-testing, so neither owns it.
+  - `node-face.ts` — everything drawn on a folded node laid out together, so nothing collides at any
+    shape or size: badges have fixed places, text keeps clear of them, and each mark (entry, error
+    handler, `updates:`, the regions it belongs to, each in its region's colour) takes the first
+    free place inside the outline, a shorter form of itself, or none. A new mark is a request in
+    `markRequests`, never a position of its own.
   - `gestures/` — one object per kind of gesture (`CanvasGesture`, gesture.ts): what a pointer
     move does to it (`extend`), what letting go means (`finish`), what abandoning it puts back
     (`abandon`), and what of the scene it paints differently while under way — region frames,
     drawings carried or replaced, edge routes, an overlay of its own, the cursor, whether ports
     stay shown. The view asks those and nothing else, so no reader in it names a kind of gesture.
     A gesture reaches the canvas only through `GestureHost`, the one list of what a gesture may
-    ask of the view. Moving the selection is move-gesture.ts; the three resizes
-    resize-gestures.ts; a port drag, a bend and an edge's end edge-gestures.ts (what letting go
+    ask of the view. Moving the selection is move-gesture.ts, which the arrow keys drive too
+    (nudge-gesture.ts: a run of presses is one drag, written when it ends); the three resizes
+    resize-gestures.ts; a port drag, a press on an edge, a bend and an edge's end edge-gestures.ts (what letting go
     of an edge being drawn means is edge-drop.ts, shared with the arrow tool); the pen, the arrow
     tool and an arrow's end ink-gestures.ts; creating, the marquee and a ghost press
     canvas-gestures.ts; pan and pinch camera-gestures.ts. The pure modules beside the view
@@ -394,7 +431,12 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
     roughness from the manifest, registers the bundled Playpen Sans (standing in for the system
     hand fonts where a server has none) and draws through `@napi-rs/canvas`. The canvas font
     stacks name symbol fonts after the hand fonts, since a server-side canvas, unlike a browser,
-    only falls back through the families it is given.
+    only falls back through the families it is given. Pictures of either sort are painted with
+    `drawsButtons: false`: a quiet mark stands for a subgraph, and nothing that waits for a press shows.
+  - `svg-canvas.ts` — a stand-in canvas that writes SVG, which the same painters, rough.js and the
+    grid draw on for the SVG export. It implements what they use and throws at anything else, so a
+    painter that starts using more of the canvas fails `tests/svg-export.test.ts` rather than going
+    missing from the file.
 - `src/client/canvas/edge-path.ts` — the shape of a drawn edge. `EdgeGeometry` carries the points the
   spline passes through plus that spline flattened to a polyline, and every consumer (hit
   testing, label anchor, edit-popup anchor, arrowhead tangent) measures against the polyline
@@ -404,16 +446,44 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   `tests/canvas-view-edge-hit.test.ts` fails if the two ever drift. Routing an edge through more
   waypoints needs no change here beyond passing a longer point list.
 - `src/client/canvas/expansion.ts` — session-local inline subgraph expansion: which nodes are
-  unfolded, open/close animation, external .flow fetching, frame geometry, the warp
-  displacement of surrounding nodes (view-only; never written to disk), and the loci map
+  unfolded, open/close animation, external .flow fetching, frame geometry, the warp that
+  carries everything around a frame aside (view-only; never written to disk), and the loci map
   that lets nodes inside frames be edited in place (mutations are routed to the .flow file
-  that owns them).
+  that owns them). It also knows which links are broken (`linkIsBroken`): such a node shows a ⚠ badge
+  in place of the others, and opening or unfolding it offers to create what is missing, never
+  creating it unasked.
+- `src/client/canvas/space-warp.ts` — the warp itself: each unfolded node stretches the plane across
+  its own span, on each axis. Nothing is reordered or brought closer, so what is apart in the file
+  stays apart, members stay inside their regions and everything else outside, and every point on
+  screen answers to one of the file (`toLayout`). The laid-out result is `model.display`: read a
+  node through `displayRectOf`, a region through `regionRectOf`, a ghost through
+  `displayGhostRectOf` and drawings through `shownDrawingsOf`. It is worked out by
+  `stretched-layout.ts` from where things rest and nothing else, so a gesture can ask what letting
+  go anywhere would show. A node merely lying across a region's border is held to it; where it
+  crosses more borders than it has axes, the regions listed first win. Whatever a gesture makes or
+  moves on screen is turned back before it is written — `resting-place.ts` for nodes and regions, `drawing-displacement.ts` for drawings, which travel
+  with the node they sit beside — and membership is always measured in the file's layout. A frame
+  being dragged takes its stretch with it and shares it with the frames it passes
+  (`layoutTravelTo`), and no place in the file is shown just inside a stretched border, so a node
+  goes to the place shown nearest the pointer (`placeShownNearest`) and is drawn while held as
+  letting go would leave it (`regionsIfLetGo`). An arrow
+  key moves by exact steps of the file instead.
+- `src/client/node-fit.ts` — how a node grows when an edit leaves its text no room: about its
+  centre, only ever larger, over a neighbour only when every size would. `applyToDoc` in
+  editor-core.ts finds the nodes an edit gave something new to say, so no control asks for it, and a
+  look pick asks for its own node; loading, outside edits and undo never grow anything. A description
+  typed in place is previewed at the size saving it will give (`previewDescription`).
 - `src/client/edit-session.ts` — the edit pipeline every document goes through: tracked
   documents (.flow documents and canvas layers, each under its own path) and their committed
   state, the commit debounce, the writes, and the undo history. The unit of undo is the
   *action*, not the commit: `runAction` groups every write an action makes into one step, and
   `suspendAction` hands the rest of an action to work that resumes after an await (see
-  `docs/undo-atomicity.md`). "No file" is a real state (`ABSENT_FILE`): an emptied layer is
+  `docs/undo-atomicity.md`). A document is tracked, with the state undo restores, before anything
+  can change it: a drag moves things in place and reports it only on release, so the expansion
+  layer says when a frame first draws an external file (`onDocumentShown`). Whatever is pending —
+  typing waiting on the debounce, a run of nudges (`holdOpen`) — is settled as its own step before
+  the next edit, press or command (`settle`). "No file" is a real state (`ABSENT_FILE`): an emptied
+  layer is
   deleted, and undo/redo delete it again. A `FlowCommitObserver` hears when a flow document is
   tracked and just before each of its commits.
 - `src/client/canvas-layer-store.ts` / `canvas-layer-sync.ts` — the loaded layers (beside the
@@ -436,7 +506,9 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   row's chosen value. Which fields a kind of drawing has is `DRAWING_LOOKS` in
   canvas-drawings.ts (a stroke: colour and width; text: colour; an arrow: those and its line and
   heads; an image: none), which is also what `setDrawingStyle` restyles by, so one pick restyles a
-  mixed selection as far as it applies. A pick is `pickDrawingStyle` on the editor core: it sets
+  mixed selection as far as it applies. The default swatch shows the theme's colour an unstyled
+  drawing or edge is really drawn in (`canvas/default-colors.ts`, which the painters draw by), and
+  is told apart by its form. A pick is `pickDrawingStyle` on the editor core: it sets
   the pen and restyles the selected drawings, unless the pen or the arrow tool is in hand.
 - `src/client/drawing-ops.ts` — what the draw and text tools write: a stroke or text lands in the
   layer of the file that owns the graph it was made in (an unfolded frame's subgraph, whichever
@@ -460,18 +532,31 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   copy came last wins a paste.
 - `src/client/text-drawing-editor.ts` — the textarea laid over a text being written or edited
   (opened by the text tool on bare canvas, or a double-click on a text). It commits whenever it
-  closes; blank text writes nothing, and an existing text emptied out is deleted.
+  closes, and has no way to close without; blank text writes nothing, and an existing text emptied
+  out is deleted. An existing text is written where it is stored, on screen or not, and put back
+  if another tool deleted it meanwhile.
 - `src/client/context/` — context-block (region) lifecycle behind the canvas's regions:
   create/group/rename/delete (`orchestration.ts`), the `inherits` the editor generates for a
   member's expansion (`inherits.ts`), and the workspace-wide rename a provider's name forces
   (`workspace-rename.ts`). Regions are specified in `docs/context-ui.md`.
-- `src/client/editors.ts` — floating DOM overlays for node, edge and region editing.
+- `src/client/editors.ts` / `inspector.ts` — the node, region and edge editors, one at a time in the
+  one inspector docked over a side of the canvas, and the inline editors laid over the canvas itself.
+  A click on a node, region or edge opens its editor; a drag never does; an edge double-clicked or
+  just drawn opens ready for its label. The inspector takes the right side, or the left when what it
+  edits would lie under it, and keeps its side while that one thing is edited (`dockSideFor`). It is
+  stamped on the canvas container (`data-inspector`), by which style.css keeps the style strip and
+  the graph panel clear of it. Labels are plain words, with the format's own term in small print.
+- `src/client/text-field-keys.ts` — what the finishing keys mean in every text field: a one-line
+  title, name or label saves on Enter and is put back by Escape, while a description or free text
+  saves on Escape, Ctrl+Enter and leaving it.
 - `src/client/reference-rows.ts` / `reference-link.ts` — the `references:` list shared by the
   node editor, region editor and graph panel (one field: view as a labelled link, edit as the
   markdown/target the file stores), plus target classification (URL vs project-root-relative
   path with an optional line range) and the editor deep link it opens.
 - `src/client/modal.ts` — the scrim/panel shell shared by the full-screen dialogs
-  (`screenshot.ts`, `preferences-dialog.ts`).
+  (`screenshot.ts`, `preferences-dialog.ts`, the shortcuts). A panel is never larger than the
+  window; its `.modal-body` scrolls. `tests/page-chrome.test.ts` holds everything that floats over
+  the page to a height and a scroll, and the page to every element the client looks up.
 - `src/client/preferences.ts` / `preferences-dialog.ts` — user-level display options, stored in
   localStorage (not the manifest: they describe this browser, not the workspace) and edited in
   the Preferences modal reached from the sidebar's workspace menu.
@@ -520,12 +605,15 @@ types (`FlowDocument`, `FlowNode`, `EdgeSpec`, `Rect`, …).
   selection holds only live objects, each gesture is one undo step that restores exactly, a
   dropped node belongs to exactly the regions enclosing it, the hover cursor predicts the press,
   and the node and region tools leave every object as grabbable as the select tool does — and
-  what a user expects of the step itself, in `session-expectations.ts`: a click writes nothing, a
+  what a user expects of the step itself, in `session-expectations.ts`: a click writes nothing and
+  opens the editor of what it lands on, a drag opens none, a
   plain click selects one thing and a shift-click changes exactly one, a right-click that changes
   the selection leaves only what it landed on, a delete that takes a region some node updates
   warns first however it was asked, a drag carries what it
   grabbed the whole way, an abandoned drag writes nothing, a paste lands in the graph under the
-  pointer, a style pick writes only a layer and is how its target is then drawn, whatever outlives
+  pointer, a style pick writes only a layer (and the size of a node it leaves no room for its text)
+  and is how its target is then drawn, an edit to a node leaves none of its text hidden, no node
+  shrinks by itself, whatever outlives
   a step keeps its look — through a relabel or a rename from the moment it is made — and the
   commands do what they say. A
   failure is shrunk to the shortest session that still breaks the rule, and once fixed it joins

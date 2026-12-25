@@ -67,6 +67,7 @@ function createDrawingHarness(text = TEXT) {
       FlowDoc.ensureScopeItems(target.owner.doc, target.scope);
       session.commit(target.owner.path);
     },
+    graphShownUnder: () => FlowDoc.buildModel(doc(), scope),
     documentOwnerAt: (path) => (path === PATH ? { doc: doc(), path } : null),
     rerenderAfterEditTo: () => {},
     notify,
@@ -108,9 +109,10 @@ describe('writing text', () => {
 
   it('rewrites a text where it starts, at the size it is drawn, as one undoable step', () => {
     const harness = createDrawingHarness();
-    const { id } = harness.ops.createText(PLACED)!;
+    const stored = harness.ops.createText(PLACED)!;
+    const { id } = stored;
     harness.ops.resizeDrawings([{ model: harness.modelOf(null), id }], { scaleX: 2, scaleY: 2, x: -5, y: -6 });
-    harness.ops.setText({ model: harness.modelOf(null), id }, 'A much longer line');
+    harness.ops.rewriteText(stored, harness.ops.storedText(stored)!, 'A much longer line');
     expect(layerOf(harness).drawings[0]).toMatchObject({ text: 'A much longer line', box: [5, 6, 360, 50] });
     harness.session.undo();
     expect(layerOf(harness).drawings[0]).toMatchObject({ text: 'Hi\nthere', box: [5, 6, 100, 100] });
@@ -142,7 +144,7 @@ describe('placing an image', () => {
   const BOX = { x: 5, y: 6, w: 40, h: 30 };
 
   function placeIn(harness: ReturnType<typeof createDrawingHarness>, scope: string | null) {
-    return harness.ops.createImage({ target: { owner: { doc: harness.doc(), path: PATH }, scope }, src: ONE_PIXEL_PNG, box: BOX });
+    return harness.ops.createImage({ target: { owner: { doc: harness.doc(), path: PATH }, scope }, frameHost: null, src: ONE_PIXEL_PNG, box: BOX });
   }
 
   it('writes it into the scope it was pasted in, as one undoable step', () => {
@@ -280,7 +282,6 @@ describe('moving strokes with nodes', () => {
 
     harness.session.runAction(() => {
       const host = FlowDoc.allNodes(harness.doc()).find((node) => node.id === HOST_ID)!;
-      harness.session.trackWithoutBaseline(PATH, harness.doc());
       host.pos!.x += 16;
       harness.session.commit(PATH);
       harness.ops.moveDrawings([{ model, id: stroke.id, offset: { x: 16, y: 0 } }]);

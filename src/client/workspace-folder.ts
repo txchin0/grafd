@@ -4,11 +4,12 @@
 // modification times and file text, so editing stays synchronized without a server.
 
 import { decodedInlineImage, inlineImageSourceOf, isImageFilePath, isPictureNamedBy, mimeTypeOfImageFile } from '../shared/canvas-image.js';
-import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
+import { canvasLayerPathOf, companionLayerOf, flowPathOfCanvasLayer, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
+import { flowPathProblem, IGNORED_DIRECTORIES } from '../shared/flow-path-rules.js';
+import { folderOf } from './flow-paths.js';
 import type { Workspace, WorkspaceDelegate } from './workspace.js';
 
 const POLL_INTERVAL_MS = 1500;
-const IGNORED_DIRECTORIES = new Set(['node_modules', '.git', '.claude', 'dist']);
 
 export function folderPickingIsSupported(): boolean {
   return typeof window.showDirectoryPicker === 'function';
@@ -40,6 +41,7 @@ export class FolderWorkspace implements Workspace {
   // for that last reason: a snapshot taken mid-rename would otherwise re-key the handle map
   // back to the old name until the next poll.
   private mutationChain: Promise<void> = Promise.resolve();
+  private mutationsUnderWay = 0;
 
   constructor(root: FileSystemDirectoryHandle) {
     this.root = root;
@@ -62,7 +64,8 @@ export class FolderWorkspace implements Workspace {
 
   async readFile(path: string): Promise<string | null> {
     const handle = this.fileHandles.get(path) ?? (await this.locateFile(path, { create: false }));
-    if (!handle) return null;
+    if (!(await this.isOnDisk(path))) return null;
+    if (!handle) throw new Error(`The opened folder could not be read for ${path}`);
     const file = await handle.getFile();
     const text = await file.text();
     this.lastModified.set(path, file.lastModified);
@@ -76,9 +79,13 @@ export class FolderWorkspace implements Workspace {
         await this.performWrite(path, text);
       } catch (error) {
         console.error(`Failed to write ${path} to the opened folder`, error);
-        this.delegate?.connectionChanged(false);
+        this.delegate?.writeFailed?.(path, 'The browser could not write to the folder.');
       }
     });
+  }
+
+  hasUnsentChanges(): boolean {
+    return this.mutationsUnderWay > 0;
   }
 
   deleteFile(path: string): void {
@@ -88,6 +95,8 @@ export class FolderWorkspace implements Workspace {
         await this.deleteCompanionLayerOf(path);
       } catch (error) {
         console.error(`Failed to delete ${path} from the opened folder`, error);
+        this.delegate?.writeFailed?.(path, 'The browser could not delete it from the folder.');
+        this.delegate?.filesChanged(this.sortedFlowPaths());
       }
     });
   }
@@ -98,6 +107,7 @@ export class FolderWorkspace implements Workspace {
   }
 
   renameFile(from: string, to: string): Promise<boolean> {
+    if (flowPathProblem(to)) return Promise.resolve(false);
     let renamed = false;
     const done = this.enqueueMutation(async () => {
       try {
@@ -154,11 +164,19 @@ export class FolderWorkspace implements Workspace {
     // A failed mutation must not cancel the ones queued behind it, which are usually the
     // writes that would have corrected it — same policy as the server's file queue.
     const next = this.mutationChain.then(mutation, mutation);
-    this.mutationChain = next.catch(() => undefined);
+    this.mutationsUnderWay += 1;
+    this.mutationChain = next.catch(() => undefined).finally(() => { this.mutationsUnderWay -= 1; });
     return next;
   }
 
   private async performDelete(path: string): Promise<void> {
+    await this.removeFromDisk(path);
+    if (this.layerHandles.delete(path)) return;
+    this.fileHandles.delete(path);
+    this.delegate?.filesChanged(this.sortedFlowPaths());
+  }
+
+  private async removeFromDisk(path: string): Promise<void> {
     const segments = path.split('/');
     const fileName = segments.pop()!;
     const chain: { parent: FileSystemDirectoryHandle; name: string; directory: FileSystemDirectoryHandle }[] = [];
@@ -172,9 +190,6 @@ export class FolderWorkspace implements Workspace {
     await this.removeEmptyDirectories(chain);
     this.lastModified.delete(path);
     this.lastSeenText.delete(path);
-    if (this.layerHandles.delete(path)) return;
-    this.fileHandles.delete(path);
-    this.delegate?.filesChanged(this.sortedFlowPaths());
   }
 
   private async performRename(from: string, to: string): Promise<boolean> {
@@ -188,36 +203,44 @@ export class FolderWorkspace implements Workspace {
     const sameEntry = await isSameEntry(handle, existing);
     if (existing && !sameEntry) return false;
     const move = moveOf(handle);
-    if (!move) {
-      // Older Chromium without FileSystemHandle.move: copy to the new name, then remove the
-      // old entry. A same-entry target is a case-only rename, which the copy/delete pair
-      // cannot express (the copy and delete would hit the same file), so those are refused.
+    if (!move || folderOf(from) !== folderOf(to)) {
+      // Older Chromium without FileSystemHandle.move, and a move into another folder, which that
+      // method does not reliably do for files on disk: copy to the new path, then remove the old
+      // entry. A same-entry target is a case-only rename, which the copy/delete pair cannot
+      // express (the copy and delete would hit the same file), so those are refused.
       if (sameEntry) return false;
-      const file = await handle.getFile();
-      const text = await file.text();
-      await this.performWrite(to, text);
-      try {
-        await this.performDelete(from);
-      } catch (error) {
-        // performDelete only throws before the old entry is removed, so the source still
-        // exists here; undo the copy so a failed fallback does not leave both files behind.
-        try {
-          await this.performDelete(to);
-        } catch {
-          // The disk is authoritative — leave both files rather than lose data.
-        }
-        throw error;
-      }
+      await this.copyThenDelete(handle, from, to);
       await this.moveCanvasLayer(from, to);
-      return true;
+    } else {
+      await move(fileName);
+      this.fileHandles.set(to, handle);
+      this.fileHandles.delete(from);
+      this.carryWatchState(from, to);
+      await this.moveCanvasLayer(from, to);
     }
-    await move(fileName);
-    this.fileHandles.delete(from);
-    this.fileHandles.set(to, handle);
-    this.carryWatchState(from, to);
-    await this.moveCanvasLayer(from, to);
     this.delegate?.filesChanged(this.sortedFlowPaths());
     return true;
+  }
+
+  // The file list is reported once the whole move is over: a list showing both files, or only the
+  // new one, would have the editor take the old one for deleted.
+  private async copyThenDelete(handle: FileSystemFileHandle, from: string, to: string): Promise<void> {
+    const text = await (await handle.getFile()).text();
+    const copy = await this.writeToDisk(to, text);
+    try {
+      await this.removeFromDisk(from);
+    } catch (error) {
+      // Deleting only throws before the old entry is removed, so the source still exists here;
+      // undo the copy so a failed move does not leave both files behind.
+      try {
+        await this.removeFromDisk(to);
+      } catch {
+        // The disk is authoritative — leave both files rather than lose data.
+      }
+      throw error;
+    }
+    this.fileHandles.set(to, copy);
+    this.fileHandles.delete(from);
   }
 
   private carryWatchState(from: string, to: string): void {
@@ -278,6 +301,43 @@ export class FolderWorkspace implements Workspace {
   }
 
   private async performWrite(path: string, text: string): Promise<void> {
+    if (await this.wasDeletedByAnotherTool(path)) return;
+    if (isCanvasLayerPath(path) && !this.fileHandles.has(flowPathOfCanvasLayer(path))) return;
+    const handle = await this.writeToDisk(path, text);
+    if (isCanvasLayerPath(path)) {
+      this.layerHandles.set(path, handle);
+    } else if (isFlowPath(path) && !this.fileHandles.has(path)) {
+      this.fileHandles.set(path, handle);
+      this.delegate?.filesChanged(this.sortedFlowPaths());
+    }
+  }
+
+  // The poll finds a deleted .flow up to a whole interval late, and writing it — or its layer — in
+  // the meantime would bring it back. A .flow this workspace deleted itself is no longer known, so
+  // creating or restoring one is never mistaken for this.
+  private async wasDeletedByAnotherTool(path: string): Promise<boolean> {
+    const flowPath = isCanvasLayerPath(path) ? flowPathOfCanvasLayer(path) : path;
+    if (!this.fileHandles.has(flowPath) || (await this.isOnDisk(flowPath))) return false;
+    this.fileHandles.delete(flowPath);
+    this.delegate?.filesChanged(this.sortedFlowPaths());
+    return true;
+  }
+
+  // Only "not found" counts as gone: a folder whose permission lapsed still has its files.
+  private async isOnDisk(path: string): Promise<boolean> {
+    const segments = path.split('/');
+    const fileName = segments.pop()!;
+    try {
+      let directory = this.root;
+      for (const segment of segments) directory = await directory.getDirectoryHandle(segment, { create: false });
+      await directory.getFileHandle(fileName, { create: false });
+      return true;
+    } catch (error) {
+      return (error as DOMException | null)?.name !== 'NotFoundError';
+    }
+  }
+
+  private async writeToDisk(path: string, text: string): Promise<FileSystemFileHandle> {
     this.lastSeenText.set(path, text);
     const handle = (await this.locateFile(path, { create: true }))!;
     const writable = await handle.createWritable();
@@ -285,12 +345,7 @@ export class FolderWorkspace implements Workspace {
     await writable.close();
     const written = await handle.getFile();
     this.lastModified.set(path, written.lastModified);
-    if (isCanvasLayerPath(path)) {
-      this.layerHandles.set(path, handle);
-    } else if (isFlowPath(path) && !this.fileHandles.has(path)) {
-      this.fileHandles.set(path, handle);
-      this.delegate?.filesChanged(this.sortedFlowPaths());
-    }
+    return handle;
   }
 
   private async locateFile(
@@ -374,7 +429,9 @@ export class FolderWorkspace implements Workspace {
       merged = true;
     });
     if (!merged) return;
-    await this.emitChangedFiles();
+    // In turn with the writes, as the scan is: a file read while one is landing would be reported
+    // as another tool's edit, and undo what was just written.
+    await this.enqueueMutation(() => this.emitChangedFiles());
   }
 
   private async emitChangedFiles(): Promise<void> {

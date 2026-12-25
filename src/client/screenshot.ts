@@ -1,13 +1,15 @@
-// PNG export of the active flow: a modal that previews a zoom-to-fit render of the whole
-// graph and downloads it at a chosen resolution.
+// Image export of the active flow: a modal that previews a zoom-to-fit render of the whole graph,
+// and copies it or downloads it as a PNG at a chosen resolution, or as an SVG, which has none.
 //
 // The export viewport is the padded content bounds themselves, so the fitted camera always
 // lands on scale 1 — the graph at 100% zoom, cropped tight. Resolution is therefore purely
 // a device-pixel multiplier, and the preview differs from the downloaded file in nothing but
 // that multiplier.
 
-import type { CanvasView, ViewportSize } from './canvas/canvas-view.js';
+import type { CanvasView, SnapshotRequest, ViewportSize } from './canvas/canvas-view.js';
+import { InlineSvgImage, SvgCanvas } from './canvas/svg-canvas.js';
 import { downloadBlob } from './download.js';
+import { copyPngToClipboard } from './image-clipboard.js';
 import { createModal, type Modal } from './modal.js';
 import { pageBackgroundColor } from './theme.js';
 
@@ -47,6 +49,8 @@ export function exceedsSnapshotLimits({ width, height }: SnapshotPixelSize): boo
 export interface ScreenshotContext {
   view: CanvasView;
   fileStem(): string;
+  // A picture drawn on the canvas as an inline source, or null when it cannot be read.
+  inlineImage(src: string): Promise<string | null>;
 }
 
 export type ScreenshotDialog = Modal;
@@ -81,6 +85,27 @@ export function previewLayoutFor(logical: ViewportSize, displayPixelRatio: numbe
   };
 }
 
+// The graph as SVG text, every picture in it held in the file itself. One that cannot be read shows
+// the outline the canvas shows for it.
+export async function snapshotSvg(
+  view: CanvasView,
+  look: Pick<SnapshotRequest, 'viewport' | 'background' | 'grid'>,
+  inlineImage: (src: string) => Promise<string | null>,
+): Promise<string> {
+  const pictures = new Map(await Promise.all(view.imageSourcesShown().map(async (src) => [src, await inlineImage(src)] as const)));
+  const canvas = new SvgCanvas(look.viewport.width, look.viewport.height, view.textMeasuringContext());
+  view.renderSnapshot({
+    ...look,
+    canvas: canvas.asCanvas(),
+    pixelRatio: 1,
+    images: (src) => {
+      const dataUrl = pictures.get(src);
+      return dataUrl ? (new InlineSvgImage(dataUrl) as unknown as CanvasImageSource) : null;
+    },
+  });
+  return canvas.toSvg();
+}
+
 export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDialog {
   const modal = createModal('screenshot-modal', 'screenshot-panel');
   const elements = {
@@ -92,7 +117,10 @@ export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDi
     grid: elementById<HTMLInputElement>('screenshot-grid'),
     error: elementById<HTMLParagraphElement>('screenshot-error'),
     close: elementById<HTMLButtonElement>('screenshot-close'),
+    status: elementById<HTMLSpanElement>('screenshot-status'),
+    copy: elementById<HTMLButtonElement>('screenshot-copy'),
     download: elementById<HTMLButtonElement>('screenshot-download'),
+    downloadSvg: elementById<HTMLButtonElement>('screenshot-download-svg'),
   };
 
   let logicalSize: ViewportSize = { width: 1, height: 1 };
@@ -102,16 +130,24 @@ export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDi
     return pixelSizeForRatio(logicalSize, pixelRatio);
   }
 
+  function chosenLook(): Pick<SnapshotRequest, 'viewport' | 'background' | 'grid'> {
+    return {
+      viewport: logicalSize,
+      background: elements.background.checked ? pageBackgroundColor() : null,
+      grid: elements.grid.checked,
+    };
+  }
+
   function drawInto(canvas: HTMLCanvasElement, size: SnapshotPixelSize): void {
     canvas.width = size.width;
     canvas.height = size.height;
-    context.view.renderSnapshot({
-      canvas,
-      viewport: logicalSize,
-      pixelRatio: size.pixelRatio,
-      background: elements.background.checked ? pageBackgroundColor() : null,
-      grid: elements.grid.checked,
-    });
+    context.view.renderSnapshot({ canvas, pixelRatio: size.pixelRatio, ...chosenLook() });
+  }
+
+  async function drawnPng(size: SnapshotPixelSize): Promise<Blob> {
+    const canvas = document.createElement('canvas');
+    await drawWithImagesInto(canvas, size);
+    return canvasToPngBlob(canvas);
   }
 
   // The first draw asks for every image in the graph, and those not yet decoded show placeholders
@@ -136,6 +172,16 @@ export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDi
   function clearError(): void {
     elements.error.textContent = '';
     elements.error.classList.add('hidden');
+  }
+
+  function clearMessages(): void {
+    clearError();
+    elements.status.textContent = '';
+  }
+
+  function reportFailure(error: unknown): void {
+    console.error('Image export failed', error);
+    showError('Export failed — see the browser console for details.');
   }
 
   const presetButtons = SCALE_PRESETS.map((preset) => {
@@ -165,6 +211,8 @@ export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDi
 
     const tooLarge = exceedsSnapshotLimits(size);
     elements.download.disabled = tooLarge;
+    elements.copy.disabled = tooLarge;
+    elements.status.textContent = '';
     if (tooLarge) showError(`Too large to render — keep both sides under ${MAX_SNAPSHOT_SIDE} px.`);
     else clearError();
   }
@@ -173,6 +221,7 @@ export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDi
     const bounds = context.view.snapshotBounds();
     logicalSize = { width: bounds.w, height: bounds.h };
     pixelRatio = DEFAULT_SCALE;
+    clearMessages();
     modal.open();
     renderPreview();
     renderResolutionControls();
@@ -181,14 +230,36 @@ export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDi
   async function download(): Promise<void> {
     const size = currentSize();
     if (exceedsSnapshotLimits(size)) return;
+    clearMessages();
     try {
-      const canvas = document.createElement('canvas');
-      await drawWithImagesInto(canvas, size);
-      downloadBlob(await canvasToPngBlob(canvas), `${context.fileStem()}.png`);
+      downloadBlob(await drawnPng(size), `${context.fileStem()}.png`);
       modal.close();
     } catch (error) {
-      console.error('Image export failed', error);
-      showError('Export failed — see the browser console for details.');
+      reportFailure(error);
+    }
+  }
+
+  async function copy(): Promise<void> {
+    const size = currentSize();
+    if (exceedsSnapshotLimits(size)) return;
+    clearMessages();
+    try {
+      const refusal = await copyPngToClipboard(drawnPng(size));
+      if (refusal) showError(refusal);
+      else elements.status.textContent = 'Copied';
+    } catch (error) {
+      reportFailure(error);
+    }
+  }
+
+  async function downloadSvg(): Promise<void> {
+    clearMessages();
+    try {
+      const svg = await snapshotSvg(context.view, chosenLook(), context.inlineImage);
+      downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), `${context.fileStem()}.svg`);
+      modal.close();
+    } catch (error) {
+      reportFailure(error);
     }
   }
 
@@ -202,7 +273,9 @@ export function createScreenshotDialog(context: ScreenshotContext): ScreenshotDi
     checkbox.addEventListener('change', renderPreview);
   }
   elements.close.addEventListener('click', modal.close);
+  elements.copy.addEventListener('click', () => void copy());
   elements.download.addEventListener('click', () => void download());
+  elements.downloadSvg.addEventListener('click', () => void downloadSvg());
 
   return { ...modal, open };
 }

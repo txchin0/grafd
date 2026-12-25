@@ -24,7 +24,6 @@ export interface ReferenceRowsOptions {
   addButton: HTMLButtonElement;
   linkContext(): LinkContext;
   commit(references: Reference[]): void;
-  afterRowAdded?(): void;
 }
 
 export interface ReferenceRows {
@@ -208,7 +207,6 @@ export function createReferenceRows(options: ReferenceRowsOptions): ReferenceRow
     const row = createRow({ label: null, target: '' });
     options.rows.append(row);
     enterEdit(row);
-    options.afterRowAdded?.();
   });
 
   return { fill, read, commitPending, setDisabled };

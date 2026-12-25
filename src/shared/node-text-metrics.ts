@@ -4,6 +4,8 @@
 // both wrap through here, so a layout sized for some number of lines is sized for the lines the
 // painter will actually draw.
 
+import type { NodeTextSize } from './canvas-layer.js';
+
 export const NODE_TEXT_SIDE_PADDING = 13;
 export const TITLE_FONT_PX = 15;
 export const TITLE_LINE_HEIGHT = 20;
@@ -11,7 +13,16 @@ export const DESCRIPTION_FONT_PX = 12.5;
 export const DESCRIPTION_LINE_HEIGHT = 16;
 export const TITLE_DESCRIPTION_GAP = 6;
 export const TITLE_MAX_LINES = 2;
+// What the layout sizes a node for. The painter draws however many lines the node has room for.
 export const DESCRIPTION_MAX_LINES = 4;
+
+// The medium text size, given above, is scaled as a whole for every other size.
+export const NODE_TEXT_SCALES: Record<NodeTextSize, number> = {
+  small: 0.8,
+  medium: 1,
+  large: 1.3,
+  'x-large': 1.7,
+};
 
 export const EDGE_LABEL_FONT_PX = 12;
 export const EDGE_LABEL_PADDING_X = 7;

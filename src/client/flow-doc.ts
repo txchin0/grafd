@@ -39,6 +39,7 @@ import type { EdgeKind, EdgeStyle } from '../shared/canvas-edge-style.js';
 import type { RegionStyle } from '../shared/canvas-region-style.js';
 import { drawingBounds, type CanvasDrawing } from '../shared/canvas-drawings.js';
 import type { DisplayGeometry } from './canvas/expansion.js';
+import { shownDrawingsOf } from './canvas/drawing-displacement.js';
 import type { Point } from './geometry.js';
 import { DEFAULT_NODE_SIZE, placeNodes } from '../shared/auto-layout.js';
 import { layoutScopeOfItems } from '../shared/document-layout.js';
@@ -140,18 +141,22 @@ export interface ModelVisuals {
 export function displayRects(model: FlowModel): Rect[] {
   return [
     ...model.nodes.map((node) => displayRectOf(model, node)),
-    ...model.ghosts.map((ghost) => ghost.pos),
+    ...model.ghosts.map((ghost) => displayGhostRectOf(model, ghost)),
     // A region the user drew before populating it occupies space no node accounts for, so it has
     // to be measured here or it would be cropped out of fit-to-content and out of exports.
     ...model.contexts.map((context) => regionRectOf(model, context)),
     // Drawings are content too: an unfolded frame grows to hold them, and exports keep them.
-    ...(model.visuals?.drawings() ?? []).map(drawingBounds),
+    ...shownDrawingsOf(model).map(drawingBounds),
   ].filter((rect): rect is Rect => rect != null);
 }
 
 // Where a region draws: the shared derivation of a block's drawn area with its members' padded
-// bounds. Shared with the linter, which must flag against exactly what the canvas paints.
+// bounds. Shared with the linter, which must flag against exactly what the canvas paints. While a
+// subgraph is unfolded the layout pass has already carried that frame, with the plane it lies on,
+// to where it encloses exactly what the file says it does.
 export function regionRectOf(model: FlowModel, context: ModelContext): Rect | null {
+  const carried = model.display?.regions?.get(context.block);
+  if (carried) return { ...carried };
   const memberRects = context.members
     .map((member) => displayRectOf(model, member))
     .filter((rect): rect is Rect => rect != null);
@@ -277,8 +282,10 @@ export interface MembershipChange {
   joins: boolean;
 }
 
-// What a finished node drag did to membership (R13). Containment is measured against the frame
-// each region had when the drag began, not its live one: a region with no `pos` is the bounds of
+// What a finished node drag did to membership (R13), measured in the file's own layout, which the
+// warp around an unfolded frame never touches: it keeps everything on the side of every border the
+// file has it on, so what was dropped inside a frame on screen is inside it in the file.
+// Containment is measured against the frame each region had when the drag began, not its live one: a region with no `pos` is the bounds of
 // its members, so a live frame would follow the node being dragged and no member could ever leave
 // it. Every moved node is tested against every region, so a multi-node drag carries all of them
 // and a node inside overlapping regions joins or leaves each independently (R15, R16).
@@ -293,7 +300,7 @@ export function membershipChangesForMove(
     const frame = frozenRegionRects.get(context.block);
     if (!frame) continue;
     for (const node of nodesHere) {
-      const inside = rectContainsRect(frame, displayRectOf(model, node));
+      const inside = rectContainsRect(frame, node.pos!);
       const isMember = context.members.includes(node);
       if (inside !== isMember) changes.push({ block: context.block, node, joins: inside });
     }
@@ -311,14 +318,14 @@ export function membershipChangesForRegion(
   frame: Rect,
   { canRemove }: { canRemove: boolean },
 ): MembershipChange[] {
-  return membershipChangesWithin(model, context, frame, canRemove, (node) => displayRectOf(model, node));
+  return membershipChangesWithin(model, context, frame, canRemove);
 }
 
 // What a resize did to its region's membership (R31), measured against the `pos` it wrote. That
 // rectangle is in the file's layout, so the nodes are too: the warp around an unfolded frame
 // moves them on screen only, and the members a file lists must agree with the frame it holds.
 export function membershipChangesForResize(model: FlowModel, context: ModelContext): MembershipChange[] {
-  return membershipChangesWithin(model, context, context.block.pos!, true, (node) => node.pos!);
+  return membershipChangesWithin(model, context, context.block.pos!, true);
 }
 
 function membershipChangesWithin(
@@ -326,11 +333,10 @@ function membershipChangesWithin(
   context: ModelContext,
   frame: Rect,
   canRemove: boolean,
-  rectOf: (node: FlowNode) => Rect,
 ): MembershipChange[] {
   const changes: MembershipChange[] = [];
   for (const node of model.nodes) {
-    const inside = rectContainsRect(frame, rectOf(node));
+    const inside = rectContainsRect(frame, node.pos!);
     const isMember = context.members.includes(node);
     if (inside && !isMember) changes.push({ block: context.block, node, joins: true });
     else if (!inside && isMember && canRemove) changes.push({ block: context.block, node, joins: false });
@@ -356,14 +362,14 @@ export function membershipChangesForCombinedMove(
   const changes: MembershipChange[] = [];
   for (const context of model.contexts) {
     if (movingBlocks.has(context.block)) {
-      const frame = regionRectOf(model, context);
+      const frame = layoutRegionRectOf(context);
       if (frame) changes.push(...membershipChangesForRegion(model, context, frame, { canRemove: false }));
       continue;
     }
     const frozenFrame = frozenRegionRects.get(context.block);
     if (!frozenFrame) continue;
     for (const node of movedNodes) {
-      const inside = rectContainsRect(frozenFrame, displayRectOf(model, node));
+      const inside = rectContainsRect(frozenFrame, node.pos!);
       const isMember = context.members.includes(node);
       if (inside !== isMember) changes.push({ block: context.block, node, joins: inside });
     }
@@ -378,12 +384,12 @@ export function membershipChangesForNewNode(model: FlowModel, node: FlowNode): M
   return membershipChangesForMove(model, [node], regionFramesOf(model));
 }
 
-// Every region's frame as it stands now — what to measure against once an edit has begun to
+// Every region's frame as the file lays it out now — what to measure against once an edit has begun to
 // change the frames, by taking members away or giving them new ones.
 export function regionFramesOf(model: FlowModel): Map<ContextBlock, Rect> {
   const frames = new Map<ContextBlock, Rect>();
   for (const context of model.contexts) {
-    const frame = regionRectOf(model, context);
+    const frame = layoutRegionRectOf(context);
     if (frame) frames.set(context.block, frame);
   }
   return frames;
@@ -432,6 +438,10 @@ export function membersAfterChanges(block: ContextBlock, changes: readonly Membe
 // directly, or an unfolded frame measures at its collapsed size.
 export function displayRectOf(model: FlowModel, node: FlowNode): Rect {
   return model.display?.rects.get(node) ?? node.pos!;
+}
+
+export function displayGhostRectOf(model: FlowModel, ghost: GhostNode): Rect {
+  return model.display?.ghosts?.get(ghost) ?? ghost.pos;
 }
 
 const EXTRACTED_SUBGRAPH_NAME = 'Subgraph';
@@ -594,6 +604,15 @@ export function containingGraphBlockName(doc: FlowDocument, node: FlowNode): str
     }
   }
   return null;
+}
+
+// What is typed into an `on_error` field, as the file holds it: an edge, or a link to another file.
+// A bare node name is the one thing people type that is neither, and means an edge to that node.
+export function errorHandlerValueOf(typed: string): string | null {
+  const value = typed.trim();
+  if (!value) return null;
+  const isSpelledOut = ['->', '[', '{'].some((opening) => value.startsWith(opening));
+  return isSpelledOut ? value : `-> ${value}`;
 }
 
 export function buildModel(doc: FlowDocument, scopeName: string | null): FlowModel {
@@ -1302,6 +1321,56 @@ export function addEdge(
     data: null,
   });
   return fromNode.edges[fromNode.edges.length - 1];
+}
+
+// Where the .flow declares an edge: the node it is written under, the node it names, and the nodes
+// inside either's subgraph that refine where it leaves and arrives (spec §5.7, §5.8).
+export interface EdgeDeclaration {
+  declaredOn: FlowNode;
+  targetName: string;
+  innerSource: string | null;
+  innerTarget: string | null;
+}
+
+export function declarationOf(edge: ModelEdge): EdgeDeclaration {
+  const { target, innerSource, innerTarget } = edge.spec;
+  return { declaredOn: edge.from, targetName: target, innerSource, innerTarget };
+}
+
+export function isDeclaredAs(edge: ModelEdge, declaration: EdgeDeclaration): boolean {
+  return edge.from === declaration.declaredOn && joinsTheSame(edge.spec, declaration);
+}
+
+function joinsTheSame(spec: EdgeSpec, { targetName, innerSource, innerTarget }: EdgeDeclaration): boolean {
+  return spec.target === targetName && spec.innerSource === innerSource && spec.innerTarget === innerTarget;
+}
+
+// Another edge already saying word for word what `edge` would, declared this way.
+export function findIdenticalEdge(edge: ModelEdge, declaration: EdgeDeclaration): EdgeSpec | null {
+  const { label, data } = edge.spec;
+  return declaration.declaredOn.edges.find((spec) => spec !== edge.spec
+    && joinsTheSame(spec, declaration)
+    && spec.label === label
+    && JSON.stringify(spec.data) === JSON.stringify(data)) ?? null;
+}
+
+// Moves an edge's ends, keeping its label and data fields. The edge keeps its place among its
+// node's edges, or joins the end of those of the node it moves to; a flow edge keeps its EdgeSpec
+// object, which is what its look on the canvas layer follows it by. Returns the edge as it now is.
+export function reconnectEdge(edge: ModelEdge, declaration: EdgeDeclaration): ModelEdge {
+  const { declaredOn, targetName, innerSource, innerTarget } = declaration;
+  if (edge.kind === 'error') {
+    const spec = { ...edge.spec, target: targetName };
+    if (declaredOn !== edge.from) setProp(edge.from, 'on_error', null);
+    setProp(declaredOn, 'on_error', serializeEdgeExpression(spec));
+    return { from: declaredOn, spec, kind: 'error' };
+  }
+  Object.assign(edge.spec, { target: targetName, innerSource, innerTarget });
+  if (declaredOn !== edge.from) {
+    deleteEdge(edge);
+    declaredOn.edges.push(edge.spec);
+  }
+  return { from: declaredOn, spec: edge.spec, kind: 'flow' };
 }
 
 // An edge of `fromNode` that says exactly what a new unlabelled one to the same place would.

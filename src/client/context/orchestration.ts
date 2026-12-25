@@ -182,7 +182,6 @@ export function createContextOrchestration(options: ContextOrchestrationOptions)
       const items = FlowDoc.containingItemsForContext(owner.doc, region.block);
       syncMembers(owner, membersNamed(items, region.block.members));
     });
-    options.selectRegion(name);
     return null;
   }
 

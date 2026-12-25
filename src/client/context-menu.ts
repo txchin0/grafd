@@ -6,8 +6,9 @@
 const VIEWPORT_MARGIN = 8;
 const BUTTON_MENU_GAP = 4;
 
+// An `explains` item is there to be read, not picked: it says why the menu asks what it asks.
 export type MenuItem =
-  | { label: string; danger?: boolean; disabled?: boolean; onSelect: () => void }
+  | { label: string; danger?: boolean; disabled?: boolean; explains?: boolean; onSelect: () => void }
   | { separator: true };
 
 // Where the menu's top-left corner goes. A menu anchored under a button must flip about the
@@ -54,6 +55,11 @@ export function createContextMenu(): ContextMenu {
     if (menuTrigger?.contains(target)) return;
     if (!root.contains(target)) close();
   }
+  // A menu taller than the window scrolls under the wheel; anywhere else the wheel moves what the
+  // menu was opened on.
+  function dismissOnOutsideWheel(event: WheelEvent): void {
+    if (!root.contains(event.target as Node)) close();
+  }
   function dismissOnEscape(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
       event.stopPropagation();
@@ -64,14 +70,14 @@ export function createContextMenu(): ContextMenu {
   function addDismissListeners(): void {
     document.addEventListener('pointerdown', dismissOnOutsidePointer, true);
     window.addEventListener('keydown', dismissOnEscape, true);
-    window.addEventListener('wheel', close, true);
+    window.addEventListener('wheel', dismissOnOutsideWheel, true);
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
   }
   function removeDismissListeners(): void {
     document.removeEventListener('pointerdown', dismissOnOutsidePointer, true);
     window.removeEventListener('keydown', dismissOnEscape, true);
-    window.removeEventListener('wheel', close, true);
+    window.removeEventListener('wheel', dismissOnOutsideWheel, true);
     window.removeEventListener('blur', close);
     window.removeEventListener('resize', close);
   }
@@ -89,7 +95,8 @@ export function createContextMenu(): ContextMenu {
       button.textContent = item.label;
       button.classList.toggle('danger', Boolean(item.danger));
       if (item.disabled) {
-        button.classList.add('disabled');
+        button.classList.add(item.explains ? 'explains' : 'disabled');
+        button.disabled = true;
       } else {
         button.addEventListener('click', () => {
           close();
@@ -102,7 +109,7 @@ export function createContextMenu(): ContextMenu {
   }
 
   // Placed at the click point, then nudged back inside the viewport if it would overflow the
-  // right or bottom edge (mirrors positionBesideRect's clamp, against the window here).
+  // right or bottom edge.
   function position(at: MenuAnchor): void {
     const width = root.offsetWidth;
     const height = root.offsetHeight;

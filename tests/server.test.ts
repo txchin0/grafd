@@ -6,6 +6,11 @@ import { WebSocket } from 'ws';
 import { startServer, type StartedServer } from '../src/server/server.js';
 import { imageFilePathFor, inlineImageSourceOf } from '../src/shared/canvas-image.js';
 
+// About when the server's watcher reports a file that has stopped growing.
+const WATCHER_REPORTS_AFTER_MS = 80;
+const OWN_WRITE_SPACING_MS = 7;
+const OWN_WRITE_ROUNDS = 8;
+
 const servers: StartedServer[] = [];
 const tempDirectories: string[] = [];
 
@@ -20,6 +25,10 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close().catch(() => undefined)));
   await Promise.all(tempDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function openSocket(server: StartedServer): Promise<WebSocket> {
   const client = new WebSocket(server.url.replace('http://', 'ws://'));
@@ -344,6 +353,123 @@ describe('websocket rename', () => {
     expect(await waitForRenameResult(client)).toBe(false);
     expect(await filesAt(server)).toEqual(['dir.flow/inner.flow']);
   });
+});
+
+interface Settled {
+  type: 'settled';
+  id: number;
+  path: string;
+  refused?: string;
+}
+
+function sendAndSettle(client: WebSocket, change: { type: 'write' | 'delete'; path: string; text?: string; onlyIfPresent?: boolean }, id = 1): Promise<Settled> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('timed out waiting for the change to settle')), 3000);
+    const listener = (raw: Buffer) => {
+      const message = JSON.parse(raw.toString()) as Settled;
+      if (message.type !== 'settled' || message.id !== id) return;
+      clearTimeout(timeout);
+      client.off('message', listener);
+      resolve(message);
+    };
+    client.on('message', listener);
+    client.send(JSON.stringify({ ...change, id }));
+  });
+}
+
+describe('writes and moves over the websocket', () => {
+  async function started(): Promise<{ server: StartedServer; workspace: string; client: WebSocket }> {
+    const workspace = await makeWorkspace();
+    const server = await startServer({ workspaceRoot: workspace, port: 0, host: '127.0.0.1' });
+    servers.push(server);
+    return { server, workspace, client: await openSocket(server) };
+  }
+
+  it('refuses a name no file may have, for a write, a layer and a rename, and says why', async () => {
+    const { server, workspace, client } = await started();
+    for (const [index, name] of ['bad:name?*.flow', 'bad:x.flow', 'what now?.flow', 'con.flow', 'dot..flow', 'bad:x.flow.canvas.json'].entries()) {
+      const settled = await sendAndSettle(client, { type: 'write', path: name, text: 'A\n' }, index + 1);
+      expect(settled.refused, name).toEqual(expect.any(String));
+    }
+    client.send(JSON.stringify({ type: 'rename', from: 'main.flow', to: 'what now?.flow' }));
+    expect(await waitForRenameResult(client)).toBe(false);
+    expect(await readdir(workspace)).toEqual(['main.flow']);
+    expect(await filesAt(server)).toEqual(['main.flow']);
+  });
+
+  it('answers a write it made, and one it could not make with the reason', async () => {
+    const { workspace, client } = await started();
+    expect((await sendAndSettle(client, { type: 'write', path: 'new/a.flow', text: 'A\n' })).refused).toBeUndefined();
+    expect(await readFile(path.join(workspace, 'new', 'a.flow'), 'utf8')).toBe('A\n');
+    await mkdir(path.join(workspace, 'taken.flow'));
+    expect((await sendAndSettle(client, { type: 'write', path: 'taken.flow', text: 'A\n' }, 2)).refused).toMatch(/folder/);
+    expect((await sendAndSettle(client, { type: 'write', path: '../out.flow', text: 'A\n' }, 3)).refused).toMatch(/inside the workspace/);
+  });
+
+  it('does not bring back a deleted file for a client saving what it thought was there', async () => {
+    const { workspace, client } = await started();
+    await rm(path.join(workspace, 'main.flow'));
+    const listed = waitForFiles(client, (files) => files.length === 0);
+    await sendAndSettle(client, { type: 'write', path: 'main.flow', text: 'A\n', onlyIfPresent: true });
+    await sendAndSettle(client, { type: 'write', path: 'main.flow.canvas.json', text: '{}', onlyIfPresent: true }, 2);
+    expect(await listed).toEqual([]);
+    expect(await readdir(workspace)).toEqual([]);
+  });
+
+  it('moves a file and its layer into a new folder, and tidies away one it empties', async () => {
+    const { workspace, client } = await started();
+    await writeFile(path.join(workspace, 'main.flow.canvas.json'), '{"nodes":{}}');
+    client.send(JSON.stringify({ type: 'rename', from: 'main.flow', to: 'deep/er/main.flow' }));
+    expect(await waitForRenameResult(client)).toBe(true);
+    expect((await readdir(path.join(workspace, 'deep', 'er'))).sort()).toEqual(['main.flow', 'main.flow.canvas.json']);
+    client.send(JSON.stringify({ type: 'rename', from: 'deep/er/main.flow', to: 'main.flow' }));
+    expect(await waitForRenameResult(client)).toBe(true);
+    expect((await readdir(workspace)).sort()).toEqual(['main.flow', 'main.flow.canvas.json']);
+  });
+});
+
+// Where the file system allows them, files with odd names were made by other tools and stay usable.
+describe.skipIf(process.platform === 'win32')('a file already there under an odd name', () => {
+  it('still opens and saves', async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(path.join(workspace, 'what now?.flow'), 'A\n');
+    const server = await startServer({ workspaceRoot: workspace, port: 0, host: '127.0.0.1' });
+    servers.push(server);
+    const client = await openSocket(server);
+    expect((await sendAndSettle(client, { type: 'write', path: 'what now?.flow', text: 'B\n', onlyIfPresent: true })).refused).toBeUndefined();
+    expect(await readFile(path.join(workspace, 'what now?.flow'), 'utf8')).toBe('B\n');
+  });
+});
+
+describe('a client writing one file again and again', () => {
+  // The watcher reports the first write while the next is landing. Reading the file then finds the
+  // first write's text, or half of the next, under the next one's hash; sent back to the client as
+  // another tool's edit, it would replace what the client had just written.
+  it('is never sent its own writes back as somebody else\'s', async () => {
+    const workspace = await makeWorkspace();
+    const server = await startServer({ workspaceRoot: workspace, port: 0, host: '127.0.0.1' });
+    servers.push(server);
+    const client = await openSocket(server);
+    const sentBack: string[] = [];
+    client.on('message', (raw: Buffer) => {
+      const message = JSON.parse(raw.toString()) as { type?: string; path?: string };
+      if (message.type === 'file') sentBack.push(message.path!);
+    });
+
+    const filler = 'x'.repeat(200_000);
+    for (let round = 0; round < OWN_WRITE_ROUNDS; round++) {
+      const layerPath = `flow-${round}.flow.canvas.json`;
+      client.send(JSON.stringify({ type: 'write', path: layerPath, text: `{"round":"first ${filler}"}` }));
+      await pause(WATCHER_REPORTS_AFTER_MS);
+      for (let write = 0; write < 12; write++) {
+        client.send(JSON.stringify({ type: 'write', path: layerPath, text: `{"round":"${write} ${filler}"}` }));
+        await pause(OWN_WRITE_SPACING_MS);
+      }
+    }
+    await pause(WATCHER_REPORTS_AFTER_MS * 3);
+    client.close();
+    expect(sentBack).toEqual([]);
+  }, 20_000);
 });
 
 describe('canvas layers', () => {

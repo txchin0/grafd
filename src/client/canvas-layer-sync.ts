@@ -37,11 +37,12 @@ import {
   type CapturedRegionVisuals,
   type CapturedVisuals,
   type DocumentIdentities,
+  type EdgeVisual,
   type NodeShape,
   type NodeTextSize,
 } from '../shared/canvas-layer.js';
 import { adoptOrphanedEdgeLooks, followOutsideEdit } from '../shared/canvas-layer-reconcile.js';
-import { edgeStyleOf, setEdgeStyle, type EdgeBend, type EdgeStyle, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
+import { edgeStyleOf, setEdgeStyle, type EdgeStyle, type EdgeStylePatch } from '../shared/canvas-edge-style.js';
 import { regionStyleOf, setRegionStyle, type RegionStyle, type RegionStylePatch } from '../shared/canvas-region-style.js';
 import type { CarriedDrawings } from '../shared/canvas-drawings.js';
 import type { ContextBlock, FlowDocument, FlowNode } from '../shared/flow-format.js';
@@ -77,8 +78,13 @@ export interface CanvasLayerSync {
   setShape(owner: DocumentOwner, node: FlowNode, shape: NodeShape): boolean;
   setTextSize(owner: DocumentOwner, node: FlowNode, textSize: NodeTextSize): boolean;
   setEdgeStyle(owner: DocumentOwner, edge: ModelEdge, patch: EdgeStylePatch): boolean;
-  // Many edges' bends in one layer write, as an arrange lays them; null straightens an edge.
-  setEdgeBends(owner: DocumentOwner, bends: readonly { edge: ModelEdge; bend: EdgeBend | null }[]): boolean;
+  // An edge's look as the layer holds it, to be given to the edge again once it has moved where
+  // nothing the layer is keyed by follows it; null when it is drawn in defaults.
+  edgeLookOf(owner: DocumentOwner, edge: ModelEdge): EdgeVisual | null;
+  // The look an edge brings along, changed by `patch`.
+  giveEdgeLook(owner: DocumentOwner, edge: ModelEdge, look: EdgeVisual, patch: EdgeStylePatch): boolean;
+  // Many edges' styles in one layer write, as an arrange routes them.
+  setEdgeStyles(owner: DocumentOwner, edits: readonly { edge: ModelEdge; patch: EdgeStylePatch }[]): boolean;
   setRegionStyle(owner: DocumentOwner, block: ContextBlock, patch: RegionStylePatch): boolean;
   // Drawing edits, each its own undoable action — or part of the one already open, so a stroke
   // moved or deleted with nodes lands in the same undo step. False when there was no layer.
@@ -201,14 +207,28 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
     return key != null && editLayer(owner.path, (layer) => setEdgeStyle(layer, key, patch, edge.kind));
   }
 
-  function setEdgeBends(owner: DocumentOwner, bends: readonly { edge: ModelEdge; bend: EdgeBend | null }[]): boolean {
-    const keyed = bends.flatMap(({ edge, bend }) => {
+  function edgeLookOf(owner: DocumentOwner, edge: ModelEdge): EdgeVisual | null {
+    const key = edgeLayerKey(owner.doc, edge);
+    const look = key == null ? undefined : layers.layerFor(owner.path)?.edges[key];
+    return look ? { ...look } : null;
+  }
+
+  function giveEdgeLook(owner: DocumentOwner, edge: ModelEdge, look: EdgeVisual, patch: EdgeStylePatch): boolean {
+    const key = edgeLayerKey(owner.doc, edge);
+    return key != null && editLayer(owner.path, (layer) => {
+      layer.edges[key] = { ...look };
+      setEdgeStyle(layer, key, patch, edge.kind);
+    });
+  }
+
+  function setEdgeStyles(owner: DocumentOwner, edits: readonly { edge: ModelEdge; patch: EdgeStylePatch }[]): boolean {
+    const keyed = edits.flatMap(({ edge, patch }) => {
       const key = edgeLayerKey(owner.doc, edge);
-      return key == null ? [] : [{ key, bend, kind: edge.kind }];
+      return key == null ? [] : [{ key, patch, kind: edge.kind }];
     });
     if (keyed.length === 0) return false;
     return editLayer(owner.path, (layer) => {
-      for (const { key, bend, kind } of keyed) setEdgeStyle(layer, key, { bend }, kind);
+      for (const { key, patch, kind } of keyed) setEdgeStyle(layer, key, patch, kind);
     });
   }
 
@@ -317,7 +337,9 @@ export function createCanvasLayerSync(session: () => EditSession, layers: Canvas
     setShape,
     setTextSize,
     setEdgeStyle: setEdgeStyleOf,
-    setEdgeBends,
+    edgeLookOf,
+    giveEdgeLook,
+    setEdgeStyles,
     setRegionStyle: setRegionStyleOf,
     editDrawings,
     drawingsAreEditable,

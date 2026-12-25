@@ -2,7 +2,7 @@
 // judged on the files the workspace holds afterwards — the move, the membership it implied, the
 // canvas layer, and the one undo step that puts all of it back.
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseFlow, type FlowNode } from '../src/shared/flow-format.js';
 import { allNodes, contextBlockNamed } from '../src/client/flow-doc.js';
 import type { Point } from '../src/client/geometry.js';
@@ -456,5 +456,147 @@ describe('a description with line breaks', () => {
     await editor.settle();
     expect(editor.workspace.file('checkout.flow')).toContain('description: "Cart\\nPayment"');
     expect(editor.workspace.file(FLOW_PATH)).not.toContain('description');
+  });
+});
+
+// Two nodes joined by an edge, the first of them standing for another file with words of its own.
+const LINKED_FLOW = `---
+name: Linked
+---
+
+Login
+  id: login-1
+  pos: 200, 200, 200, 88
+  expand: [Login](login.flow)
+  -> Home
+
+Home
+  id: home-1
+  pos: 800, 200, 200, 88
+`;
+
+const LOGIN_FLOW = `---
+name: Login
+description: "Email and password"
+---
+`;
+
+function openLinkedFlow(): Promise<HeadlessEditor> {
+  return createHeadlessEditor({ [FLOW_PATH]: LINKED_FLOW, 'login.flow': LOGIN_FLOW }, { open: FLOW_PATH });
+}
+
+describe('opening an editor on an edge', () => {
+  const lineOf = (editor: HeadlessEditor): Point => {
+    const { view } = editor.core;
+    const { path } = view.edgeGeometryOf(view.model.edges[0])!;
+    return path[Math.floor(path.length * 0.3)];
+  };
+
+  it('takes one click, on its line, its grip or an end dot, and leaves the caret alone', async () => {
+    const editor = await openLinkedFlow();
+    const { view } = editor.core;
+    await editor.click(lineOf(editor));
+    await editor.click(view.edgeAnchor(view.model.edges[0]));
+    const endDot = view.affordances().find(({ kind }) => kind === 'edge-end-handle')!;
+    await editor.click(endDot.point);
+    expect(editor.inspected).toEqual(Array.from({ length: 3 }, () => ({ kind: 'edge', focusLabel: false })));
+  });
+
+  it('is ready for the label after a double-click', async () => {
+    const editor = await openLinkedFlow();
+    await editor.doubleClick(lineOf(editor));
+    expect(editor.inspected.at(-1)).toEqual({ kind: 'edge', focusLabel: true });
+  });
+
+  it('never follows a drag, wherever on the edge it began', async () => {
+    const editor = await openLinkedFlow();
+    const from = lineOf(editor);
+    await editor.drag([from, { x: from.x, y: from.y + 60 }]);
+    const grip = editor.core.view.edgeAnchor(editor.core.view.model.edges[0]);
+    await editor.drag([grip, { x: grip.x, y: grip.y + 60 }]);
+    expect(editor.inspected).toEqual([]);
+  });
+});
+
+describe('the description of a node that stands for another file', () => {
+  it('is that file\'s own, which an edit made on the node says', async () => {
+    const editor = await openLinkedFlow();
+    const { core, workspace } = editor;
+    const node = core.findNode('login-1')!;
+    await core.ensureExpandTarget(node);
+    expect(core.describedFileOf(node)).toBe('login.flow');
+    expect(core.describedFileOf(core.findNode('home-1')!)).toBeNull();
+
+    const notice = vi.spyOn(core.view, 'flashNotice');
+    core.applyDescriptionEditInPlace(node, 'Single sign-on');
+    await editor.settle();
+    expect(workspace.file('login.flow')).toContain('description: "Single sign-on"');
+    expect(workspace.file(FLOW_PATH)).not.toContain('Single sign-on');
+    expect(notice).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('login.flow'));
+  });
+
+  it('goes unremarked when it is the node\'s own', async () => {
+    const editor = await openLinkedFlow();
+    const notice = vi.spyOn(editor.core.view, 'flashNotice');
+    editor.core.applyDescriptionEditInPlace(editor.core.findNode('home-1')!, 'Where a visit starts');
+    await editor.settle();
+    expect(editor.workspace.file(FLOW_PATH)).toContain('Where a visit starts');
+    expect(notice).not.toHaveBeenCalled();
+  });
+});
+
+describe('an empty graph', () => {
+  it('is empty until it holds a node, a region or a drawing', async () => {
+    const steps: [act: (editor: HeadlessEditor) => unknown, stillEmpty: boolean][] = [
+      [(editor) => editor.core.view.stepZoom(1), true],
+      [(editor) => editor.doubleClick({ x: 0, y: 0 }), false],
+      [(editor) => {
+        editor.setTool('context');
+        return editor.drag([{ x: 0, y: 0 }, { x: 300, y: 200 }]);
+      }, false],
+      [(editor) => {
+        editor.setTool('draw');
+        return editor.drag([{ x: 0, y: 0 }, { x: 60, y: 20 }]);
+      }, false],
+    ];
+    for (const [act, stillEmpty] of steps) {
+      const editor = await createHeadlessEditor({ [FLOW_PATH]: '---\nname: Blank\n---\n' }, { open: FLOW_PATH });
+      expect(editor.core.graphOnScreenIsEmpty()).toBe(true);
+      await act(editor);
+      await editor.settle();
+      expect(editor.core.graphOnScreenIsEmpty()).toBe(stillEmpty);
+      disposeHeadlessEditor();
+    }
+  });
+
+  it('can be a subgraph as well as a file', async () => {
+    const editor = await openLinkedFlow();
+    expect(editor.core.graphOnScreenIsEmpty()).toBe(false);
+    const dive = editor.core.openExpand(editor.core.findNode('login-1')!);
+    await editor.settle();
+    await dive;
+    expect(editor.core.openFlow()?.path).toBe('login.flow');
+    expect(editor.core.graphOnScreenIsEmpty()).toBe(true);
+  });
+});
+
+describe('renaming a region', () => {
+  const targetNamed = (editor: HeadlessEditor, name: string): RegionTarget => {
+    const { doc, path } = editor.core.openFlow()!;
+    return { block: contextBlockNamed(doc, name)!, doc, path };
+  };
+
+  it('keeps it selected when it was, and otherwise leaves the selection alone', async () => {
+    const editor = await openRegionedFlow();
+    const { view, contextOps } = editor.core;
+    view.selectRegion('Auth');
+    contextOps.renameRegion(targetNamed(editor, 'Auth'), 'Session');
+    await editor.settle();
+    expect(view.selected.regions().map((context) => context.block.name)).toEqual(['Session']);
+
+    view.select(editor.core.findNode('b-1')!);
+    contextOps.renameRegion(targetNamed(editor, 'Session'), 'Account');
+    await editor.settle();
+    expect(view.selected.all().map((item) => item.kind)).toEqual(['node']);
   });
 });

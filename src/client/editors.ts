@@ -1,8 +1,9 @@
-// Floating DOM overlays for editing a node (title, description, shape, advanced properties), an
-// edge (label, subgraph refinements, colour, data schema) and a region (description, references,
-// colour and background). Overlays anchor to canvas geometry and are repositioned after every
-// render. Shapes, colours and backgrounds live in the file's canvas layer rather than in the
-// .flow, so they go through their own context calls.
+// The DOM editors for a node (title, description, shape, behaviour), an edge (label, subgraph
+// refinements, colour, data schema) and a region (name, description, references, colour and
+// background), which share the docked inspector (inspector.ts), and the inline editors that overlay
+// the canvas, which anchor to its geometry and are repositioned after every render. Shapes, colours
+// and backgrounds live in the file's canvas layer rather than in the .flow, so they go through
+// their own context calls.
 // Field changes mutate the document immediately through the context callbacks; external file
 // updates refresh unfocused fields only, so in-progress typing is never clobbered.
 
@@ -15,7 +16,6 @@ import {
   formatListValue,
   type EdgeDataField,
   type FlowNode,
-  type Rect,
   type Reference,
 } from '../shared/flow-format.js';
 import type { NodeShape, NodeTextSize } from '../shared/canvas-layer.js';
@@ -36,10 +36,11 @@ import {
   createShapePicker,
   createTextSizePicker,
 } from './visual-pickers.js';
+import { DEFAULT_EDGE_COLORS } from './canvas/default-colors.js';
 import type { EdgeStyle, EdgeStylePatch } from '../shared/canvas-edge-style.js';
 import type { RegionStyle, RegionStylePatch } from '../shared/canvas-region-style.js';
 import { refuseEdgeLabelQuotes, refuseReservedNameCharacters } from './name-input.js';
-import { COMMANDS_PAST_EDITOR_CONTROLS, commandForKey } from './editor-commands.js';
+import { createInspector } from './inspector.js';
 
 export interface EditorContext {
   view: CanvasView;
@@ -65,6 +66,9 @@ export interface EditorContext {
   // External expand targets store description and references in the target file's preamble.
   descriptionOf(node: FlowNode): string;
   applyDescriptionEdit(node: FlowNode, text: string): void;
+  previewDescription(node: FlowNode | null, typed: string | null): void;
+  applyDescriptionEditInPlace(node: FlowNode, text: string): void;
+  describedFileOf(node: FlowNode): string | null;
   referencesOf(node: FlowNode): Reference[];
   applyReferencesEdit(node: FlowNode, references: Reference[]): void;
   linkContext(): LinkContext;
@@ -91,19 +95,19 @@ export interface EditorContext {
 
 export interface Editors {
   openNodeEditor(node: FlowNode, options?: { focusTitle?: boolean }): void;
-  openEdgeEditor(edge: ModelEdge): void;
+  openEdgeEditor(edge: ModelEdge, options?: { focusLabel?: boolean }): void;
   openRegionEditor(region: RegionTarget): void;
   openTitleEditor(node: FlowNode): void;
   openDescriptionEditor(node: FlowNode): void;
   openRegionNameEditor(region: RegionTarget, rename?: RenameRegion): void;
   openTextEditor(request: TextEditRequest): void;
   closeAll(): void;
+  // The node, edge and region editors, leaving whatever is being typed on the canvas open.
+  closeObjectEditors(): void;
   reposition(): void;
   refreshFromDoc(): void;
   editingNode(): FlowNode | null;
 }
-
-const EDITOR_GAP = 14;
 
 function elementById<T extends HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -111,10 +115,9 @@ function elementById<T extends HTMLElement>(id: string): T {
 
 export function createEditors(context: EditorContext): Editors {
   const elements = {
-    container: elementById<HTMLDivElement>('canvas-container'),
-    nodeEditor: elementById<HTMLDivElement>('node-editor'),
     title: elementById<HTMLInputElement>('ne-title'),
     description: elementById<HTMLTextAreaElement>('ne-description'),
+    descriptionNote: elementById<HTMLParagraphElement>('ne-description-note'),
     expand: elementById<HTMLInputElement>('ne-expand'),
     onError: elementById<HTMLInputElement>('ne-on-error'),
     updates: elementById<HTMLInputElement>('ne-updates'),
@@ -128,8 +131,8 @@ export function createEditors(context: EditorContext): Editors {
     updatesOptions: elementById<HTMLDataListElement>('ne-updates-options'),
     updatesError: elementById<HTMLParagraphElement>('ne-updates-error'),
     nodeContexts: elementById<HTMLParagraphElement>('ne-contexts'),
-    regionEditor: elementById<HTMLDivElement>('region-editor'),
-    regionName: elementById<HTMLParagraphElement>('re-name'),
+    regionName: elementById<HTMLInputElement>('re-name'),
+    regionNameError: elementById<HTMLParagraphElement>('re-name-error'),
     regionDescription: elementById<HTMLTextAreaElement>('re-description'),
     regionReferenceRows: elementById<HTMLDivElement>('re-reference-rows'),
     regionAddReference: elementById<HTMLButtonElement>('re-add-reference'),
@@ -138,7 +141,6 @@ export function createEditors(context: EditorContext): Editors {
     regionColorChoices: elementById<HTMLDivElement>('re-color'),
     regionFillColorChoices: elementById<HTMLDivElement>('re-fill-color'),
     regionFillChoices: elementById<HTMLDivElement>('re-fill'),
-    edgeEditor: elementById<HTMLDivElement>('edge-editor'),
     edgeLabel: elementById<HTMLInputElement>('ee-label'),
     edgeInnerSource: elementById<HTMLSelectElement>('ee-inner-source'),
     edgeInnerTarget: elementById<HTMLSelectElement>('ee-inner-target'),
@@ -156,7 +158,9 @@ export function createEditors(context: EditorContext): Editors {
     resetEnds: elementById<HTMLButtonElement>('ee-reset-ends'),
   };
 
+  const inspector = createInspector({ view: context.view, close: closeAll });
   refuseReservedNameCharacters(elements.title);
+  refuseReservedNameCharacters(elements.regionName);
   refuseEdgeLabelQuotes(elements.edgeLabel);
   const titleEditor = createTitleEditor(context);
   const descriptionEditor = createDescriptionEditor(context);
@@ -171,7 +175,6 @@ export function createEditors(context: EditorContext): Editors {
       const node = editingNode();
       if (node) context.applyReferencesEdit(node, references);
     },
-    afterRowAdded: () => reposition(),
   });
 
   const regionReferenceRows = createReferenceRows({
@@ -181,7 +184,6 @@ export function createEditors(context: EditorContext): Editors {
     commit: (references) => {
       if (editingRegion) context.applyRegionReferencesEdit(editingRegion, references);
     },
-    afterRowAdded: () => reposition(),
   });
 
   const shapePicker = createShapePicker(elements.shapeChoices, (shape) => {
@@ -214,6 +216,7 @@ export function createEditors(context: EditorContext): Editors {
 
   function fillEdgeStyle(edge: ModelEdge): void {
     const style = context.edgeStyleOf(edge);
+    colorSwatches.showDefaultAs(DEFAULT_EDGE_COLORS[edge.kind]);
     colorSwatches.fill(style.color);
     lineStylePicker.fill(style.line);
     startHeadPicker.fill(style.startHead);
@@ -257,30 +260,31 @@ export function createEditors(context: EditorContext): Editors {
     return editingEdgeReference ? context.findEdge(editingEdgeReference) : null;
   }
 
-  function openTitleEditor(node: FlowNode): void {
-    regionNameEditor.close();
-    textEditor.close();
+  function closeInlineEditors(): void {
+    titleEditor.close();
     descriptionEditor.close();
+    textEditor.close();
+    regionNameEditor.close();
+  }
+
+  function closeObjectEditors(): void {
     closeNodeEditor();
     closeEdgeEditor();
     closeRegionEditor();
+  }
+
+  function openTitleEditor(node: FlowNode): void {
+    closeAll();
     titleEditor.open(node);
   }
 
   function openDescriptionEditor(node: FlowNode): void {
-    regionNameEditor.close();
-    textEditor.close();
-    titleEditor.close();
-    closeNodeEditor();
-    closeEdgeEditor();
-    closeRegionEditor();
+    closeAll();
     descriptionEditor.open(node);
   }
 
   function openRegionNameEditor(region: RegionTarget, rename?: RenameRegion): void {
-    closeNodeEditor();
-    closeEdgeEditor();
-    closeRegionEditor();
+    closeObjectEditors();
     titleEditor.close();
     descriptionEditor.close();
     textEditor.close();
@@ -288,16 +292,14 @@ export function createEditors(context: EditorContext): Editors {
   }
 
   function openNodeEditor(node: FlowNode, { focusTitle = false }: { focusTitle?: boolean } = {}): void {
-    titleEditor.close();
-    descriptionEditor.close();
-    regionNameEditor.close();
-    closeEdgeEditor();
-    closeRegionEditor();
-    editingNodeId = node.id;
-    elements.referenceRows.replaceChildren();
+    closeInlineEditors();
+    if (editingNodeId !== node.id) {
+      closeObjectEditors();
+      editingNodeId = node.id;
+      elements.referenceRows.replaceChildren();
+    }
     fillNodeFields(node);
-    elements.nodeEditor.classList.remove('hidden');
-    reposition();
+    inspector.show('node', node.id, context.view.rect(node));
     void context.ensureExpandTarget(node).then(() => {
       if (editingNodeId === node.id) fillNodeFields(node);
     });
@@ -310,6 +312,7 @@ export function createEditors(context: EditorContext): Editors {
   function fillNodeFields(node: FlowNode): void {
     setUnlessFocused(elements.title, node.name);
     setUnlessFocused(elements.description, context.descriptionOf(node));
+    fillDescriptionNote(context.describedFileOf(node));
     setUnlessFocused(elements.expand, getProp(node, 'expand') ?? '');
     fillExpandOptions(node);
     setUnlessFocused(elements.onError, getProp(node, 'on_error') ?? '');
@@ -324,16 +327,23 @@ export function createEditors(context: EditorContext): Editors {
     elements.inlineExpand.classList.toggle('hidden', lacksExpand);
   }
 
+  function fillDescriptionNote(describedFile: string | null): void {
+    elements.descriptionNote.textContent = describedFile == null
+      ? ''
+      : `This is ${describedFile}'s own description. Editing it, or the references below, changes that file.`;
+    elements.descriptionNote.classList.toggle('hidden', describedFile == null);
+  }
+
   // Read access is implicit and not editable here: the regions listing this node, plus whatever
   // the file inherits (R37). An inherited provider is marked, since a member carrying `expand`
   // passes what it reads into its own expansion (R39).
   function fillReadableContexts(node: FlowNode): void {
     const readable = context.readableContexts(node);
-    const named = readable.map((entry) => (entry.inherited ? `${entry.name} (inherited)` : entry.name));
+    const named = readable.map((entry) => (entry.inherited ? `${entry.name} (from the graph above)` : entry.name));
     const passesDown = readable.length > 0 && getProp(node, 'expand') != null;
     elements.nodeContexts.textContent = readable.length === 0
-      ? 'reads no region'
-      : `reads ${named.join(', ')}${passesDown ? ' — its expansion inherits them' : ''}`;
+      ? 'Not in any region.'
+      : `Can use what these regions share: ${named.join(', ')}.${passesDown ? ' So can the subgraph inside it.' : ''}`;
     elements.updatesOptions.replaceChildren(...readable.map((entry) => {
       const option = document.createElement('option');
       option.value = entry.name;
@@ -346,9 +356,11 @@ export function createEditors(context: EditorContext): Editors {
   // something else is shown as the error it is, and the fix is membership — never widened here.
   function reportUnreadableUpdates(node: FlowNode, readableNames: string[]): void {
     const unreadable = parseListValue(getProp(node, 'updates')).filter((name) => !readableNames.includes(name));
-    showUpdatesError(unreadable.length === 0
-      ? null
-      : `${unreadable.join(', ')} is not readable by "${node.name}". Drag the node into that region to give it access.`);
+    showUpdatesError(unreadable.length === 0 ? null : outsideRegionsMessage(node, unreadable));
+  }
+
+  function outsideRegionsMessage(node: FlowNode, regionNames: string[]): string {
+    return `"${node.name}" is not in ${regionNames.join(', ')}. Drag it into that region first.`;
   }
 
   function showUpdatesError(message: string | null): void {
@@ -372,23 +384,40 @@ export function createEditors(context: EditorContext): Editors {
     );
   }
 
-  // A region has no title of its own here: the name is edited in place on the canvas, and `pos`
-  // is not a field at all — an area is what the user drew, not a number to type (R36).
+  // `pos` is not a field at all — an area is what the user drew, not a number to type (R36).
   function openRegionEditor(region: RegionTarget): void {
-    titleEditor.close();
-    descriptionEditor.close();
-    regionNameEditor.close();
-    closeNodeEditor();
-    closeEdgeEditor();
-    editingRegion = region;
-    elements.regionReferenceRows.replaceChildren();
+    closeInlineEditors();
+    if (editingRegion?.block !== region.block) {
+      closeObjectEditors();
+      editingRegion = region;
+      showRegionNameError(null);
+      elements.regionReferenceRows.replaceChildren();
+    }
     fillRegionFields(region);
-    elements.regionEditor.classList.remove('hidden');
-    reposition();
+    inspector.show('region', region.block, context.view.regionRectOfBlock(region.block));
+  }
+
+  // A refused name stays in the field beside the reason until it is typed over.
+  function commitRegionName(): void {
+    const region = editingRegion;
+    if (!region) return;
+    const refusal = elements.regionName.value === region.block.name
+      ? null
+      : context.renameRegion(region, elements.regionName.value);
+    showRegionNameError(refusal?.rejected ?? null);
+    if (!refusal) elements.regionName.value = region.block.name;
+  }
+
+  let regionNameIsRefused = false;
+
+  function showRegionNameError(reason: string | null): void {
+    regionNameIsRefused = reason != null;
+    elements.regionNameError.textContent = reason ?? '';
+    elements.regionNameError.classList.toggle('hidden', reason == null);
   }
 
   function fillRegionFields(region: RegionTarget): void {
-    elements.regionName.textContent = `region: ${region.block.name}`;
+    if (!regionNameIsRefused) setUnlessFocused(elements.regionName, region.block.name);
     setUnlessFocused(elements.regionDescription, context.regionDescriptionOf(region));
     regionReferenceRows.fill(context.regionReferencesOf(region));
     fillRegionMembers(region);
@@ -407,7 +436,7 @@ export function createEditors(context: EditorContext): Editors {
       if (exists) button.addEventListener('click', () => context.selectMember(region, memberName));
       else {
         button.classList.add('missing');
-        button.title = 'No node of this name is declared in this file';
+        button.title = 'There is no node of this name in this file';
       }
       entry.appendChild(button);
       return entry;
@@ -415,35 +444,41 @@ export function createEditors(context: EditorContext): Editors {
     if (region.block.members.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'field-note';
-      empty.textContent = 'No nodes yet — nothing can read this region.';
+      empty.textContent = 'No nodes yet.';
       elements.regionMembers.appendChild(empty);
     }
   }
 
   function closeRegionEditor(): void {
+    if (!editingRegion) return;
+    commitRegionName();
     editingRegion = null;
-    elements.regionEditor.classList.add('hidden');
+    inspector.hide();
   }
 
-  function openEdgeEditor(edge: ModelEdge): void {
-    titleEditor.close();
-    descriptionEditor.close();
-    regionNameEditor.close();
-    closeNodeEditor();
-    closeRegionEditor();
-    editingEdgeReference = edge;
-    elements.edgeLabel.value = edge.spec.label ?? '';
-    elements.edgeDataRows.replaceChildren();
-    fillRefinementSelects(edge);
-    fillEdgeStyle(edge);
-    fillDataFields(edge);
-    elements.edgeEditor.classList.remove('hidden');
-    reposition();
-    elements.edgeLabel.focus();
-    elements.edgeLabel.select();
+  function openEdgeEditor(edge: ModelEdge, { focusLabel = false }: { focusLabel?: boolean } = {}): void {
+    closeInlineEditors();
+    if (!editingEdgeReference || !FlowDoc.isSameEdge(editingEdgeReference, edge)) {
+      closeObjectEditors();
+      editingEdgeReference = edge;
+      elements.edgeDataRows.replaceChildren();
+    }
+    fillEdgeFields(edge);
+    inspector.show('edge', FlowDoc.edgeIdentityOf(edge), context.view.edgeBounds(edge));
+    if (focusLabel) {
+      elements.edgeLabel.focus();
+      elements.edgeLabel.select();
+    }
     void Promise.all([context.ensureInnerTargets(edge), context.ensureInnerSources(edge)]).then(() => {
       if (editingEdgeReference && FlowDoc.isSameEdge(editingEdgeReference, edge)) fillRefinementSelects(edge);
     });
+  }
+
+  function fillEdgeFields(edge: ModelEdge): void {
+    setUnlessFocused(elements.edgeLabel, edge.spec.label ?? '');
+    fillRefinementSelects(edge);
+    fillEdgeStyle(edge);
+    fillDataFields(edge);
   }
 
   function fillRefinementSelects(edge: ModelEdge): void {
@@ -451,13 +486,13 @@ export function createEditors(context: EditorContext): Editors {
       elements.edgeInnerSource,
       edge.kind === 'flow' ? context.innerSourceOptions(edge) : [],
       edge.spec.innerSource,
-      '(exit point)',
+      'Leaves the subgraph where it ends',
     );
     fillRefinementSelect(
       elements.edgeInnerTarget,
       edge.kind === 'flow' ? context.innerTargetOptions(edge) : [],
       edge.spec.innerTarget,
-      '(entry point)',
+      'Enters the subgraph where it starts',
     );
   }
 
@@ -502,7 +537,7 @@ export function createEditors(context: EditorContext): Editors {
   function createDataFieldRow(field: EdgeDataField): HTMLDivElement {
     const row = document.createElement('div');
     row.className = 'data-row';
-    const key = createDataFieldInput('key', field.key);
+    const key = createDataFieldInput('name', field.key);
     const type = createDataFieldInput('type', field.type);
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -559,7 +594,7 @@ export function createEditors(context: EditorContext): Editors {
   function closeNodeEditor(): void {
     commitPendingNodeFields();
     editingNodeId = null;
-    elements.nodeEditor.classList.add('hidden');
+    inspector.hide();
   }
 
   function commitPendingNodeFields(): void {
@@ -582,19 +617,20 @@ export function createEditors(context: EditorContext): Editors {
     }
     if (!onErrorChanged && !updatesChanged) return;
     context.applyEdit(node, () => {
-      if (onErrorChanged) setProp(node, 'on_error', elements.onError.value.trim() || null);
+      if (onErrorChanged) setProp(node, 'on_error', FlowDoc.errorHandlerValueOf(elements.onError.value));
       if (updatesChanged) setProp(node, 'updates', updatesEntries.length ? formatListValue(updatesEntries) : null);
     });
   }
 
   function closeEdgeEditor(): void {
+    if (!editingEdgeReference) return;
     const edge = editingEdge();
     if (edge && (elements.edgeLabel.value.trim() || null) !== (edge.spec.label ?? null)) {
       context.applyEdgeLabelEdit(edge, elements.edgeLabel.value);
     }
     if (edge) commitPendingDataFields(edge);
     editingEdgeReference = null;
-    elements.edgeEditor.classList.add('hidden');
+    inspector.hide();
   }
 
   function openTextEditor(request: TextEditRequest): void {
@@ -605,13 +641,8 @@ export function createEditors(context: EditorContext): Editors {
   // A canvas click closes every editor in pointerdown, before the browser fires blur — so the
   // inline editors must commit here or the blur that would have committed never runs.
   function closeAll(): void {
-    titleEditor.close();
-    descriptionEditor.close();
-    textEditor.close();
-    regionNameEditor.close();
-    closeNodeEditor();
-    closeEdgeEditor();
-    closeRegionEditor();
+    closeInlineEditors();
+    closeObjectEditors();
   }
 
   function reposition(): void {
@@ -619,33 +650,13 @@ export function createEditors(context: EditorContext): Editors {
     descriptionEditor.reposition();
     textEditor.reposition();
     regionNameEditor.reposition();
-    if (editingRegion) {
-      const rect = context.view.regionRectOfBlock(editingRegion.block);
-      if (rect) positionBesideRect(elements.regionEditor, context.view.worldRectToScreen(rect));
-      else closeRegionEditor();
-    }
-    const node = editingNode();
-    if (node) positionBesideRect(elements.nodeEditor, context.view.worldRectToScreen(context.view.rect(node)));
-    const edge = editingEdge();
-    if (edge && context.view.edgeGeometryOf(edge)) {
-      const mid = context.view.worldToScreen(context.view.edgeAnchor(edge));
-      positionBesideRect(elements.edgeEditor, { x: mid.x, y: mid.y, w: 0, h: 0 });
-    }
+    if (editingRegion && !context.view.regionRectOfBlock(editingRegion.block)) abandonGoneRegion();
   }
 
-  function positionBesideRect(editorElement: HTMLElement, screenRect: Rect): void {
-    const containerBounds = elements.container.getBoundingClientRect();
-    const editorWidth = editorElement.offsetWidth || 264;
-    const editorHeight = editorElement.offsetHeight || 180;
-
-    let left = screenRect.x + screenRect.w + EDITOR_GAP;
-    if (left + editorWidth > containerBounds.width - 8) {
-      left = screenRect.x - editorWidth - EDITOR_GAP;
-    }
-    left = Math.max(8, Math.min(left, containerBounds.width - editorWidth - 8));
-    const top = Math.max(8, Math.min(screenRect.y, containerBounds.height - editorHeight - 8));
-    editorElement.style.left = `${Math.round(left)}px`;
-    editorElement.style.top = `${Math.round(top)}px`;
+  // The region left the canvas while it was being edited, so nothing typed has anywhere to go.
+  function abandonGoneRegion(): void {
+    editingRegion = null;
+    inspector.hide();
   }
 
   function refreshFromDoc(): void {
@@ -664,9 +675,7 @@ export function createEditors(context: EditorContext): Editors {
     if (editingEdgeReference && !edge) {
       closeEdgeEditor();
     } else if (edge) {
-      fillRefinementSelects(edge);
-      fillEdgeStyle(edge);
-      fillDataFields(edge);
+      fillEdgeFields(edge);
     }
     reposition();
   }
@@ -702,7 +711,9 @@ export function createEditors(context: EditorContext): Editors {
   });
 
   elements.onError.addEventListener('change', () => {
-    applyToNode((node) => setProp(node, 'on_error', elements.onError.value.trim() || null));
+    const value = FlowDoc.errorHandlerValueOf(elements.onError.value);
+    elements.onError.value = value ?? '';
+    applyToNode((node) => setProp(node, 'on_error', value));
   });
 
   // Typing a provider the node cannot read would be a claim the file cannot back, and membership
@@ -716,9 +727,7 @@ export function createEditors(context: EditorContext): Editors {
     const refused = entries.filter((name) => !readableNames.includes(name));
     context.applyEdit(node, () => setProp(node, 'updates', kept.length ? formatListValue(kept) : null));
     elements.updates.value = kept.join(', ');
-    showUpdatesError(refused.length === 0
-      ? null
-      : `${refused.join(', ')} is not readable by "${node.name}". Drag the node into that region to give it access.`);
+    showUpdatesError(refused.length === 0 ? null : outsideRegionsMessage(node, refused));
   });
 
   elements.entrypoint.addEventListener('change', () => {
@@ -774,7 +783,6 @@ export function createEditors(context: EditorContext): Editors {
     const row = createDataFieldRow({ key: '', type: '' });
     elements.edgeDataRows.append(row);
     row.querySelector('input')?.focus();
-    reposition();
   });
 
   elements.deleteEdge.addEventListener('click', () => {
@@ -784,13 +792,11 @@ export function createEditors(context: EditorContext): Editors {
     context.applyEditNow(edge.from, () => FlowDoc.deleteEdge(edge));
   });
 
-  // Text fields keep their own undo and select-all — the app's handler ignores keys typed into them.
-  for (const editorElement of [elements.nodeEditor, elements.edgeEditor]) {
-    editorElement.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') closeAll();
-      if (!reachesCanvasPastEditor(event)) event.stopPropagation();
-    });
-  }
+  elements.regionName.addEventListener('change', commitRegionName);
+  elements.regionName.addEventListener('input', () => showRegionNameError(null));
+  elements.regionName.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') commitRegionName();
+  });
 
   elements.regionDescription.addEventListener('input', () => {
     if (editingRegion) {
@@ -814,13 +820,9 @@ export function createEditors(context: EditorContext): Editors {
     openRegionNameEditor,
     openTextEditor,
     closeAll,
+    closeObjectEditors,
     reposition,
     refreshFromDoc,
     editingNode,
   };
-}
-
-function reachesCanvasPastEditor(event: KeyboardEvent): boolean {
-  const command = commandForKey(event);
-  return command !== null && COMMANDS_PAST_EDITOR_CONTROLS.has(command);
 }

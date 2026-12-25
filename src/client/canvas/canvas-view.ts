@@ -21,21 +21,24 @@ import type { ContextBlock, FlowDocument, FlowNode, Rect } from '../../shared/fl
 import { DEFAULT_ROUGHNESS } from '../../shared/manifest.js';
 import { DEFAULT_DRAWING_STYLE, type CanvasDrawing, type DrawingStyle } from '../../shared/canvas-drawings.js';
 import type { DrawingTransform } from '../../shared/drawing-geometry.js';
+import { IMAGE_KIND } from '../../shared/canvas-image.js';
 import { TEXT_KIND, type TextDrawing } from '../../shared/canvas-text.js';
 import { canvasLineMeasurer, drawingAsCarried, type LineMeasurer } from './text-drawing-layout.js';
 import {
+  displayGhostRectOf,
   displayRectOf,
   displayRects,
   findNodeById,
   isSameEdge,
   regionRectOf,
+  type EdgeDeclaration,
   type FlowModel,
   type GhostNode,
   type MembershipChange,
   type ModelContext,
   type ModelEdge,
 } from '../flow-doc.js';
-import { distanceBetween, easeInOutCubic, lerp, rectCenter, rectContains, type Point } from '../geometry.js';
+import { boundsOfPoints, distanceBetween, easeInOutCubic, lerp, rectCenter, rectContains, type Point } from '../geometry.js';
 import { boundsOfRects, padRect } from '../../shared/rect-math.js';
 import { distanceToEdgePath, type EdgeGeometry } from './edge-path.js';
 import { drawnShapeOf, edgeEndpointsOf, edgePathBounds, type EdgeGeometryMap } from './edge-layout.js';
@@ -45,23 +48,21 @@ import { ARROW_KIND, type ArrowDrawing } from '../../shared/canvas-arrow.js';
 import { beginEdgeBend, gripContains } from './edge-bend-gesture.js';
 import { canBendAlong } from './edge-bend.js';
 import type { EdgeBend, EdgeEnd } from '../../shared/canvas-edge-style.js';
-import { shapeBorderPointToward, shapeTextBox } from './node-shapes.js';
-import { BADGE_HIT_RADIUS, nodeBadges, type BadgeHit } from './node-badges.js';
-import { ScenePainter } from './scene-painter.js';
+import { layOutNodeFace } from './node-face.js';
+import { shapeBorderPointToward } from './node-shapes.js';
+import { BADGE_HIT_RADIUS, nearestBadgeWithin, nodeBadges, type BadgeHit } from './node-badges.js';
+import { regionInkOf, ScenePainter, type ScenePainterOptions } from './scene-painter.js';
 import {
   FRAME_TITLE_FONT_PX,
   descriptionBandOf,
   frameTitleBand,
-  layOutNodeText,
-  nodeTypography,
   regionLabelBand,
   titleBandOf,
-  type NodeTextLayout,
 } from './node-metrics.js';
-import { nodeTextSizeIn } from '../model-visuals.js';
 import { regionRectDuringResize } from './region-gestures.js';
 import { hitRegionAt } from './region-hit-test.js';
 import { hitDrawingAt, worldBoundsOf } from './drawing-hit-test.js';
+import { shownDrawingIn, shownDrawingsOf } from './drawing-displacement.js';
 import { storedDrawingKey, type DrawingMove, type DrawingSelection, type StoredDrawing } from './drawing-selection.js';
 import {
   CanvasSelection,
@@ -102,21 +103,24 @@ import { GridPainter } from './grid-painter.js';
 import { createImageCache, decodeImageInBrowser, type ImageCache, type ImageDecoder } from './image-cache.js';
 import {
   inverseTransformPoint,
+  modelsOnScreen,
   transformPoint,
   transformRect,
   type ExpansionLayer,
   type FrameExpansion,
   type FrameTransform,
+  type LayoutOptions,
 } from './expansion.js';
 
 import { PanGesture, PinchGesture } from './gestures/camera-gestures.js';
 import { CreateGesture, GhostPressGesture, MarqueeGesture, type CreatingTool } from './gestures/canvas-gestures.js';
 import type { EdgeDrop } from './gestures/edge-drop.js';
-import { EdgeBendDrag, EdgeEndDrag, PortDragGesture } from './gestures/edge-gestures.js';
+import { EdgeBendDrag, EdgeEndDrag, EdgePress, PortDragGesture } from './gestures/edge-gestures.js';
 import type { CanvasGesture, GestureHost, Movable } from './gestures/gesture.js';
 import { SELECTION_LINE_WIDTH_PX } from './gestures/gesture-overlays.js';
 import { ArrowDrag, ArrowEndDrag, StrokeDrag } from './gestures/ink-gestures.js';
 import { MoveGesture } from './gestures/move-gesture.js';
+import { NudgeGesture } from './gestures/nudge-gesture.js';
 import {
   DrawingResizeGesture,
   NodeResizeGesture,
@@ -139,7 +143,6 @@ export type DrawStyle = DrawingStyle;
 export interface LaidOutText {
   text: TextDrawing;
   transform: FrameTransform;
-  selection: DrawingSelection;
 }
 
 // The selection when it is exactly one thing (soleSelection): one node, region or edge, or the
@@ -264,7 +267,7 @@ interface HeldScene {
 interface DrawnNodeText {
   model: FlowModel;
   expansion: FrameExpansion | null;
-  textBox: Rect;
+
   toWorld(rect: Rect): Rect;
 }
 
@@ -292,6 +295,8 @@ type SceneTransition =
 // graph that will own the new node — world space at the top level, frame-local space
 // whenever a frame host comes with them.
 export interface CanvasActions {
+  // A press is about to change things in place: whatever edit is still pending is to be finished.
+  settleEdits?(): void;
   createNode(rect: Rect, frameHost: FlowNode | null): void;
   quickCreateNode(point: Point, frameHost: FlowNode | null): void;
   nodeClicked(node: FlowNode): void;
@@ -318,14 +323,15 @@ export interface CanvasActions {
   createRegion(rect: Rect, frameHost: FlowNode | null, memberNames: string[]): void;
   regionClicked(region: RegionTarget): void;
   completeEdge(fromNode: FlowNode, drop: EdgeDrop): void;
+  edgeClicked(edge: ModelEdge): void;
+  // Double-clicked: opened as a click opens it, ready for its label to be typed.
   editEdge(edge: ModelEdge): void;
   // Null takes the bend away, returning the edge to its automatic route.
   bendEdge(edge: ModelEdge, bend: EdgeBend | null): void;
   // Pins the angle one end of the edge meets its node at.
   pinEdgeEnd(edge: ModelEdge, end: EdgeEnd, angle: number): void;
-  // Takes the edge out of the .flow and leaves a free arrow running from `points[0]` to
-  // `points[1]` in its place, in the coordinate space of the graph the edge is drawn in.
-  detachEdge(edge: ModelEdge, points: [Point, Point], frameHost: FlowNode | null): void;
+  // Moves one end of the edge to where `declaration` says the edge now runs, with the bend it keeps.
+  reconnectEdge(edge: ModelEdge, end: EdgeEnd, declaration: EdgeDeclaration, bend: EdgeBend | null): void;
   // Points are in the coordinate space of the graph that will own the arrow.
   createArrow(points: [Point, Point], frameHost: FlowNode | null, style: DrawStyle): void;
   // `point` is in the arrow's own model's units.
@@ -435,6 +441,8 @@ export interface SnapshotRequest {
   pixelRatio: number;
   background: string | null;
   grid: boolean;
+  // Where the pictures drawn come from, for a canvas that cannot take decoded pixels.
+  images?(src: string): CanvasImageSource | null;
 }
 
 function targetForCanvas(canvas: HTMLCanvasElement, viewport: ViewportSize, pixelRatio: number): RenderTarget {
@@ -584,6 +592,7 @@ export class CanvasView {
     });
     window.addEventListener('blur', () => {
       this.spaceDown = false;
+      this.actions.settleEdits?.();
       this.abandonGesture();
       this.activePointers.clear();
       this.awaitingPointerRelease = false;
@@ -666,8 +675,14 @@ export class CanvasView {
     this.updateCursor(this.hoverPoint ?? undefined);
   }
 
+  private layoutUnderGesture(): LayoutOptions {
+    const { gesture } = this;
+    if (!gesture) return {};
+    return { holdDrawings: true, ...(gesture.regionsIfLetGo ? { restingRegions: (model) => gesture.regionsIfLetGo!(model) } : {}) };
+  }
+
   private layoutDisplayGeometry(model: FlowModel): void {
-    this.expansionLayer.layout(model, performance.now());
+    this.expansionLayer.layout(model, performance.now(), this.layoutUnderGesture());
     this.expansionLayer.collectLoci(model);
   }
 
@@ -682,6 +697,12 @@ export class CanvasView {
   pointerOrViewportCenter(): Point {
     const viewportCenter = { x: this.viewport.width / 2, y: this.viewport.height / 2 };
     return this.hoverPoint ?? this.screenToWorld(viewportCenter);
+  }
+
+  // The graph shown under `frameHost`, or the one on screen, laid out as the canvas shows it.
+  graphShownUnder(frameHost: FlowNode | null): FlowModel {
+    if (!this.model.display) this.refreshDisplayGeometry();
+    return frameHost ? this.expansionLayer.frameFor(frameHost)?.model ?? this.model : this.model;
   }
 
   // Which graph a point on the canvas belongs to, the point in that graph's own coordinates, and
@@ -720,6 +741,16 @@ export class CanvasView {
     return this.edgeGeometry.get(edge) ?? null;
   }
 
+  // The world rect an edge is drawn within, or the one around the nodes it joins until it has been.
+  edgeBounds(edge: ModelEdge): Rect {
+    const path = this.edgeGeometryOf(edge)?.path;
+    const drawn = path && boundsOfPoints(path);
+    if (drawn) return transformRect(drawn, this.edgeModelTransform(edge));
+    const source = this.rect(edge.from);
+    if (!edge.to) return source;
+    return boundsOfRects([source, 'ghost' in edge.to ? edge.to.pos : this.rect(edge.to)])!;
+  }
+
   edgeAnchor(edge: ModelEdge): Point {
     const geometry = this.edgeGeometryOf(edge);
     const mid = geometry ? geometry.grip : rectCenter(this.rect(edge.from));
@@ -732,6 +763,12 @@ export class CanvasView {
   // and the context menu share.
   pressTargetKindAt(world: Point, shiftKey = false): PressTargetKind {
     return this.pressTargetAt(world, { creating: this.createsOnPress(shiftKey) }).kind;
+  }
+
+  // Whether a press at `world` would land on one of a node's badges, which answer a click themselves.
+  pressesBadgeAt(world: Point): boolean {
+    const target = this.pressTargetAt(world, { creating: false });
+    return target.kind === 'node' && target.badge != null;
   }
 
   // Where every affordance on screen sits, from the geometry its press is tested against: the
@@ -934,9 +971,9 @@ export class CanvasView {
 
   // Draws the scene onto a caller-owned canvas at an arbitrary resolution, framed exactly
   // like zoom-to-fit. Editing chrome (selection, ports, gesture overlay) is deliberately
-  // omitted, and the draw is synchronous rather than rAF-queued so the caller can read the
-  // pixels back the moment this returns.
-  renderSnapshot({ canvas, viewport, pixelRatio, background, grid }: SnapshotRequest): void {
+  // omitted, buttons included, and the draw is synchronous rather than rAF-queued so the caller can
+  // read the pixels back the moment this returns.
+  renderSnapshot({ canvas, viewport, pixelRatio, background, grid, images }: SnapshotRequest): void {
     const previousTarget = this.target;
     const previousEdgeGeometry = this.edgeGeometry;
     this.target = targetForCanvas(canvas, viewport, pixelRatio);
@@ -953,13 +990,17 @@ export class CanvasView {
       }
       if (grid) {
         ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-        this.drawGrid(view, this.diveDepth);
+        this.drawGrid(view, this.diveDepth, 1, new GridPainter(() => canvas.ownerDocument.createElement('canvas')));
       }
       ctx.setTransform(
         pixelRatio * view.scale, 0, 0, pixelRatio * view.scale,
         pixelRatio * view.x, pixelRatio * view.y,
       );
-      this.scenePainter(NO_HIDDEN_TITLES).drawScene(this.model);
+      this.scenePainter(NO_HIDDEN_TITLES, {
+        drawsButtons: false,
+        selectedEdges: [],
+        ...(images ? { images } : {}),
+      }).drawScene(this.model);
     } finally {
       this.target = previousTarget;
       this.edgeGeometry = previousEdgeGeometry;
@@ -1108,6 +1149,7 @@ export class CanvasView {
       this.finishSceneTransition();
       return;
     }
+    this.actions.settleEdits?.();
     const screen = this.eventPoint(event);
     const world = this.screenToWorld(screen);
     this.canvas.setPointerCapture(event.pointerId);
@@ -1187,6 +1229,33 @@ export class CanvasView {
     }
   }
 
+  // Moves everything selected that a drag can carry by `distance`, in the units of the graph it is
+  // drawn in, as one drag of it would. Presses in a row carry on one run, written as one move once
+  // `finishNudge` ends it. False when there is nothing to move, or something else is under way.
+  nudgeSelection(distance: Point): boolean {
+    if (this.sceneTransition) return false;
+    if (this.gesture instanceof NudgeGesture && !this.gesture.carriesTheSelection()) this.finishNudge();
+    if (!this.gesture) {
+      this.layOutNow();
+      this.gesture = NudgeGesture.ofSelection(this.gestureHost);
+    }
+    if (!(this.gesture instanceof NudgeGesture)) return false;
+    this.gesture.nudge(distance);
+    return true;
+  }
+
+  isNudging(): boolean {
+    return this.gesture instanceof NudgeGesture;
+  }
+
+  finishNudge(): void {
+    if (!(this.gesture instanceof NudgeGesture)) return;
+    const nudge = this.gesture;
+    this.gesture = null;
+    nudge.finish();
+    this.requestRender();
+  }
+
   // Shift on a handle, grip or end dot means what shift on the thing it belongs to means: adding it
   // to the selection or taking it out. A port keeps shift for itself — drawing an edge from it with
   // shift keeps the selection. Whether the press was answered here.
@@ -1207,6 +1276,11 @@ export class CanvasView {
         return true;
       case 'arrow-end-handle':
         this.pressDrawing(target.drawing, world, screen, true);
+        return true;
+      // There is nothing yet to add to a selection, and shift never makes anything, so a ghost is
+      // canvas to it.
+      case 'ghost':
+        this.pressCanvas(world, screen, true, false);
         return true;
       default:
         return false;
@@ -1290,7 +1364,7 @@ export class CanvasView {
       return;
     }
     this.selectOnly(item);
-    this.gesture = this.edgeBendGrabbedAt(pressed, world, screen);
+    this.gesture = this.edgeBendGrabbedAt(pressed, world, screen) ?? new EdgePress(this.gestureHost, pressed, screen);
   }
 
   // The bend grip, like a node's or a region's corner handles (R52), belongs to an edge that is the
@@ -1314,20 +1388,28 @@ export class CanvasView {
 
   private pressRegion(region: ModelContext, world: Point, screen: Point, shiftKey: boolean): void {
     // A press on a region closes open editors at press time, whether or not it becomes a drag
-    // — the same contract a node press has.
+    // — the same contract a node press has. Closing one can commit a new name, which rebuilds the
+    // model under the region just hit.
     this.actions.canvasClicked();
-    this.pressToSelectAndMove(selectedRegion(region), world, screen, shiftKey);
+    const pressed = this.model.contexts.find((context) => context.block === region.block) ?? region;
+    this.pressToSelectAndMove(selectedRegion(pressed), world, screen, shiftKey);
   }
 
   private pressCanvas(world: Point, screen: Point, shiftKey: boolean, creating: boolean): void {
+    const finishesNaming = this.isNamingInPlace();
     if (!shiftKey) {
       this.selected.clear();
       this.actions.canvasClicked();
     }
     this.gesture = creating
-      ? new CreateGesture(this.gestureHost, this.tool as CreatingTool, world)
+      ? new CreateGesture(this.gestureHost, this.tool as CreatingTool, world, finishesNaming)
       : new MarqueeGesture(this.gestureHost, world);
     this.requestRender();
+  }
+
+  private isNamingInPlace(): boolean {
+    const { nodeId, descriptionNodeId, regionName } = this.hiddenTitles;
+    return nodeId != null || descriptionNodeId != null || regionName != null;
   }
 
   private isInsideMovingFrame(host: FlowNode | null, moving: ReadonlySet<FlowNode>): boolean {
@@ -1435,8 +1517,9 @@ export class CanvasView {
   }
 
   private onDoubleClick(event: MouseEvent): void {
-    // A pen or arrow tapped twice is drawing, not asking for a node or an editor.
-    if (this.sceneTransition || this.drawsOverEverything()) return;
+    // A pen or arrow tapped twice is drawing, not asking for a node or an editor, and two quick
+    // shift-clicks are both about the selection.
+    if (this.sceneTransition || this.drawsOverEverything() || event.shiftKey) return;
     const world = this.screenToWorld(this.eventPoint(event));
     // Edges win over nodes so edges inside unfolded frames stay editable — a frame always
     // contains its subgraph's edges.
@@ -1616,7 +1699,7 @@ export class CanvasView {
   }
 
   private hitGhost(world: Point): GhostNode | null {
-    return this.model.ghosts.find((ghost) => rectContains(ghost.pos, world)) ?? null;
+    return this.model.ghosts.find((ghost) => rectContains(displayGhostRectOf(this.model, ghost), world)) ?? null;
   }
 
   // Ports sit where the node's outline crosses the lines from its centre to the midpoints of
@@ -1745,11 +1828,9 @@ export class CanvasView {
     for (let index = model.nodes.length - 1; index >= 0; index -= 1) {
       const node = model.nodes[index];
       const hitRadius = BADGE_HIT_RADIUS / Math.min(this.screenScaleOf(node), 1);
-      for (const badge of nodeBadges(model, node, this.expansionLayer.isOpen(node.id))) {
-        if (Math.hypot(world.x - badge.x, world.y - badge.y) <= hitRadius) {
-          return { kind: badge.kind, node };
-        }
-      }
+      const isBroken = this.expansionLayer.linkIsBroken(node, model);
+      const badge = nearestBadgeWithin(nodeBadges(model, node, this.expansionLayer.isOpen(node.id), isBroken), world, hitRadius);
+      if (badge) return { kind: badge.kind, node };
       const expansion = model.display?.expansions.get(node);
       const inside = expansion ? this.pointInsideFrame(expansion, world) : null;
       if (expansion && inside) {
@@ -1838,7 +1919,7 @@ export class CanvasView {
     });
   }
 
-  private scenePainter(hiddenTitles: HiddenCanvasTitles): ScenePainter {
+  private scenePainter(hiddenTitles: HiddenCanvasTitles, overrides: Partial<ScenePainterOptions> = {}): ScenePainter {
     return new ScenePainter({
       regionRects: this.gesture?.regionRects?.(),
       drawingTransforms: this.drawingTransformsInFlight(),
@@ -1852,6 +1933,7 @@ export class CanvasView {
       edgeGeometry: this.edgeGeometry,
       expansions: this.expansionLayer,
       images: (src) => this.images.imageFor(src),
+      ...overrides,
     });
   }
 
@@ -1859,6 +1941,12 @@ export class CanvasView {
   // any still had to be. A snapshot drawn before then shows placeholders where the pictures will be.
   imagesSettled(): Promise<boolean> {
     return this.images.whenSettled();
+  }
+
+  // Every picture drawn in the graph on screen and the subgraphs unfolded in it, by its source.
+  imageSourcesShown(): string[] {
+    const drawings = modelsOnScreen(this.model).flatMap((model) => model.visuals?.drawings() ?? []);
+    return [...new Set(drawings.flatMap((drawing) => (drawing.kind === IMAGE_KIND ? [drawing.src] : [])))];
   }
 
   // For when the workspace changes under the canvas: what a source draws depends on the workspace
@@ -1878,10 +1966,7 @@ export class CanvasView {
       return;
     }
 
-    const expansionState = this.expansionLayer.layout(this.model, performance.now());
-    this.expansionLayer.collectLoci(this.model);
-    this.holdLaidOutDrawings();
-    this.selected.resolve(this.resolversOnceLaidOut());
+    const expansionState = this.layOutNow();
     const painter = this.scenePainter(this.hiddenTitles);
     const dpr = this.devicePixelRatio;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1899,6 +1984,16 @@ export class CanvasView {
 
     this.actions.afterRender?.();
     if (expansionState.animating) this.requestRender();
+  }
+
+  // Lays out every frame as it is now and finds the selection in them: what a paint draws, and
+  // what anything measuring the canvas between two paints has to measure.
+  private layOutNow(): { animating: boolean } {
+    const expansionState = this.expansionLayer.layout(this.model, performance.now(), this.layoutUnderGesture());
+    this.expansionLayer.collectLoci(this.model);
+    this.holdLaidOutDrawings();
+    this.selected.resolve(this.resolversOnceLaidOut());
+    return expansionState;
   }
 
   private renderSceneTransition(transition: SceneTransition, painter: ScenePainter): void {
@@ -1984,8 +2079,8 @@ export class CanvasView {
     if (this.gridIsVisible) this.drawGrid(view, depth, opacity);
   }
 
-  private drawGrid(view: View, depth: number, opacity = 1): void {
-    this.gridPainter.paint(this.ctx, {
+  private drawGrid(view: View, depth: number, opacity = 1, painter = this.gridPainter): void {
+    painter.paint(this.ctx, {
       view,
       viewport: this.viewport,
       pixelRatio: this.devicePixelRatio,
@@ -1995,10 +2090,6 @@ export class CanvasView {
     });
   }
 
-  private layOutNodeText(model: FlowModel, node: FlowNode, rect: Rect): NodeTextLayout {
-    const typography = nodeTypography(nodeTextSizeIn(model, node));
-    return layOutNodeText(this.ctx, node, rect, this.expansionLayer.descriptionFor(node, model.sourcePath), typography);
-  }
 
   // World-space rect and typography of a node's title as drawn, or null when the node is
   // not currently visible. Unfolded frames title their host differently from a plain node,
@@ -2006,7 +2097,7 @@ export class CanvasView {
   titlePlacementOf(node: FlowNode): TitlePlacement | null {
     const drawn = this.drawnNodeTextOf(node);
     if (!drawn) return null;
-    const { model, expansion, textBox } = drawn;
+    const { model, expansion } = drawn;
     if (expansion) {
       return {
         rect: drawn.toWorld(frameTitleBand(this.ctx, node, expansion.frame)),
@@ -2016,9 +2107,10 @@ export class CanvasView {
         screenScale: this.screenScaleOf(node),
       };
     }
+    const { textBox, text } = layOutNodeFace(this.ctx, model, node, this.expansionLayer);
     return {
-      rect: drawn.toWorld(titleBandOf(textBox, this.layOutNodeText(model, node, textBox))),
-      fontPx: nodeTypography(nodeTextSizeIn(model, node)).titleFontPx,
+      rect: drawn.toWorld(titleBandOf(textBox, text)),
+      fontPx: text.typography.titleFontPx,
       align: 'center',
       color: canvasPalette.ink,
       screenScale: this.screenScaleOf(node),
@@ -2031,8 +2123,7 @@ export class CanvasView {
   descriptionPlacementOf(node: FlowNode): DescriptionPlacement | null {
     const drawn = this.drawnNodeTextOf(node);
     if (!drawn || drawn.expansion) return null;
-    const { model, textBox } = drawn;
-    const layout = this.layOutNodeText(model, node, textBox);
+    const { textBox, text: layout } = layOutNodeFace(this.ctx, drawn.model, node, this.expansionLayer);
     return {
       rect: drawn.toWorld(descriptionBandOf(textBox, layout)),
       fontPx: layout.typography.descriptionFontPx,
@@ -2043,8 +2134,7 @@ export class CanvasView {
     };
   }
 
-  // Where a node's text is drawn: the model laying it out, its frame if it is unfolded, the box
-  // the painter lays its text out in (the shape's, which every overlay has to use too), and the
+  // Where a node's text is drawn: the model laying it out, its frame if it is unfolded, and the
   // way back from that model's coordinates to the world's.
   private drawnNodeTextOf(node: FlowNode): DrawnNodeText | null {
     const locus = this.expansionLayer.locusOf(node);
@@ -2053,7 +2143,7 @@ export class CanvasView {
     return {
       model,
       expansion: model.display?.expansions.get(node) ?? null,
-      textBox: shapeTextBox(drawnShapeOf(model, node), displayRectOf(model, node)),
+
       toWorld: (rect) => (locus ? transformRect(rect, locus.transform) : rect),
     };
   }
@@ -2067,7 +2157,7 @@ export class CanvasView {
       rect: regionLabelBand(this.ctx, context.block.name, rect),
       fontPx: FRAME_TITLE_FONT_PX,
       align: 'left',
-      color: canvasPalette.regionStroke,
+      color: regionInkOf(this.model, context.block),
       screenScale: this.view.scale,
     };
   }
@@ -2223,6 +2313,11 @@ export class CanvasView {
     ];
   }
 
+  // For measuring a node's text exactly as it will be painted. Whoever measures sets the font.
+  textMeasuringContext(): CanvasRenderingContext2D {
+    return this.ctx;
+  }
+
   // A drawing under the point, unless something of the graph is there: drawings are painted over
   // everything but never stand in the way of a node. An unfolded frame's empty interior counts as
   // nothing, so the drawings made inside a frame can be picked up.
@@ -2230,7 +2325,7 @@ export class CanvasView {
   // among the drawings.
   private hitTextAbove(world: Point): DrawingSelection | null {
     const hit = this.hitDrawingAbove(this.hitNode(world), world);
-    const drawing = hit && hit.model.visuals?.drawings().find((candidate) => candidate.id === hit.id);
+    const drawing = hit && shownDrawingIn(hit.model, hit.id);
     return drawing?.kind === TEXT_KIND ? hit : null;
   }
 
@@ -2239,9 +2334,9 @@ export class CanvasView {
   // or no longer shown.
   laidOutText(stored: StoredDrawing): LaidOutText | null {
     const surface = this.drawingSurfaces().find((candidate) => isSurfaceStoring(candidate, stored));
-    const drawing = surface?.model.visuals?.drawings().find((candidate) => candidate.id === stored.id);
+    const drawing = surface && shownDrawingIn(surface.model, stored.id);
     if (!surface || drawing?.kind !== TEXT_KIND) return null;
-    return { text: drawing, transform: surface.transform, selection: { model: surface.model, id: stored.id } };
+    return { text: drawing, transform: surface.transform };
   }
 
   // Where the graph under `frameHost` sits in the world, or null when its frame is not unfolded.
@@ -2286,7 +2381,7 @@ export class CanvasView {
     const selectedNodes = new Set(this.model.nodes);
     for (const surface of this.drawingSurfaces()) {
       if (this.isInsideMovingFrame(surface.host, selectedNodes)) continue;
-      for (const drawing of surface.model.visuals?.drawings() ?? []) {
+      for (const drawing of shownDrawingsOf(surface.model)) {
         this.addToSelection(selectedDrawing({ model: surface.model, id: drawing.id }, surfaceKeyOf(surface)));
       }
     }
@@ -2313,7 +2408,7 @@ export class CanvasView {
   private drawingAsLaidOut(item: SelectedOf<'drawing'>, surfaces: readonly ViewDrawingSurface[]): SelectedOf<'drawing'> | null {
     const surface = surfaces.find((candidate) => candidate.model === item.drawing.model)
       ?? surfaces.find((candidate) => surfaceKeyOf(candidate) === item.surfaceKey);
-    const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === item.drawing.id);
+    const laidOut = surface && shownDrawingIn(surface.model, item.drawing.id);
     if (!surface || !laidOut) return null;
     return sameOrNew(item, item.drawing.model, surface.model, (model) => selectedDrawing({ model, id: item.drawing.id }, item.surfaceKey));
   }
@@ -2336,7 +2431,7 @@ export class CanvasView {
     return this.selected.drawings().flatMap((held) => {
       if (this.groupOfDrawing(held).length > 1) return [];
       const surface = surfaces.find((candidate) => candidate.model === held.model);
-      const laidOut = surface?.model.visuals?.drawings().find((candidate) => candidate.id === held.id);
+      const laidOut = surface && shownDrawingIn(surface.model, held.id);
       return surface && laidOut ? [worldBoundsOf(this.drawingAsShown(held, laidOut), surface)] : [];
     });
   }
@@ -2352,7 +2447,7 @@ export class CanvasView {
       if (group.length < 2 || !surface || outlined.has(groupKey)) return [];
       outlined.add(groupKey);
       const members = new Set(group);
-      const memberBounds = (surface.model.visuals?.drawings() ?? [])
+      const memberBounds = shownDrawingsOf(surface.model)
         .filter((drawing) => members.has(drawing.id))
         .map((drawing) => worldBoundsOf(this.drawingAsShown(held, drawing), surface));
       const union = boundsOfRects(memberBounds);
@@ -2383,7 +2478,7 @@ export class CanvasView {
       && drawings.every((held) => held.model === first.model && group.has(held.id));
     if (!isOneWholeGroup) return null;
     const surface = this.surfaceOfModel(first.model);
-    const members = (surface?.model.visuals?.drawings() ?? []).filter((drawing) => group.has(drawing.id));
+    const members = (surface ? shownDrawingsOf(surface.model) : []).filter((drawing) => group.has(drawing.id));
     if (!surface || members.length !== group.size) return null;
     return { surface, drawings: members.map((drawing) => ({ model: first.model, id: drawing.id })), members };
   }
@@ -2501,6 +2596,7 @@ export class CanvasView {
       get drawStyle() { return view.drawStyle; },
       zoomLimits: { min: MIN_SCALE, max: MAX_SCALE },
       requestRender: () => view.requestRender(),
+      flashNotice: (text) => view.flashNotice(text),
       setViewNow: (camera) => view.setViewNow(camera),
       pointerPositions: () => view.activePointers,
       hitNode: (world) => view.hitNode(world),

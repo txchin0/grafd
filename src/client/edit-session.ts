@@ -24,6 +24,15 @@
 //   still name what it used to be called. `runAction` marks the boundary and every commit inside
 //   it records into one step.
 //
+//   A state to go back to — a document is tracked before anything can edit it: the open one when
+//   it opens, one unfolded in a frame when the frame is first drawn, any other just ahead of the
+//   edit. A drag moves things in place and only says so once it is over, so a document first
+//   tracked then would have lost the state an undo has to restore.
+//
+//   One edit at a time — an edit waiting to be written, or still being made (`holdOpen`), is
+//   finished before the next one changes anything, so no step ever holds two of them and steps
+//   stand in the order they were made.
+//
 // A step holds the pre-action text of exactly the documents that action changed, recorded as
 // each one is first written rather than snapshotted up front. An action that loads a file it
 // has never seen — the workspace-wide rename does — would otherwise leave that file out of the
@@ -48,6 +57,9 @@ import * as FlowDoc from './flow-doc.js';
 export type CommitTiming = 'debounce' | 'now';
 
 export const COMMIT_DEBOUNCE_MS = 300;
+// How long an edit held open waits for more of itself. Longer than a keyboard takes to begin
+// repeating a key held down, so holding one is a single run.
+export const HELD_EDIT_IDLE_MS = 600;
 const UNDO_LIMIT = 100;
 
 type ActionId = number;
@@ -74,10 +86,7 @@ type TrackedContent = { kind: 'flow'; doc: FlowDocument } | { kind: 'layer'; lay
 
 interface TrackedDocument {
   content: TrackedContent;
-  // Null while no pre-edit state is known. A drag mutates `pos` in place and only reports the
-  // move once it is over, so a document first registered at that point has nothing to diff
-  // against and its next commit must write unconditionally. A layer's state is always known.
-  committed: FileState | null;
+  committed: FileState;
   // The file still holds what was read, which says the same as `committed` in another form —
   // other line endings, or without the ids and layout the editor assigns on load. The next
   // commit writes the canonical text, but records no undo step for it: undoing it would only
@@ -128,6 +137,7 @@ export class EditSession {
   private replacements = 0;
   private nextActionId = 1;
   private currentAction: ActionId | null = null;
+  private held: { finish: () => void; timer: ReturnType<typeof setTimeout> } | null = null;
 
   constructor({
     writeFile,
@@ -152,7 +162,50 @@ export class EditSession {
   // already running, so an action assembled from smaller ones stays one step.
   runAction<T>(body: () => T): T {
     if (this.currentAction != null) return body();
+    this.settle();
     return this.runInAction(this.nextActionId++, body);
+  }
+
+  // Runs one edit to a document. An edit written at once is an action. One that waits on the
+  // debounce is typing: it joins the typing before it, and anything else pending is settled first.
+  runEdit(timing: CommitTiming, edit: () => void): void {
+    if (this.currentAction == null && timing === 'debounce') {
+      this.finishHeldEdit();
+      this.commitPendingWhere((action) => action != null);
+      edit();
+      return;
+    }
+    this.runAction(edit);
+  }
+
+  // Finishes whatever edit is still under way or waiting to be written, each as the step it is.
+  // Anything about to change a document in place calls this first; a change made while an earlier
+  // one was pending would be written, and undone, as part of it.
+  settle(): void {
+    this.finishHeldEdit();
+    this.commitPendingWhere(() => true);
+  }
+
+  // Keeps an edit made of quick repeats — a run of arrow-key presses — open until they stop.
+  // `finish` writes it. It runs once: when nothing has held it again for a while, or as soon as
+  // anything else is about to be edited, undone or read back.
+  holdOpen(finish: () => void): void {
+    clearTimeout(this.held?.timer);
+    this.held = { finish, timer: setTimeout(() => this.finishHeldEdit(), HELD_EDIT_IDLE_MS) };
+  }
+
+  private finishHeldEdit(): void {
+    const held = this.held;
+    if (!held) return;
+    clearTimeout(held.timer);
+    this.held = null;
+    held.finish();
+  }
+
+  private commitPendingWhere(matches: (action: ActionId | null) => boolean): void {
+    for (const [path, entry] of [...this.tracked]) {
+      if (entry.timer !== undefined && matches(entry.pendingAction ?? null)) this.commitPending(path);
+    }
   }
 
   // Hands the rest of the current action to work that finishes in a later turn. Called outside
@@ -162,6 +215,7 @@ export class EditSession {
     const generation = this.replacements;
     return {
       resume: <T>(body: () => T): T | undefined => {
+        this.finishHeldEdit();
         if (generation !== this.replacements) return undefined;
         return this.runInAction(action, body);
       },
@@ -178,7 +232,7 @@ export class EditSession {
     return content?.kind === 'layer' ? content.layer : null;
   }
 
-  // Null for an untracked path, an unknown baseline, and a layer with no file alike.
+  // Null for an untracked path and a layer with no file alike.
   committedTextAt(path: string): string | null {
     const committed = this.tracked.get(path)?.committed;
     return typeof committed === 'string' ? committed : null;
@@ -218,10 +272,13 @@ export class EditSession {
     return layer;
   }
 
-  // Register a document loaded by someone else (the expansion layer's lazy fetch) ahead of
-  // mutating it, so its pre-edit text becomes the baseline the first undo restores.
+  // Register a document loaded by someone else (the expansion layer's lazy fetch) before anything
+  // can mutate it, so its pre-edit text becomes the baseline the first undo restores. Laid out
+  // first, as every commit is: a baseline without the positions the editor gives on load would
+  // make an edit of them.
   trackWithBaseline(path: string, doc: FlowDocument): void {
     if (this.tracked.has(path)) return;
+    FlowDoc.ensureLayoutEverywhere(doc);
     this.tracked.set(path, { content: { kind: 'flow', doc }, committed: serializeFlow(doc) });
     this.observer?.tracked(path, doc);
   }
@@ -234,19 +291,16 @@ export class EditSession {
     this.tracked.set(path, { content: { kind: 'layer', layer }, committed: serializeCanvasLayer(layer) ?? ABSENT_FILE });
   }
 
-  // Register a document that has already been mutated in place, where no pre-edit text can be
-  // recovered. Its next commit always writes, and records nothing into the step: there is no
-  // prior state to put back, so that first commit is not undoable — the usual entry is a drag
-  // on a frame document the session has not tracked yet (commitMovesFor).
-  trackWithoutBaseline(path: string, doc: FlowDocument): void {
-    if (this.tracked.has(path)) return;
-    this.tracked.set(path, { content: { kind: 'flow', doc }, committed: null });
-    this.observer?.tracked(path, doc);
+  // Whether an edit is still waiting out its debounce.
+  hasPendingCommit(): boolean {
+    return [...this.tracked.values()].some((entry) => entry.timer != null);
   }
 
   // Stop tracking a path whose file is gone — and its canvas layer, which went with it —
-  // cancelling anything pending against either.
+  // cancelling anything pending against either. The history lets go of both too: a step that put
+  // either back would bring back a file that was deleted.
   forget(path: string): void {
+    this.dropFromHistory(new Set([path, canvasLayerPathOf(path)]));
     for (const trackedPath of [path, canvasLayerPathOf(path)]) {
       const entry = this.tracked.get(trackedPath);
       if (!entry) continue;
@@ -283,6 +337,13 @@ export class EditSession {
   forgetHistory(): void {
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+  }
+
+  private dropFromHistory(paths: ReadonlySet<string>): void {
+    for (const stack of [this.undoStack, this.redoStack]) {
+      for (const step of stack) for (const path of paths) step.before.delete(path);
+      stack.splice(0, stack.length, ...stack.filter((step) => step.before.size > 0));
+    }
   }
 
   private moveEntry(from: string, to: string): void {
@@ -327,7 +388,7 @@ export class EditSession {
   // Runs as an action of its own when none is open, so the layer writes the observer makes for
   // this commit land in the same undo step as the write itself.
   commit(path: string): void {
-    this.runAction(() => {
+    this.runInAction(this.currentAction ?? this.nextActionId++, () => {
       const entry = this.tracked.get(path);
       if (!entry) return;
       clearTimeout(entry.timer);
@@ -338,7 +399,7 @@ export class EditSession {
         if (entry.fileUnnormalized) this.writeCommitted(path, entry, state);
         return;
       }
-      if (entry.committed != null) this.recordPreActionState(path, entry.committed);
+      this.recordPreActionState(path, entry.committed);
       this.writeCommitted(path, entry, state);
     });
   }
@@ -374,6 +435,7 @@ export class EditSession {
   }
 
   flush(): void {
+    this.finishHeldEdit();
     for (const path of [...this.tracked.keys()]) this.commitPending(path);
   }
 
@@ -427,6 +489,8 @@ export class EditSession {
   // Forgets every document and the whole history — the paths mean different files after a
   // workspace switch, and nothing pending may outlive them.
   reset(): void {
+    clearTimeout(this.held?.timer);
+    this.held = null;
     for (const entry of this.tracked.values()) clearTimeout(entry.timer);
     this.tracked.clear();
     this.undoStack.length = 0;

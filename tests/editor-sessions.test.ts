@@ -12,6 +12,7 @@ import fc from 'fast-check';
 import { CURSOR_GRABS, type CanvasCursor, type PressTargetKind, type Tool } from '../src/client/canvas/canvas-view.js';
 import type { Point } from '../src/client/geometry.js';
 import { createHeadlessEditor, disposeHeadlessEditor, type HeadlessEditor } from './editor-harness.js';
+import { isNudgeCommand } from '../src/client/editor-commands.js';
 import { SESSION_FLOW_PATH, sessionWorkspaceFiles } from './session-fixtures.js';
 import { defaultEdgeStyle } from '../src/shared/canvas-edge-style.js';
 import { defaultRegionStyle } from '../src/shared/canvas-region-style.js';
@@ -35,7 +36,7 @@ import {
   type SessionAction,
   type TargetPick,
 } from './session-actions.js';
-import { createRepeatedPasteCheck, expectationViolations, graphOnScreen, regionFramesOnScreen, selectionOf } from './session-expectations.js';
+import { createRepeatedPasteCheck, expectationViolations, graphOnScreen, regionFramesOnScreen, selectionOf, thingsOnScreen } from './session-expectations.js';
 import {
   contentChanged,
   contentOf,
@@ -45,13 +46,14 @@ import {
   selectionViolations,
   stalePaintViolations,
   undoViolations,
+  unwrittenEditViolations,
   type Violation,
 } from './session-invariants.js';
 
 const SESSION_RUNS = Number(process.env.SESSION_RUNS ?? 60);
-// A session takes a few milliseconds; the allowance grows with the count so a deep search is not
+// A session takes about a tenth of a second on a busy machine; the allowance grows with the count so a deep search is not
 // cut off by the runner's default timeout.
-const SESSION_TIMEOUT_MS = Math.max(30_000, SESSION_RUNS * 60);
+const SESSION_TIMEOUT_MS = Math.max(60_000, SESSION_RUNS * 400);
 const MAX_SESSION_LENGTH = 12;
 const MAX_PREFIX_LENGTH = 6;
 // A drag long enough to clear every snap and dead zone, short enough to stay near what it grabbed.
@@ -94,12 +96,19 @@ const RENAME_A_GRAPH_BLOCK_OUTSIDE = 2;
 const PINNED_EDGE = 2;
 const RELABEL_THE_PINNED_EDGE: SessionAction = { type: 'relabel-edge', edge: PINNED_EDGE, label: TYPED_LABELS.indexOf('yes') };
 const SELECT_AN_EDGE: SessionAction = { type: 'click', target: { kind: 'edge-line', index: 0, nudge: { x: 0, y: 0 } }, shift: false };
+// The hosts' badges in the order the fixture declares them: each one's open, then its expand.
+const UNFOLD_DELTA: SessionAction = { type: 'click', target: { kind: 'badge', index: 1, nudge: { x: 0, y: 0 } }, shift: false };
+const UNFOLD_EXTERNAL: SessionAction = { type: 'click', target: { kind: 'badge', index: 3, nudge: { x: 0, y: 0 } }, shift: false };
 const FIRST_NODE_TO_EMPTY_CANVAS: SessionAction = {
   type: 'drag',
   from: { kind: 'node', index: 0, nudge: { x: 0, y: 0 } },
   to: { kind: 'empty', index: 0, nudge: { x: 0, y: 0 } },
   shift: false,
 };
+// The fixture's subgraph host, and its menu's entries by their place among those that can be picked.
+const SUBGRAPH_HOST: TargetPick = { kind: 'node', index: 3, nudge: { x: 0, y: 0 } };
+const EXTRACT_THE_SUBGRAPH: SessionAction = { type: 'menu', target: SUBGRAPH_HOST, choice: 7 };
+const UNFOLD_THE_SUBGRAPH: SessionAction = { type: 'menu', target: SUBGRAPH_HOST, choice: 6 };
 const CURSOR_REGRESSIONS: [SessionAction[], Tool, TargetPick][] = [
   // The cursor stayed plain over a stroke the press then dragged.
   [[], 'select', ON_A_STROKE],
@@ -200,7 +209,7 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
   // With Delta unfolded, resizing region Nested by its top side wrote the frame the warp painted
   // around Beta, moving its left side too.
   [[
-    { type: 'click', target: { kind: 'badge', index: 7, nudge: { x: 0, y: 0 } }, shift: false },
+    UNFOLD_DELTA,
     { type: 'grab-affordance', owner: { kind: 'region-border', index: 4, nudge: { x: 0, y: 0 } }, affordance: NORTH_SIDE_HANDLE, by: { x: 0, y: 6 } },
   ]],
   // A region left with no members had its own `pos` as the rectangle a resize started from, so
@@ -221,7 +230,7 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
   // the one its members' file positions would give.
   [[
     { type: 'command', command: 'arrange' },
-    { type: 'click', target: { kind: 'badge', index: 3, nudge: { x: 0, y: 0 } }, shift: false },
+    UNFOLD_DELTA,
     { type: 'drag', from: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, to: { kind: 'node', index: 0, nudge: { x: 0, y: 0 } }, shift: false },
   ]],
   // A region left with no members is framed by its own `pos` alone, and its frame was that very
@@ -270,9 +279,85 @@ const SESSION_REGRESSIONS: [SessionAction[]][] = [
   ]],
   // A `"` typed into an edge's label was written into the .flow, where it ends the label early.
   [[{ type: 'relabel-edge', edge: 0, label: TYPED_LABELS.indexOf('say "hi"') }]],
+  // Creating the file a broken link names is no undo step, and the rule that every edit is one took
+  // it for an edit that could not be taken back.
+  [[{ type: 'outside-delete', file: 0 }, { type: 'menu', target: nodePick(4), choice: 5 }]],
+  // An unfolded frame dragged over another's columns shares its stretch, which the drag did not allow
+  // for, and was left short of the pointer.
+  [[
+    { type: 'click', target: { kind: 'badge', index: 5, nudge: { x: 0, y: 0 } }, shift: false },
+    { type: 'click', target: { kind: 'badge', index: 3, nudge: { x: 0, y: 0 } }, shift: false },
+    { type: 'drag', from: { kind: 'ghost', index: 0, nudge: { x: 0, y: 0 } }, to: nodePick(0), shift: false },
+  ]],
+  // A node dragged out of a region inside an unfolded frame kept the frame measured around the region
+  // it was leaving until it was let go, when the frame and everything around it moved.
+  [[
+    { type: 'grab-affordance', owner: { kind: 'badge', index: 3, nudge: { x: 0, y: 0 } }, affordance: 0, by: { x: 0, y: 0 } },
+    { type: 'drag', from: { kind: 'frame-node', index: 0, nudge: { x: 0, y: 0 } }, to: nodePick(0), shift: true },
+  ]],
+  // A node clicked into being beside an unfolded frame was held to the rule that its place in the
+  // file is where the click was, which it is only on screen.
+  [[
+    { type: 'tool', tool: 'node' },
+    { type: 'click', target: { kind: 'badge', index: 7, nudge: { x: 0, y: 0 } }, shift: false },
+    { type: 'click', target: textPick(0), shift: false },
+  ]],
   // A relabelled edge was drawn without its look until the relabel's commit landed: its look is
   // filed under its label, and the layer only followed the new one at the commit.
   [[RELABEL_THE_PINNED_EDGE]],
+  // A file another tool deleted stayed unfolded in its frame, and moving a node there wrote it back.
+  [[
+    EXTRACT_THE_SUBGRAPH,
+    UNFOLD_THE_SUBGRAPH,
+    { type: 'nudge', from: { kind: 'frame-node', index: 0, nudge: { x: 0, y: 0 } }, by: { x: 24, y: 0 }, shift: false },
+    { type: 'outside-delete', file: 0 },
+    { type: 'nudge', from: { kind: 'frame-node', index: 0, nudge: { x: 0, y: 0 } }, by: { x: 24, y: 0 }, shift: false },
+    { type: 'command', command: 'undo' },
+  ]],
+  // The first drag of a node in another file's frame could not be undone: the file was first tracked
+  // once the drag had already moved the node, so Ctrl+Z took back whatever had been done before it.
+  // No session caught it while the fixture had no node expanding into another file.
+  [[
+    { type: 'nudge', from: nodePick(0), by: { x: 40, y: 0 }, shift: false },
+    UNFOLD_EXTERNAL,
+    { type: 'nudge', from: { kind: 'frame-node', index: 0, nudge: { x: 0, y: 0 } }, by: { x: 24, y: 16 }, shift: false },
+  ]],
+  // The same for a resize there.
+  [[
+    UNFOLD_EXTERNAL,
+    { type: 'grab-affordance', owner: { kind: 'frame-node', index: 1, nudge: { x: 0, y: 0 } }, affordance: SOUTH_EAST_HANDLE, by: { x: 40, y: 40 } },
+  ]],
+  // Shift-clicking a second node opened its editor over the canvas.
+  [[{ type: 'click', target: nodePick(0), shift: false }, { type: 'click', target: nodePick(1), shift: true }]],
+  // Select-all left the clicked node's editor open, its Delete taking that node alone.
+  [[{ type: 'click', target: nodePick(0), shift: false }, { type: 'command', command: 'select-all' }]],
+  // A click with the node tool did nothing.
+  [[{ type: 'tool', tool: 'node' }, { type: 'click', target: { kind: 'empty', index: 0, nudge: { x: 0, y: 0 } }, shift: false }]],
+  // Escape left the tool in hand, and closed the editor and dropped the selection in one press.
+  [[
+    { type: 'tool', tool: 'node' },
+    { type: 'click', target: nodePick(0), shift: false },
+    { type: 'command', command: 'escape' },
+    { type: 'command', command: 'escape' },
+  ]],
+  // Words typed just before a drag were written, and undone, as part of the drag.
+  [[{ type: 'describe-then-drag', target: nodePick(2), text: 0, from: nodePick(0), by: { x: 40, y: 0 } }]],
+  // A region, its members and what is drawn inside it, carried by the arrow keys as by a drag.
+  [[
+    { type: 'click', target: { kind: 'region-border', index: 0, nudge: { x: 0, y: 0 } }, shift: false },
+    { type: 'nudge-run', commands: ['nudge-right', 'nudge-far-right', 'nudge-down'] },
+  ]],
+  // What followed the typing was a pull on the node's own handle, which may make it smaller.
+  [[
+    { type: 'click', target: nodePick(0), shift: false },
+    { type: 'describe-then-drag', target: nodePick(0), text: 0, from: { kind: 'affordance', index: 0, nudge: { x: 0, y: 0 } }, by: { x: 0, y: 6 } },
+  ]],
+  // Aimed at an arrow, the click landed on the badge of a node dragged over it, which unfolded: the
+  // badge answered, as it should, and the rule that a click opens an editor did not know it for one.
+  [[
+    { type: 'drag', from: { kind: 'badge', index: 1, nudge: { x: 0, y: 0 } }, to: { kind: 'arrow', index: 0, nudge: { x: 0, y: 0 } }, shift: false },
+    { type: 'click', target: { kind: 'arrow', index: 0, nudge: { x: 0, y: 0 } }, shift: false },
+  ]],
 ];
 const TOOL_PARITY_REGRESSIONS: [SessionAction[], TargetPick, Tool][] = [
   // The node and region tools drew a new node or region over a stroke instead of dragging it.
@@ -407,6 +492,9 @@ describe('a random session', () => {
             const selectionBefore = selectionOf(editor, SESSION_FLOW_PATH);
             const graphBefore = graphOnScreen(editor);
             const regionFramesBefore = regionFramesOnScreen(editor);
+            const shownBefore = thingsOnScreen(editor);
+            const toolBefore = editor.tool();
+            const editorsOpenedBefore = editor.editorsOpened();
             const trace = await performAction(editor, action);
             const after = editor.workspace.snapshot();
             const stepsAdded = editor.core.session.undoDepth - depthBefore;
@@ -422,12 +510,17 @@ describe('a random session', () => {
               selectionAfter: selectionOf(editor, SESSION_FLOW_PATH),
               graphBefore,
               regionFramesBefore,
+              shownBefore,
+              shownAfter: thingsOnScreen(editor),
               stepsAdded,
+              toolBefore,
+              editorsOpened: editor.editorsOpened() - editorsOpenedBefore,
             };
             const violations = [
               ...fileViolations(after, editor.workspace.imageFiles()),
               ...selectionViolations(editor),
               ...stalePaintViolations(editor),
+              ...unwrittenEditViolations(editor),
               ...expectationViolations(sessionStep),
               ...repeatedPasteViolations(sessionStep),
             ];
@@ -544,14 +637,13 @@ function reversed(drag: Point): Point {
   return { x: -drag.x, y: -drag.y };
 }
 
-// A drag that set nodes down on the top level with no frame unfolded — the case where a node's
-// drawn rectangle is its file position, so the files alone say which regions it came to rest in.
+// A drag that set nodes down on the top level, where the files alone say which regions they came to
+// rest in — with a subgraph unfolded too, since that carries nothing across a region's border.
 function isTopLevelDrag(editor: HeadlessEditor, action: SessionAction): boolean {
   const { core } = editor;
-  const isDrag = action.type === 'drag' || action.type === 'nudge';
-  return isDrag
-    && core.openFlow()?.scope == null
-    && core.expansions.openVisibleNodeIds().length === 0;
+  const isDrag = action.type === 'drag' || action.type === 'nudge' || action.type === 'nudge-run'
+    || (action.type === 'command' && isNudgeCommand(action.command));
+  return isDrag && core.openFlow()?.scope == null;
 }
 
 function selectedRegionNames(editor: HeadlessEditor): Set<string> {

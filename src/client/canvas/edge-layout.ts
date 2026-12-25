@@ -5,9 +5,11 @@
 // before anything is drawn, so it can be computed and tested without a renderer.
 
 import { DEFAULT_NODE_SHAPE, type NodeShape } from '../../shared/canvas-layer.js';
-import { anchorDirectionOf, type EdgeBend, type EdgeStyle } from '../../shared/canvas-edge-style.js';
+import type { EdgeStyle } from '../../shared/canvas-edge-style.js';
+import { routeEdge, type EdgeOutline } from '../../shared/edge-route.js';
 import type { FlowNode, Rect } from '../../shared/flow-format.js';
 import {
+  displayGhostRectOf,
   displayRectOf,
   edgeIdentityOf,
   type EdgeIdentity,
@@ -23,7 +25,6 @@ import {
   offsetAlong,
   perpendicular,
   rectCenter,
-  rectContains,
   unitVectorBetween,
   type Point,
 } from '../geometry.js';
@@ -55,10 +56,7 @@ const SELF_LOOP_APEX_OFFSET = { x: 42, y: -40 };
 const SELF_LOOP_NEST_STEP = 16;
 
 // The outline an edge end meets: where it is, and what shape is drawn there.
-export interface Endpoint {
-  rect: Rect;
-  shape: NodeShape;
-}
+export type Endpoint = EdgeOutline;
 
 interface Lane {
   /** Signed position across the bundle, in the node pair's canonical orientation. */
@@ -75,7 +73,7 @@ function isGhost(target: FlowNode | GhostNode): target is GhostNode {
 export type EdgeRoute = Pick<EdgeStyle, 'bend' | 'startAngle' | 'endAngle'>;
 
 // A drag in progress, by edge: the part of the route it would write (a field set to null takes
-// that part away), or `hidden` for an edge the drag is turning into something else. Keyed by
+// that part away), or `hidden` for an edge whose end the drag has in the air. Keyed by
 // identity rather than by ModelEdge, so a model rebuilt mid-drag still finds it.
 export type EdgeRouteOverride = Partial<EdgeRoute> & { hidden?: true };
 export type EdgeRouteOverrides = ReadonlyMap<EdgeIdentity, EdgeRouteOverride>;
@@ -195,7 +193,7 @@ function endpointsOf(model: FlowModel, edge: ModelEdge, target: FlowNode | Ghost
     : null;
   return {
     from: innerFrom ?? nodeEndpoint(model, edge.from),
-    to: innerTo ?? (isGhost(target) ? { rect: target.pos, shape: DEFAULT_NODE_SHAPE } : nodeEndpoint(model, target)),
+    to: innerTo ?? (isGhost(target) ? { rect: displayGhostRectOf(model, target), shape: DEFAULT_NODE_SHAPE } : nodeEndpoint(model, target)),
   };
 }
 
@@ -223,36 +221,17 @@ function lanedGeometry(ends: { from: Endpoint; to: Endpoint }, lane: Lane): Edge
   return createEdgeGeometry([start, mid, end], { chord: { from: fromCenter, to: toCenter } });
 }
 
-// A pinned end sits where its angle leaves the node's outline; the line runs straight from it, to
-// the bend if there is one, or to the other end. An end left free faces whatever comes next along
-// the line: the bend, the other end's pinned point, or the other node's centre. Null when nothing
-// is left to route by — a bend on a chord of no length, with neither end pinned — which leaves the
-// edge to its lane.
+// Null when nothing is left to route by — a bend on a chord of no length, with neither end pinned —
+// which leaves the edge to its lane.
 function routedGeometry(ends: { from: Endpoint; to: Endpoint }, route: EdgeRoute): EdgeGeometry | null {
   const chord = { from: rectCenter(ends.from.rect), to: rectCenter(ends.to.rect) };
   const bendPoint = route.bend ? bendPointOf(route.bend, chord) : null;
   if (!bendPoint && route.startAngle == null && route.endAngle == null) return null;
-  const pinnedStart = route.startAngle != null ? pinnedEndPoint(ends.from, route.startAngle) : null;
-  const pinnedEnd = route.endAngle != null ? pinnedEndPoint(ends.to, route.endAngle) : null;
-  const start = pinnedStart ?? freeEndPoint(ends.from, bendPoint ?? pinnedEnd, chord.to);
-  const end = pinnedEnd ?? freeEndPoint(ends.to, bendPoint ?? pinnedStart, chord.from);
-  const through = bendPoint ?? midpointOf(start, end);
-  return createEdgeGeometry([start, through, end], { grip: through, chord });
-}
-
-export function pinnedEndPoint(endpoint: Endpoint, angle: number): Point {
-  return shapeBorderPointFrom(endpoint.shape, endpoint.rect, rectCenter(endpoint.rect), anchorDirectionOf(angle));
-}
-
-function freeEndPoint(endpoint: Endpoint, nextPoint: Point | null, otherCenter: Point): Point {
-  const facing = nextPoint ? aimFrom(endpoint.rect, nextPoint, otherCenter) : otherCenter;
-  return shapeBorderPointToward(endpoint.shape, endpoint.rect, facing);
-}
-
-// An end leaves its node facing the bend — unless the bend was dragged inside that node, where
-// facing it would point the end back into the node; it faces the other end instead.
-function aimFrom(rect: Rect, bendPoint: Point, otherCenter: Point): Point {
-  return rectContains(rect, bendPoint) ? otherCenter : bendPoint;
+  const { through, grip } = routeEdge(
+    { ...ends, bendPoint, startAngle: route.startAngle, endAngle: route.endAngle },
+    ({ rect, shape }, direction) => shapeBorderPointFrom(shape, rect, rectCenter(rect), direction),
+  );
+  return createEdgeGeometry(through, { grip: grip ?? undefined, chord });
 }
 
 // The whole ladder is scaled by one factor rather than clamped lane by lane, so a short edge
@@ -277,12 +256,20 @@ function outwardBow(start: Point, end: Point, lane: Lane): number {
 // node's outline, so on a rounded or pointed shape it still leaves and returns on the ink.
 function selfLoopGeometry(model: FlowModel, node: FlowNode, occurrence: number): EdgeGeometry {
   const { rect, shape } = nodeEndpoint(model, node);
+  const through = selfLoopPoints(rect, (toward) => shapeBorderPointToward(shape, rect, toward), occurrence);
+  return createEdgeGeometry(through, { chord: null });
+}
+
+// The points a self-loop's spline passes through. `outlinePointToward` is where the node's outline
+// is crossed on the way from its centre to a point.
+export function selfLoopPoints(rect: Rect, outlinePointToward: (toward: Point) => Point, occurrence = 0): Point[] {
   const { x, y, w } = rect;
   const nesting = occurrence * SELF_LOOP_NEST_STEP;
-  const start = shapeBorderPointToward(shape, rect, { x: x + w - SELF_LOOP_START_INSET - nesting, y });
-  const end = shapeBorderPointToward(shape, rect, { x: x + w, y: y + SELF_LOOP_END_DROP + nesting });
-  const apex = { x: x + w + SELF_LOOP_APEX_OFFSET.x + nesting, y: y + SELF_LOOP_APEX_OFFSET.y - nesting };
-  return createEdgeGeometry([start, apex, end], { chord: null });
+  return [
+    outlinePointToward({ x: x + w - SELF_LOOP_START_INSET - nesting, y }),
+    { x: x + w + SELF_LOOP_APEX_OFFSET.x + nesting, y: y + SELF_LOOP_APEX_OFFSET.y - nesting },
+    outlinePointToward({ x: x + w, y: y + SELF_LOOP_END_DROP + nesting }),
+  ];
 }
 
 // A host frame's named inner node mapped into this model's coordinates, so an edge can start

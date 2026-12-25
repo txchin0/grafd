@@ -188,6 +188,7 @@ function scoredGraphOf(polishing: Polishing, rects: Rect[]): ScoredGraph {
       rect: rects[index],
       description: node.description,
       shape: node.shape ?? DEFAULT_NODE_SHAPE,
+      textSize: node.textSize,
     })),
     edges: scope.edges.flatMap((edge, index) => {
       const to = indexOf.get(edge.target);

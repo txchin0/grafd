@@ -11,7 +11,7 @@ import {
 } from '../src/shared/canvas-drawings.js';
 import { canvasLayerPathOf, parseCanvasLayer, type CanvasLayer } from '../src/shared/canvas-layer.js';
 import { lintCanvasLayer } from '../src/shared/canvas-layer-lint.js';
-import { drawingsAPickRestyles, styleFieldsOffered, styleShown } from '../src/client/draw-style-panel.js';
+import { defaultColorShown, drawingsAPickRestyles, styleFieldsOffered, styleShown } from '../src/client/draw-style-panel.js';
 import { createHeadlessEditor, disposeHeadlessEditor } from './editor-harness.js';
 
 const ONE_PIXEL_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -100,6 +100,16 @@ describe("the pen's style rows", () => {
     expect([...styleFieldsOffered('select', [stroke, text])]).toEqual(['color', 'width']);
     expect(styleFieldsOffered('select', [arrow, image]).has('endHead')).toBe(true);
     expect(styleFieldsOffered('select', [image]).size).toBe(0);
+  });
+
+  it('stand for the colour that will be drawn when none is picked', () => {
+    expect(defaultColorShown('draw', [])).toBe('ink');
+    expect(defaultColorShown('text', [])).toBe('ink');
+    expect(defaultColorShown('arrow', [])).toBe('edge');
+    expect(defaultColorShown('select', [arrow])).toBe('edge');
+    expect(defaultColorShown('select', [image, stroke, arrow])).toBe('ink');
+    expect(defaultColorShown('draw', [arrow])).toBe('ink');
+    expect(defaultColorShown('text', [arrow])).toBe('edge');
   });
 
   it('leave the selection out while the pen or the arrow tool is in hand', () => {

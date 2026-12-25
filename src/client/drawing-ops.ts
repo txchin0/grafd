@@ -9,6 +9,9 @@
 import { canvasLayerPathOf, type CanvasLayer } from '../shared/canvas-layer.js';
 import {
   STROKE_KIND,
+  drawingBounds,
+  transformedDrawing,
+  type CanvasDrawing,
   addArrowDrawing,
   addImageDrawing,
   addStroke,
@@ -25,13 +28,15 @@ import {
   type DrawingStylePatch,
   type Stroke,
 } from '../shared/canvas-drawings.js';
-import { isStretch, translationBy, type DrawingTransform } from '../shared/drawing-geometry.js';
+import { isIdentityTransform, isStretch, transformedRect, translationBy, type DrawingTransform } from '../shared/drawing-geometry.js';
 import { TEXT_KIND, textDrawingOf, type TextDrawing } from '../shared/canvas-text.js';
 import { IMAGE_KIND, type ImageDrawing } from '../shared/canvas-image.js';
-import { ARROW_KIND, type ArrowDrawing } from '../shared/canvas-arrow.js';
+import { ARROW_KIND, withArrowEnd, type ArrowDrawing } from '../shared/canvas-arrow.js';
 import type { EdgeEnd } from '../shared/canvas-edge-style.js';
 import { groupDrawings as groupDrawingsIn, ungroupDrawings as ungroupDrawingsIn } from '../shared/canvas-groups.js';
 import { newUuid, type FlowNode, type Rect } from '../shared/flow-format.js';
+import { boundsOfRects } from '../shared/rect-math.js';
+import { drawingOffsetOf, offsetOfDrawingShownAt, shownDrawingIn } from './canvas/drawing-displacement.js';
 import {
   distinctDrawingMoves,
   drawingWritesOf,
@@ -42,7 +47,7 @@ import {
 import type { DocumentOwner } from './canvas/expansion.js';
 import type { CanvasLayerSync } from './canvas-layer-sync.js';
 import type { EditSession } from './edit-session.js';
-import type { FlowModel } from './flow-doc.js';
+import { graphBlockNames, type FlowModel } from './flow-doc.js';
 import type { Point } from './geometry.js';
 import { relaidOutText, textBoxFor, type LineMeasurer } from './canvas/text-drawing-layout.js';
 
@@ -64,6 +69,7 @@ export interface NewText {
 // An image about to be placed: its source and its box in the target graph's own coordinates.
 export interface NewImage {
   target: CreationTarget;
+  frameHost: FlowNode | null;
   src: string;
   box: Rect;
 }
@@ -100,6 +106,9 @@ export interface DrawingOpsOptions {
   documentOwnerAt(path: string): DocumentOwner | null;
   rerenderAfterEditTo(owner: DocumentOwner): void;
   notify(text: string): void;
+  // The graph shown under `frameHost` as the canvas has it laid out. Everything here is given where
+  // it was made on screen, and stored where that is in the file (drawing-displacement.ts).
+  graphShownUnder(frameHost: FlowNode | null): FlowModel;
   // Text is measured where it is painted, so the box written is the box the painter fills.
   measureLine(): LineMeasurer;
 }
@@ -115,9 +124,13 @@ export interface DrawingOps {
   // Whether a drawing made in the graph under `frameHost` can be written at all.
   canDrawUnder(frameHost: FlowNode | null): boolean;
   moveArrowEnd(selection: DrawingSelection, end: EdgeEnd, point: Point): void;
+  // A text as its file holds it now, whether or not it is on screen; null when it is not there.
+  storedText(stored: StoredDrawing): TextDrawing | null;
   // Rewrites a text in place: its top-left corner, size and wrap width stay, and its box fits the
-  // new words.
-  setText(selection: DrawingSelection, text: string): void;
+  // new words. One gone from its layer while it was being typed into is put back as `lastSeen` was,
+  // unless the graph it was in is gone too.
+  rewriteText(stored: StoredDrawing, lastSeen: TextDrawing, text: string): void;
+  removeText(stored: StoredDrawing): void;
   moveDrawings(moves: readonly DrawingMove[]): void;
   // Every stroke stretched by the same transform: a lone stroke, or a group as one.
   resizeDrawings(selections: readonly DrawingSelection[], transform: DrawingTransform): void;
@@ -144,10 +157,18 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     options.session().runAction(body);
   }
 
+  function storedWhereShown<Shown extends CanvasDrawing>(drawing: Shown, frameHost: FlowNode | null): Shown {
+    const offset = offsetOfDrawingShownAt(options.graphShownUnder(frameHost), drawingBounds(drawing));
+    return isNoOffset(offset) ? drawing : transformedDrawing(drawing, translationBy(reversed(offset)));
+  }
+
   function createStroke(points: Point[], frameHost: FlowNode | null, style: StrokePen): void {
     const target = options.creationTargetFor(frameHost);
     if (points.length === 0 || !target) return;
-    const stroke: Stroke = { kind: STROKE_KIND, id: newUuid(), graph: target.scope, color: style.color, width: style.width, points };
+    const stroke = storedWhereShown<Stroke>(
+      { kind: STROKE_KIND, id: newUuid(), graph: target.scope, color: style.color, width: style.width, points },
+      frameHost,
+    );
     reportWrite(target.owner, writeIntoScope(target, (layer) => addStroke(layer, stroke)));
   }
 
@@ -155,14 +176,17 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     const target = options.creationTargetFor(frameHost);
     if (!target) return null;
     const box = textBoxFor(text, topLeft, fontPx, options.measureLine());
-    const drawing: TextDrawing = { kind: TEXT_KIND, id: newUuid(), graph: target.scope, color, text, box, size: fontPx, wrap: false };
+    const drawing = storedWhereShown<TextDrawing>(
+      { kind: TEXT_KIND, id: newUuid(), graph: target.scope, color, text, box, size: fontPx, wrap: false },
+      frameHost,
+    );
     const written = writeIntoScope(target, (layer) => addTextDrawing(layer, drawing));
     reportWrite(target.owner, written);
     return written ? { path: target.owner.path, scope: target.scope, id: drawing.id } : null;
   }
 
-  function createImage({ target, src, box }: NewImage): StoredDrawing | null {
-    const drawing: ImageDrawing = { kind: IMAGE_KIND, id: newUuid(), graph: target.scope, src, box };
+  function createImage({ target, frameHost, src, box }: NewImage): StoredDrawing | null {
+    const drawing = storedWhereShown<ImageDrawing>({ kind: IMAGE_KIND, id: newUuid(), graph: target.scope, src, box }, frameHost);
     const written = writeIntoScope(target, (layer) => addImageDrawing(layer, drawing));
     reportWrite(target.owner, written);
     return written ? { path: target.owner.path, scope: target.scope, id: drawing.id } : null;
@@ -171,7 +195,7 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
   function createArrow({ points, frameHost, style }: NewArrow): StoredDrawing | null {
     const target = options.creationTargetFor(frameHost);
     if (!target) return null;
-    const arrow: ArrowDrawing = { kind: ARROW_KIND, id: newUuid(), graph: target.scope, ...style, points };
+    const arrow = storedWhereShown<ArrowDrawing>({ kind: ARROW_KIND, id: newUuid(), graph: target.scope, ...style, points }, frameHost);
     const written = writeIntoScope(target, (layer) => addArrowDrawing(layer, arrow));
     reportWrite(target.owner, written);
     return written ? { path: target.owner.path, scope: target.scope, id: arrow.id } : null;
@@ -183,16 +207,41 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
   }
 
   function moveArrowEnd(selection: DrawingSelection, end: EdgeEnd, point: Point): void {
+    const shown = shownDrawingIn(selection.model, selection.id);
+    if (shown?.kind !== ARROW_KIND) return;
+    const wasCarried = drawingOffsetOf(selection.model, selection.id);
+    const willBeCarried = offsetOfDrawingShownAt(selection.model, drawingBounds({ ...shown, points: withArrowEnd(shown.points, end, point) }));
+    const settle = translationBy({ x: wasCarried.x - willBeCarried.x, y: wasCarried.y - willBeCarried.y });
     writeEachFile([selection], (layer, ids) => {
-      for (const id of ids) setArrowEnd(layer, id, end, point);
+      for (const id of ids) setArrowEnd(layer, id, end, { x: point.x - wasCarried.x, y: point.y - wasCarried.y });
+      if (!isIdentityTransform(settle)) transformDrawings(layer, new Map([...ids].map((id) => [id, settle])));
     });
   }
 
-  function setText(selection: DrawingSelection, text: string): void {
-    const current = selection.model.visuals?.drawings().find((drawing) => drawing.id === selection.id);
-    if (current?.kind !== TEXT_KIND) return;
-    const rewritten = relaidOutText({ ...current, text }, options.measureLine());
-    writeEachFile([selection], (layer) => setTextDrawing(layer, rewritten));
+  function storedText({ path, id }: StoredDrawing): TextDrawing | null {
+    const owner = options.documentOwnerAt(path);
+    const drawing = owner && layerSync.drawingContentOf(owner)?.drawings.find((candidate) => candidate.id === id);
+    return drawing ? textDrawingOf(drawing) : null;
+  }
+
+  function rewriteText(stored: StoredDrawing, lastSeen: TextDrawing, text: string): void {
+    const owner = options.documentOwnerAt(stored.path);
+    if (!owner || !graphIsThere(owner, stored.scope)) return;
+    const current = storedText(stored);
+    const rewritten = relaidOutText({ ...(current ?? lastSeen), text }, options.measureLine());
+    reportWrite(owner, layerSync.editDrawings(owner, (layer) => {
+      if (current) setTextDrawing(layer, rewritten);
+      else addTextDrawing(layer, rewritten);
+    }));
+  }
+
+  function removeText(stored: StoredDrawing): void {
+    const owner = options.documentOwnerAt(stored.path);
+    if (owner) reportWrite(owner, layerSync.editDrawings(owner, (layer) => removeDrawings(layer, new Set([stored.id]))));
+  }
+
+  function graphIsThere(owner: DocumentOwner, scope: string | null): boolean {
+    return scope == null || graphBlockNames(owner.doc).includes(scope);
   }
 
   // A stretch that gave text a width to wrap to leaves its height to the wrapped lines, which
@@ -219,7 +268,8 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
       const path = move.model.sourcePath;
       if (path == null) continue;
       const entry = transformsByPath.get(path) ?? { model: move.model, transforms: new Map<string, DrawingTransform>() };
-      entry.transforms.set(move.id, translationBy(move.offset));
+      const travelled = translationBy(move.offset);
+      entry.transforms.set(move.id, move.onScreen ? storedTransformOf(move.model, move.id, travelled) : travelled);
       transformsByPath.set(path, entry);
     }
     inOneAction(() => {
@@ -229,7 +279,24 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     });
   }
 
-  function resizeDrawings(selections: readonly DrawingSelection[], transform: DrawingTransform): void {
+  // What a transform made of a drawing on screen comes to for the one stored, which is carried from
+  // where it rests: from another place once it has moved to sit beside something else. Its group is
+  // dragged with it, and carried as one, so any member answers for all.
+  function storedTransformOf(model: FlowModel, id: string, onScreen: DrawingTransform): DrawingTransform {
+    if (!model.display?.warp) return onScreen;
+    const members = (model.visuals?.drawingGroupOf(id) ?? [id]).flatMap((member) => shownDrawingIn(model, member) ?? []);
+    const shownBefore = boundsOfRects(members.map(drawingBounds));
+    if (!shownBefore) return onScreen;
+    const was = drawingOffsetOf(model, id);
+    const willBe = offsetOfDrawingShownAt(model, transformedRect(shownBefore, onScreen));
+    const { scaleX, scaleY } = onScreen;
+    return { scaleX, scaleY, x: onScreen.x + scaleX * was.x - willBe.x, y: onScreen.y + scaleY * was.y - willBe.y };
+  }
+
+  function resizeDrawings(selections: readonly DrawingSelection[], shownTransform: DrawingTransform): void {
+    const [first] = selections;
+    if (!first) return;
+    const transform = storedTransformOf(first.model, first.id, shownTransform);
     const measure = options.measureLine();
     writeEachFile(selections, (layer, ids) => {
       transformDrawings(layer, new Map([...ids].map((id) => [id, transform])));
@@ -342,7 +409,9 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     createArrow,
     canDrawUnder,
     moveArrowEnd,
-    setText,
+    storedText,
+    rewriteText,
+    removeText,
     moveDrawings,
     resizeDrawings,
     deleteDrawings,
@@ -355,4 +424,12 @@ export function createDrawingOps(options: DrawingOpsOptions): DrawingOps {
     copyDrawingsInScope,
     pasteDrawings,
   };
+}
+
+function reversed({ x, y }: Point): Point {
+  return { x: -x, y: -y };
+}
+
+function isNoOffset({ x, y }: Point): boolean {
+  return x === 0 && y === 0;
 }

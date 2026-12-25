@@ -2,8 +2,8 @@
 // .flow file can unfold that subgraph inside its own frame on the current canvas. This
 // layer owns which nodes are unfolded, the open/close animation clock, fetching of
 // external .flow documents, and the per-frame geometry pass: expanded frame rects, the
-// transform that maps subgraph coordinates into a frame's interior, and the gravity-style
-// displacement that pushes surrounding nodes clear of a growing frame.
+// transform that maps subgraph coordinates into a frame's interior, and the warp that carries
+// everything around a growing frame out of its way (space-warp.ts).
 //
 // The open-set can be saved and restored via `openVisibleNodeIds` / `restoreOpen` (the
 // app shell persists it in grafd.manifest.json). All derived geometry lives in
@@ -17,6 +17,7 @@ import {
   parseFlow,
   resolveLinkPath,
   resolvedExpandPath,
+  type ContextBlock,
   type FlowDocument,
   type FlowNode,
   type Rect,
@@ -24,16 +25,18 @@ import {
 import * as FlowDoc from '../flow-doc.js';
 import type { CanvasLayer } from '../../shared/canvas-layer.js';
 import { dressModel } from '../model-visuals.js';
-import type { FlowModel, ModelEdge } from '../flow-doc.js';
+import type { FlowModel, GhostNode, ModelEdge } from '../flow-doc.js';
 import {
   easeInOutCubic,
-  halfExtentAlong,
   lerp,
   rectCenter,
   rectContains,
   type Point,
 } from '../geometry.js';
 import { boundsOfRects, padRect } from '../../shared/rect-math.js';
+import { drawingOffsetsUnder, type DrawingOffsets } from './drawing-displacement.js';
+import type { SpaceWarp } from './space-warp.js';
+import { layOutStretched, restingRegionsOf, type RestingRegion } from './stretched-layout.js';
 
 export interface FrameTransform {
   scale: number;
@@ -85,7 +88,6 @@ export interface InlineDiveAnchor {
 export interface FrameExpansion {
   subModel: FlowModel;
   frame: Rect;
-  frameBase: Point;
   inner: Rect;
   transform: FrameTransform;
   alpha: number;
@@ -94,6 +96,12 @@ export interface FrameExpansion {
 export interface DisplayGeometry {
   rects: Map<FlowNode, Rect>;
   expansions: Map<FlowNode, FrameExpansion>;
+  // Set only while something is unfolded in the graph. What the canvas shows then differs from what
+  // the file lays out, by exactly this warp.
+  warp?: SpaceWarp;
+  regions?: Map<ContextBlock, Rect>;
+  ghosts?: Map<GhostNode, Rect>;
+  drawingOffsets?: DrawingOffsets;
 }
 
 export interface NodeLocus {
@@ -116,6 +124,23 @@ export interface DocumentOwner {
   path: string;
 }
 
+// A description being typed in place, not yet written, and the rectangle its node needs to show it.
+export interface TypedDescription {
+  nodeId: string;
+  description: string | null;
+  rect: Rect;
+}
+
+export interface LayoutOptions {
+  // Leaves the drawings where the last pass showed them, while a gesture is under way: which node a
+  // drawing sits beside is read from the file, and a node dragged past would otherwise pick up and
+  // drop the drawings on its way.
+  holdDrawings?: boolean;
+  // The regions as they would be if the gesture under way were let go now, so what is dragged is
+  // shown where it will stay.
+  restingRegions?: (model: FlowModel) => RestingRegion[];
+}
+
 interface ToggleEntry {
   targetOpen: boolean;
   startTime: number;
@@ -130,6 +155,9 @@ interface ExternalDocEntry {
   doc?: FlowDocument;
   loading?: boolean;
   missing?: boolean;
+  // The file could not be read, which says nothing about whether it is there: it is asked for
+  // again once the workspace answers (retryUnreadDocuments).
+  unread?: boolean;
   loadPromise?: Promise<FlowDocument | null>;
 }
 
@@ -139,12 +167,6 @@ const FRAME_PADDING = 16;
 const CONTENT_MARGIN = 36;
 const MAX_INNER_SIZE = { w: 680, h: 500 };
 const EMPTY_CONTENT_SIZE = { w: 320, h: 180 };
-const WARP_CLEARANCE = 28;
-const WARP_RIPPLE_RANGE = 300;
-const WARP_RIPPLE_STRENGTH = 0.5;
-// Generous margin so edges between a frame and its neighbors keep room for their labels.
-const SEPARATION_MARGIN = 64;
-const SEPARATION_ITERATIONS = 10;
 
 export class ExpansionLayer {
   private readonly entries = new Map<string, ToggleEntry>();
@@ -154,6 +176,8 @@ export class ExpansionLayer {
   private readonly readExternalFile: (path: string) => Promise<string | null>;
   private readonly layerFor: (path: string | null) => CanvasLayer | null;
   private readonly loadCanvasLayer: (path: string) => Promise<unknown>;
+  private typed: TypedDescription | null = null;
+  private readonly onDocumentShown: (path: string, doc: FlowDocument) => void;
   private topModel: FlowModel | null = null;
   // Parents precede their children, so a reverse scan finds the innermost frame first.
   private frames: FrameTarget[] = [];
@@ -164,6 +188,7 @@ export class ExpansionLayer {
     readExternalFile,
     layerFor = () => null,
     loadCanvasLayer = () => Promise.resolve(),
+    onDocumentShown = () => {},
   }: {
     onNeedsRender: () => void;
     readExternalFile: (path: string) => Promise<string | null>;
@@ -172,11 +197,15 @@ export class ExpansionLayer {
     // An external document is published only once its canvas layer has loaded too, so the
     // first edit to it already has the layer its commits re-key.
     loadCanvasLayer?: (path: string) => Promise<unknown>;
+    // An external document is about to be drawn unfolded, and so be within reach of every gesture.
+    // Told each time its sub-model is built, before anything can have edited it.
+    onDocumentShown?: (path: string, doc: FlowDocument) => void;
   }) {
     this.onNeedsRender = onNeedsRender;
     this.readExternalFile = readExternalFile;
     this.layerFor = layerFor;
     this.loadCanvasLayer = loadCanvasLayer;
+    this.onDocumentShown = onDocumentShown;
   }
 
   // Forgets everything session-local — open frames, cached documents and sub-models — when
@@ -185,6 +214,7 @@ export class ExpansionLayer {
     this.entries.clear();
     this.subModels.clear();
     this.externalDocs.clear();
+    this.typed = null;
     this.topModel = null;
     this.locus = null;
     this.frames = [];
@@ -384,10 +414,54 @@ export class ExpansionLayer {
   ensureDocument(path: string): Promise<FlowDocument | null> {
     const cached = this.externalDocs.get(path);
     if (cached?.doc) return Promise.resolve(cached.doc);
-    if (cached?.missing) return Promise.resolve(null);
+    if (cached?.missing || cached?.unread) return Promise.resolve(null);
     if (cached?.loadPromise) return cached.loadPromise;
     this.externalDoc(path);
     return this.externalDocs.get(path)?.loadPromise ?? Promise.resolve(null);
+  }
+
+  // Whether a node's `expand` names a file or a `graph:` block that is not there. A file still being
+  // fetched is not known to be missing.
+  targetIsMissing(node: FlowNode, model: FlowModel): boolean {
+    const expandValue = getProp(node, 'expand');
+    if (!expandValue) return false;
+    const path = resolvedExpandPath(expandValue, model.sourcePath);
+    if (path != null) return this.fileIsMissing(path);
+    return !FlowDoc.graphBlockNames(model.sourceDoc).includes(expandValue);
+  }
+
+  fileIsMissing(path: string): boolean {
+    return this.externalDocs.get(path)?.missing ?? false;
+  }
+
+  // Whether a node has to say its link is broken. A frame left open on a `graph:` block that went
+  // away is empty rather than broken: the first thing made in it makes the block again.
+  linkIsBroken(node: FlowNode, model: FlowModel): boolean {
+    return this.targetIsMissing(node, model) && !model.display?.expansions.has(node);
+  }
+
+  // The file was deleted: its frames close, and the nodes expanding it say it is missing. Which
+  // nodes were unfolded is kept, so its frames are back if the file is.
+  markMissing(path: string): void {
+    this.externalDocs.set(path, { key: path, missing: true });
+    this.subModels.clear();
+    this.onNeedsRender();
+  }
+
+  // Files that exist after all — created, renamed here or restored since they were looked for.
+  forgetMissing(paths: readonly string[]): void {
+    this.dropEntriesWhere((path, entry) => Boolean(entry.missing) && paths.includes(path));
+  }
+
+  retryUnreadDocuments(): void {
+    this.dropEntriesWhere((_path, entry) => Boolean(entry.unread));
+  }
+
+  private dropEntriesWhere(matches: (path: string, entry: ExternalDocEntry) => boolean): void {
+    const dropped = [...this.externalDocs].filter(([path, entry]) => matches(path, entry));
+    if (dropped.length === 0) return;
+    for (const [path] of dropped) this.externalDocs.delete(path);
+    this.onNeedsRender();
   }
 
   expandDocumentFor(node: FlowNode, containingPath: string | null): FlowDocument | null {
@@ -398,8 +472,15 @@ export class ExpansionLayer {
   // A node's description, which for an external expand lives in the target document's
   // preamble rather than on the node — so resolving it needs the expand-document cache.
   descriptionFor(node: FlowNode, containingPath: string | null): string | null {
+    if (node.id && this.typed?.nodeId === node.id) return this.typed.description;
     return descriptionForNode(node, this.expandDocumentFor(node, containingPath)) || null;
   }
+
+  // Shows a node with the description being typed into it, at the size that takes, until told null.
+  previewDescription(typed: TypedDescription | null): void {
+    this.typed = typed;
+  }
+
 
   adoptExternalText(path: string, text: string): void {
     const doc = parseFlow(text);
@@ -420,6 +501,7 @@ export class ExpansionLayer {
   // A file was renamed: move its cached entry — document, load state, in-flight load promise —
   // wholesale, so the new path resolves to the same object the old one did.
   retargetPath(from: string, to: string): void {
+    this.forgetMissing([to]);
     const entry = this.externalDocs.get(from);
     if (!entry) return;
     this.externalDocs.delete(from);
@@ -436,7 +518,10 @@ export class ExpansionLayer {
 
   // Called from the canvas render loop each frame. Attaches `display` geometry to the model
   // (recursing into unfolded subgraphs) and reports whether any animation is still running.
-  layout(model: FlowModel, now: number): { animating: boolean } {
+  //
+  layout(model: FlowModel, now: number, options: LayoutOptions = {}): { animating: boolean } {
+    const { holdDrawings = false, restingRegions = restingRegionsOf } = options;
+    const heldDrawingOffsets = holdDrawings ? model.display?.drawingOffsets ?? null : null;
     const display: DisplayGeometry = { rects: new Map(), expansions: new Map() };
     model.display = display;
     let animating = false;
@@ -463,15 +548,23 @@ export class ExpansionLayer {
 
       const subModel = this.resolveSubModel(model, node);
       if (!subModel) continue;
-      if (this.layout(subModel, now).animating) animating = true;
+      if (this.layout(subModel, now, options).animating) animating = true;
 
       const expansion = this.expansionGeometry(node, subModel, easeInOutCubic(progress));
       display.expansions.set(node, expansion);
       display.rects.set(node, expansion.frame);
     }
 
-    this.applyWarp(model, display);
+    this.showTypedDescription(model, display);
+    this.applyWarp(model, display, restingRegions, heldDrawingOffsets);
     return { animating };
+  }
+
+  private showTypedDescription(model: FlowModel, display: DisplayGeometry): void {
+    if (!this.typed) return;
+    for (const node of model.nodes) {
+      if (node.id === this.typed.nodeId && !display.rects.has(node)) display.rects.set(node, { ...this.typed.rect });
+    }
   }
 
   private expansionGeometry(node: FlowNode, subModel: FlowModel, eased: number): FrameExpansion {
@@ -502,43 +595,37 @@ export class ExpansionLayer {
       tx: inner.x + (inner.w - content.w * scale) / 2 - content.x * scale,
       ty: inner.y + (inner.h - content.h * scale) / 2 - content.y * scale,
     };
-    return { subModel, frame, frameBase: { x: frame.x, y: frame.y }, inner, transform, alpha: eased };
+    return { subModel, frame, inner, transform, alpha: eased };
   }
 
-  // The warp runs in two passes over mutable display-rect copies: a decaying ripple gives
-  // the gravity look (near neighbors swing wide, distant ones barely drift), then an
-  // iterative pairwise separation guarantees nothing is left overlapping — including two
-  // expanded frames shoving each other apart. Frames may end up displaced, so their inner
-  // geometry is shifted by the same delta to keep drawing, hit-testing, and selection in
-  // agreement.
-  private applyWarp(model: FlowModel, display: DisplayGeometry): void {
-    if (display.expansions.size === 0) return;
-    for (const node of model.nodes) {
-      if (!display.rects.has(node)) display.rects.set(node, { ...node.pos! });
+  // Makes room for the unfolded frames (stretched-layout.ts). A frame, which grows about its host's
+  // centre, moves over whole, so its inner geometry shifts by the same delta to keep drawing,
+  // hit-testing and selection in agreement.
+  private applyWarp(
+    model: FlowModel,
+    display: DisplayGeometry,
+    restingRegions: (model: FlowModel) => RestingRegion[],
+    heldDrawingOffsets: DrawingOffsets | null,
+  ): void {
+    if (display.expansions.size === 0) {
+      // The frame around this graph is as large as what it holds, regions included, so it too has to
+      // be measured as letting go would leave it.
+      if (model.embedded) display.regions = new Map(restingRegions(model).map(({ block, frame }) => [block, frame]));
+      return;
     }
-    this.applyRipple(model, display);
-    separateOverlaps(model, display);
-    for (const expansion of display.expansions.values()) {
-      const dx = expansion.frame.x - expansion.frameBase.x;
-      const dy = expansion.frame.y - expansion.frameBase.y;
-      if (dx === 0 && dy === 0) continue;
-      expansion.inner.x += dx;
-      expansion.inner.y += dy;
-      expansion.transform.tx += dx;
-      expansion.transform.ty += dy;
+    // Nothing but a description being typed has given a folded node a rectangle of its own yet.
+    const nodes = new Map(model.nodes.map((node) => [node, display.expansions.has(node) ? node.pos! : display.rects.get(node) ?? node.pos!]));
+    const frames = new Map([...display.expansions].map(([host, { frame }]) => [host, { w: frame.w, h: frame.h }]));
+    const { warp, rects, regions } = layOutStretched({ nodes, frames, regions: restingRegions(model) });
+    display.warp = warp;
+    display.regions = regions;
+    for (const [node, rect] of rects) {
+      const expansion = display.expansions.get(node);
+      if (expansion) moveFrameTo(expansion, rect);
+      else display.rects.set(node, rect);
     }
-  }
-
-  private applyRipple(model: FlowModel, display: DisplayGeometry): void {
-    for (const [host, expansion] of display.expansions) {
-      for (const node of model.nodes) {
-        if (node === host || display.expansions.has(node)) continue;
-        const rect = display.rects.get(node)!;
-        const push = ripplePush(host.pos!, expansion.frame, rect);
-        rect.x += push.dx;
-        rect.y += push.dy;
-      }
-    }
+    display.ghosts = new Map(model.ghosts.map((ghost) => [ghost, warp.carried(ghost.pos)]));
+    display.drawingOffsets = heldDrawingOffsets ?? drawingOffsetsUnder(model, nodes, display);
   }
 
   private resolveSubModel(model: FlowModel, node: FlowNode): FlowModel | null {
@@ -564,6 +651,7 @@ export class ExpansionLayer {
     const path = resolveLinkPath(model.sourcePath, link.path);
     const doc = this.externalDoc(path);
     if (!doc) return null;
+    this.onDocumentShown(path, doc);
     return withSource(FlowDoc.buildModel(doc, null), doc, path);
   }
 
@@ -581,20 +669,22 @@ export class ExpansionLayer {
     const layerLoaded = this.loadCanvasLayer(path).catch(() => undefined);
     entry.loadPromise = Promise.all([this.readExternalFile(path), layerLoaded])
       .then(([text]) => {
-        if (text == null) throw new Error('not found');
         // A later adoptDocument (open file) or adoptExternalText (watcher) may have replaced
-        // this entry — or a rename may have re-keyed it while the fetch was in flight — so
-        // settle under the key it currently holds and never clobber a live replacement.
+        // this entry, a deletion marked it missing, or a rename re-keyed it while the fetch was
+        // in flight — so settle under the key it currently holds and never clobber a replacement.
         const key = entry.key ?? path;
         const current = this.externalDocs.get(key);
-        if (current?.doc && current !== entry) return current.doc;
+        if (current !== entry) return current?.doc ?? null;
+        if (text == null) {
+          this.markMissing(key);
+          return null;
+        }
         this.adoptExternalText(key, text);
         return this.documentAt(key);
       })
       .catch(() => {
         const key = entry.key ?? path;
-        if (this.externalDocs.get(key) !== entry) return null;
-        this.externalDocs.set(key, { key, missing: true });
+        if (this.externalDocs.get(key) === entry) this.externalDocs.set(key, { key, unread: true });
         return null;
       });
     this.externalDocs.set(path, entry);
@@ -638,68 +728,14 @@ export function subModelBounds(subModel: FlowModel): Rect {
   return padRect(bounds, CONTENT_MARGIN);
 }
 
-// Soft far-field displacement from a growing frame: strength proportional to how much the
-// frame has grown along the node's direction, decaying exponentially with the gap. Exact
-// clearance is left to separateOverlaps.
-export function ripplePush(hostBaseRect: Rect, frame: Rect, otherRect: Rect): { dx: number; dy: number } {
-  const frameCenter = rectCenter(frame);
-  const otherCenter = rectCenter(otherRect);
-  const offset = { x: otherCenter.x - frameCenter.x, y: otherCenter.y - frameCenter.y };
-  const distance = Math.hypot(offset.x, offset.y);
-  const direction = distance < 1 ? { x: 1, y: 0 } : { x: offset.x / distance, y: offset.y / distance };
-
-  const clearedDistance = halfExtentAlong(frame, direction) + halfExtentAlong(otherRect, direction) + WARP_CLEARANCE;
-  const restingDistance = halfExtentAlong(hostBaseRect, direction) + halfExtentAlong(otherRect, direction) + WARP_CLEARANCE;
-  const growth = Math.max(0, clearedDistance - restingDistance);
-  if (growth === 0) return { dx: 0, dy: 0 };
-
-  const gap = Math.max(0, distance - clearedDistance);
-  const push = growth * WARP_RIPPLE_STRENGTH * Math.exp(-gap / WARP_RIPPLE_RANGE);
-  return { dx: direction.x * push, dy: direction.y * push };
-}
-
-// Relaxation solve over the display rects: any two rects closer than the margin get pushed
-// apart along the axis of least penetration. Expanded frames are immovable against plain
-// nodes (the unfolded subgraph is the focus) but yield half-and-half to each other, so
-// several open expansions negotiate space instead of stacking.
-function separateOverlaps(model: FlowModel, display: DisplayGeometry): void {
-  const nodes = model.nodes;
-  const isFrame = (node: FlowNode) => display.expansions.has(node);
-  for (let iteration = 0; iteration < SEPARATION_ITERATIONS; iteration += 1) {
-    let moved = false;
-    for (let i = 0; i < nodes.length; i += 1) {
-      for (let j = i + 1; j < nodes.length; j += 1) {
-        const a = display.rects.get(nodes[i])!;
-        const b = display.rects.get(nodes[j])!;
-        const push = separationVector(a, b, SEPARATION_MARGIN);
-        if (!push) continue;
-        const [mobilityA, mobilityB] = pairMobility(isFrame(nodes[i]), isFrame(nodes[j]));
-        a.x -= push.dx * mobilityA;
-        a.y -= push.dy * mobilityA;
-        b.x += push.dx * mobilityB;
-        b.y += push.dy * mobilityB;
-        moved = true;
-      }
-    }
-    if (!moved) return;
-  }
-}
-
-export function separationVector(a: Rect, b: Rect, margin: number): { dx: number; dy: number } | null {
-  const deltaX = (b.x + b.w / 2) - (a.x + a.w / 2);
-  const deltaY = (b.y + b.h / 2) - (a.y + a.h / 2);
-  const penetrationX = (a.w + b.w) / 2 + margin - Math.abs(deltaX);
-  const penetrationY = (a.h + b.h) / 2 + margin - Math.abs(deltaY);
-  if (penetrationX <= 0 || penetrationY <= 0) return null;
-  if (penetrationX < penetrationY) {
-    return { dx: (deltaX >= 0 ? 1 : -1) * penetrationX, dy: 0 };
-  }
-  return { dx: 0, dy: (deltaY >= 0 ? 1 : -1) * penetrationY };
-}
-
-export function pairMobility(aIsFrame: boolean, bIsFrame: boolean): [number, number] {
-  if (aIsFrame && bIsFrame) return [0.5, 0.5];
-  if (aIsFrame) return [0, 1];
-  if (bIsFrame) return [1, 0];
-  return [0.5, 0.5];
+function moveFrameTo(expansion: FrameExpansion, { x, y }: Point): void {
+  const { frame, inner, transform } = expansion;
+  const dx = x - frame.x;
+  const dy = y - frame.y;
+  frame.x = x;
+  frame.y = y;
+  inner.x += dx;
+  inner.y += dy;
+  transform.tx += dx;
+  transform.ty += dy;
 }

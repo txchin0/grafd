@@ -8,13 +8,15 @@ import {
   DESCRIPTION_LINE_HEIGHT,
   DESCRIPTION_MAX_LINES,
   EDGE_LABEL_PADDING_X,
+  NODE_TEXT_SCALES,
   NODE_TEXT_SIDE_PADDING,
   TITLE_DESCRIPTION_GAP,
   TITLE_LINE_HEIGHT,
   TITLE_MAX_LINES,
   wrapTextLines,
 } from './node-text-metrics.js';
-import { DEFAULT_NODE_SHAPE, type NodeShape } from './canvas-layer.js';
+import { DEFAULT_NODE_SHAPE, DEFAULT_NODE_TEXT_SIZE, type NodeShape, type NodeTextSize } from './canvas-layer.js';
+import { snapToCanvasGrid } from './rect-math.js';
 import { shapeTextBox } from './shape-text-box.js';
 
 export const DEFAULT_NODE_SIZE = { w: 200, h: 88 };
@@ -47,35 +49,50 @@ interface TextLines {
 // The smallest width step, and the smallest height on the snap lattice at it, whose text box — the
 // part of the rectangle the shape leaves for text — holds the text comfortably; failing that, at
 // all; failing that, the widest. A node is never shorter than the default.
-export function estimateNodeSize(title: string, description: string | null, shape: NodeShape = DEFAULT_NODE_SHAPE): NodeSize {
-  const widths = widthStepsFor(shape);
+export function estimateNodeSize(
+  title: string,
+  description: string | null,
+  shape: NodeShape = DEFAULT_NODE_SHAPE,
+  textSize: NodeTextSize = DEFAULT_NODE_TEXT_SIZE,
+): NodeSize {
+  const scale = NODE_TEXT_SCALES[textSize];
+  const widths = widthStepsFor(shape, scale);
   for (const fits of [fitsComfortably, fitsAtAll]) {
     for (const width of widths) {
-      const height = smallestHeightFitting(width, title, description, shape, fits);
+      const height = smallestHeightFitting(width, title, description, shape, scale, fits);
       if (height !== null) return { w: width, h: height };
     }
   }
   const widest = widths[widths.length - 1];
-  return { w: widest, h: smallestHeightFitting(widest, title, description, shape, () => true) ?? MAX_NODE_HEIGHT };
+  return { w: widest, h: smallestHeightFitting(widest, title, description, shape, scale, () => true) ?? tallestAt(scale) };
 }
 
 // Whether a node of this size and shape cuts its text short: a title past the lines a node shows,
 // or more of its description than it has room for, by the painter's own budget (node-metrics.ts
-// layOutNodeText) in the shape's text box. A description too long for any node is cut regardless,
-// so only what a bigger node would show counts.
-export function textCutOff(title: string, description: string | null, size: NodeSize, shape: NodeShape = DEFAULT_NODE_SHAPE): boolean {
+// layOutNodeText) in the shape's text box. Lines past what the layout sizes a node for are
+// left out of it: a long description is cut in any node the layout makes.
+export function textCutOff(
+  title: string,
+  description: string | null,
+  size: NodeSize,
+  shape: NodeShape = DEFAULT_NODE_SHAPE,
+  textSize: NodeTextSize = DEFAULT_NODE_TEXT_SIZE,
+): boolean {
+  const scale = NODE_TEXT_SCALES[textSize];
   const box = shapeTextBox(shape, { x: 0, y: 0, w: size.w, h: size.h });
-  const lines = linesAt(box.w, title, description);
+  const lines = linesAt(box.w, title, description, scale);
   if (lines.title > TITLE_MAX_LINES) return true;
-  const descriptionBudget = Math.floor((box.h - (lines.title + 1) * TITLE_LINE_HEIGHT) / DESCRIPTION_LINE_HEIGHT);
+  const descriptionBudget = Math.floor((box.h - (lines.title + 1) * TITLE_LINE_HEIGHT * scale) / (DESCRIPTION_LINE_HEIGHT * scale));
   return Math.min(lines.description, DESCRIPTION_MAX_LINES) > descriptionBudget;
 }
 
 // A shape that gives text its whole width keeps to the usual steps; one that narrows it — a
 // diamond keeps barely more than half — can grow wider before its text has to wrap.
-function widthStepsFor(shape: NodeShape): readonly number[] {
+// Larger text needs its line wider in proportion before it reads as well.
+function widthStepsFor(shape: NodeShape, scale: number): readonly number[] {
   const textBoxWidth = shapeTextBox(shape, { x: 0, y: 0, w: NODE_WIDTH_STEPS[0], h: DEFAULT_NODE_SIZE.h }).w;
-  return textBoxWidth === NODE_WIDTH_STEPS[0] ? NODE_WIDTH_STEPS : SHAPED_WIDTH_STEPS;
+  const steps = textBoxWidth === NODE_WIDTH_STEPS[0] ? NODE_WIDTH_STEPS : SHAPED_WIDTH_STEPS;
+  return scale <= 1 ? steps : steps.map((width) => snapToCanvasGrid(width * scale));
 }
 
 function smallestHeightFitting(
@@ -83,12 +100,13 @@ function smallestHeightFitting(
   title: string,
   description: string | null,
   shape: NodeShape,
+  scale: number,
   fits: (lines: TextLines) => boolean,
 ): number | null {
-  for (let height = DEFAULT_NODE_SIZE.h; height <= MAX_NODE_HEIGHT; height += HEIGHT_STEP) {
+  for (let height = DEFAULT_NODE_SIZE.h; height <= tallestAt(scale); height += HEIGHT_STEP) {
     const box = shapeTextBox(shape, { x: 0, y: 0, w: width, h: height });
-    const lines = linesAt(box.w, title, description);
-    if (fits(lines) && box.h >= textBlockHeight(lines)) return height;
+    const lines = linesAt(box.w, title, description, scale);
+    if (fits(lines) && box.h >= textBlockHeight(lines, scale)) return height;
   }
   return null;
 }
@@ -106,11 +124,11 @@ function fitsAtAll(lines: TextLines): boolean {
   return lines.title <= TITLE_MAX_LINES && lines.description <= DESCRIPTION_MAX_LINES;
 }
 
-function linesAt(width: number, title: string, description: string | null): TextLines {
+function linesAt(width: number, title: string, description: string | null, scale: number): TextLines {
   const textWidth = width - 2 * NODE_TEXT_SIDE_PADDING;
   return {
-    title: wrappedLineCount(title, textWidth, TITLE_CHARACTER_WIDTH),
-    description: description ? wrappedLineCount(description, textWidth, DESCRIPTION_CHARACTER_WIDTH) : 0,
+    title: wrappedLineCount(title, textWidth, TITLE_CHARACTER_WIDTH * scale),
+    description: description ? wrappedLineCount(description, textWidth, DESCRIPTION_CHARACTER_WIDTH * scale) : 0,
   };
 }
 
@@ -118,12 +136,16 @@ function wrappedLineCount(text: string, textWidth: number, characterWidth: numbe
   return wrapTextLines(text, textWidth, Infinity, (run) => run.length * characterWidth).length;
 }
 
+function tallestAt(scale: number): number {
+  return MAX_NODE_HEIGHT * Math.max(1, scale);
+}
+
 // The height a text box needs for these lines, with room to breathe.
-function textBlockHeight(lines: TextLines): number {
+function textBlockHeight(lines: TextLines, scale: number): number {
   const titleLines = Math.min(lines.title, TITLE_MAX_LINES);
   const descriptionLines = Math.min(lines.description, DESCRIPTION_MAX_LINES);
   const descriptionBlock = descriptionLines > 0
     ? TITLE_DESCRIPTION_GAP + descriptionLines * DESCRIPTION_LINE_HEIGHT
     : 0;
-  return (titleLines + 1) * TITLE_LINE_HEIGHT + descriptionBlock + VERTICAL_BREATHING_ROOM;
+  return ((titleLines + 1) * TITLE_LINE_HEIGHT + descriptionBlock) * scale + VERTICAL_BREATHING_ROOM;
 }

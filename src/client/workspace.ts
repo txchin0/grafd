@@ -31,7 +31,11 @@ export interface WorkspaceDelegate {
   // A file that file listings never show (a canvas layer) was removed. Listed files report
   // their removal through filesChanged instead.
   fileDeleted?(path: string): void;
+  // Called again with the same value whenever the backend finds itself in that state again.
   connectionChanged(connected: boolean): void;
+  // A write or delete the backend tried and could not do, with why in words for the user. What was
+  // written is then only in the editor.
+  writeFailed?(path: string, reason: string): void;
 }
 
 export interface Workspace {
@@ -47,8 +51,15 @@ export interface Workspace {
   readonly workspaceRootPrefix?: string | null;
   start(delegate: WorkspaceDelegate): Promise<string[]>;
   stop(): void;
+  // Null when there is no such file. Rejects when the backend cannot tell — it is disconnected —
+  // which a caller must not take for the file being gone.
   readFile(path: string): Promise<string | null>;
+  // Saving a .flow the backend knew, or the layer of one, never brings it back once another tool
+  // has deleted it: the write is dropped and the new file list reported. A layer is only ever
+  // written beside its .flow, so a new .flow is written first.
   writeFile(path: string, text: string): void;
+  // Whether something the user made is still on its way to where it is kept.
+  hasUnsentChanges?(): boolean;
   // Deleting a .flow also deletes its canvas layer.
   deleteFile(path: string): void;
   // Moves a file (and its content) from one workspace path to another. Both paths are

@@ -6,23 +6,32 @@
 
 import type { PressTargetKind, Tool } from '../src/client/canvas/canvas-view.js';
 import type { Selected, SelectedKind } from '../src/client/canvas/canvas-selection.js';
-import type { Point } from '../src/client/geometry.js';
-import { allContextBlocks, allNodes, buildModel, containingGraphBlockName, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
-import { getProp, parseFlow, parseListValue, type FlowDocument, type Rect } from '../src/shared/flow-format.js';
+import { DRAG_THRESHOLD_PX } from '../src/client/canvas/gestures/gesture.js';
+import { isInkingTool } from '../src/client/draw-style-panel.js';
+import { distanceBetween, rectCenter, type Point } from '../src/client/geometry.js';
+import { shownDrawingsOf } from '../src/client/canvas/drawing-displacement.js';
+import { allContextBlocks, allNodes, buildModel, containingGraphBlockName, displayRectOf, graphBlockNames, regionRectOf, type FlowModel } from '../src/client/flow-doc.js';
+import { getProp, parseFlow, parseListValue, serializeFlow, type FlowDocument, type FlowNode, type Rect } from '../src/shared/flow-format.js';
 import { canvasLayerPathOf, documentIdentities, isCanvasLayerPath, isFlowPath, parseCanvasLayer } from '../src/shared/canvas-layer.js';
 import { isDrawableText, textDrawingOf, type TextDrawing } from '../src/shared/canvas-text.js';
 import { imageDrawingOf, type ImageDrawing } from '../src/shared/canvas-image.js';
 import { axesOf, isResizeEdge, type ResizeEdge } from '../src/client/canvas/resize-handles.js';
-import { boundsOfRects, rectContainsRect } from '../src/shared/rect-math.js';
+import { boundsOfRects, rectContainsRect, regionRectFrom } from '../src/shared/rect-math.js';
+import { layOutStretched } from '../src/client/canvas/stretched-layout.js';
 import { arrangeGraphScope, layerReadingOf } from '../src/shared/document-layout.js';
 import { STROKE_KIND, drawingBounds, strokeBounds, strokePointBounds, strokePointsOf, type Stroke } from '../src/shared/canvas-drawings.js';
 import { arrowDrawingOf } from '../src/shared/canvas-arrow.js';
+import { NUDGES, isNudgeCommand, type NudgeCommand } from '../src/client/editor-commands.js';
+import { DEFAULT_NODE_SIZE } from '../src/shared/auto-layout.js';
 import type { HeadlessEditor } from './editor-harness.js';
 import { STYLE_ACTIONS, isHistoryAction, type ActionTrace, type EdgeAddress, type SessionAction } from './session-actions.js';
 import { contentChanged, contentOf, differingPaths, type FileSnapshot, type Violation } from './session-invariants.js';
 
 // Node moves snap to this grid, so a dragged node can land up to this far from the pointer's path.
 const SNAP = 8;
+// While a subgraph is unfolded one step of the grid can span several on screen, where the picture is
+// stretched the most.
+const STRETCHED_SNAP = 4 * SNAP;
 // A pasted stroke's points are stored to a tenth of a unit, and a pasted offset is rounded.
 const PASTE_TOLERANCE = 1;
 // The same rounding can leave two points carried by one move a tenth of a unit apart.
@@ -50,10 +59,17 @@ export interface SessionStep {
   // Each region's frame as the canvas drew it before the step, by name. An unfolded subgraph moves
   // the nodes around it on screen and so the frames drawn around them, which the file never sees.
   regionFramesBefore: ReadonlyMap<string, Rect>;
+  // Where the canvas showed each node and drawing of the graph on screen before and after the step,
+  // as `kind:id` entries. The same as in the file, but for what an unfolded subgraph carries aside.
+  shownBefore: ReadonlyMap<string, Rect>;
+  shownAfter: ReadonlyMap<string, Rect>;
   // Which graph was on screen before the step — a dive or a step back changes it, and a selection
   // never survives into another graph.
   graphBefore: string;
   stepsAdded: number;
+  toolBefore: Tool;
+  // How many editors of any kind the step opened.
+  editorsOpened: number;
 }
 
 export function graphOnScreen(editor: HeadlessEditor): string {
@@ -128,6 +144,14 @@ export function regionFramesOnScreen(editor: HeadlessEditor): Map<string, Rect> 
   }));
 }
 
+export function thingsOnScreen(editor: HeadlessEditor): Map<string, Rect> {
+  const { model } = editor.core.view;
+  return new Map([
+    ...model.nodes.map((node) => [`node:${node.id ?? node.name}`, displayRectOf(model, node)] as const),
+    ...shownDrawingsOf(model).map((drawing) => [`drawing:${drawing.id}`, drawingBounds(drawing)] as const),
+  ]);
+}
+
 export function selectionOf(editor: HeadlessEditor, flowPath: string): Set<string> {
   const { view } = editor.core;
   const groups = parseCanvasLayer(editor.workspace.file(canvasLayerPathOf(flowPath))).groups.map(drawingIdsOfGroup);
@@ -160,6 +184,7 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...plainClickThatSelectedMany(step),
     ...shiftClickThatChangedMany(step),
     ...draggedThingsOffThePointer(step, was, now),
+    ...dropThatJumped(step, was, now),
     ...regionDragThatLeftDrawings(step, was, now),
     ...regionsMadeUnreachable(step, was, now),
     ...emptiedRegionsMovedOffTheirFrame(step, was, now),
@@ -172,6 +197,7 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...selectAllThatMissedSomething(step),
     ...fitThatLeftSomethingOut(step),
     ...arrangeThatLeftItUntidy(step, was, now),
+    ...arrangeThatKeptOldPins(step, was, now),
     ...newNodesInTheWrongRegions(step, was, now),
     ...newTextNotAsTyped(step, was, now),
     ...editedTextNotAsTyped(step),
@@ -180,7 +206,9 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...imagePasteNotAsAsked(step),
     ...sideDragThatMovedOtherSides(step, was, now),
     ...arrowToolDragNotOneArrowOrEdge(step),
-    ...edgeEndDragNotPinOrDetach(step),
+    ...edgeEndDragNotPinOrReconnect(step),
+    ...clickThatOpenedTheWrongEditor(step),
+    ...dragThatOpenedAnEditor(step),
     ...rightClickWithoutMenu(step),
     ...rightClickThatKeptStrangersSelected(step),
     ...regionDeletedWithoutWarning(step),
@@ -188,20 +216,167 @@ export function expectationViolations(step: SessionStep): Violation[] {
     ...shiftClickOnAffordanceThatMissedItsOwner(step),
     ...styleEditThatWroteAFlow(step),
     ...styleEditThatDidNotTake(step),
+    ...editThatHidText(step),
+    ...nodeThatShrankByItself(step),
     ...lookDroppedWhileAnEditSettled(step),
     ...looksLostByTheLiving(step),
     ...relabelledEdgeThatLostItsLook(step),
+    ...reconnectedEdgeThatLostItsLook(step),
     ...renamedRegionThatLostItsLook(step),
+    ...flowFileNobodyAskedFor(step),
+    ...shiftClickThatOpenedAnEditor(step),
+    ...editorLeftOpenOnPartOfASelection(step),
+    ...nodeToolClickThatMadeNoNode(step, was, now),
+    ...escapeThatDidTwoThings(step),
+    ...nudgeNotOneStepOfEverythingSelected(step, was, now),
+    ...typingSweptUpByAPress(step),
   ];
 }
 
-// Styling is decoration: it is written to a canvas layer and never to a .flow.
+// Shift gathers a selection. An editor opened by it would cover what is to be added next.
+function shiftClickThatOpenedAnEditor(step: SessionStep): Violation[] {
+  if (step.action.type !== 'click' || !step.action.shift || !step.trace.path || step.editorsOpened === 0) return [];
+  return violation('a shift-click opens no editor', `shift-clicking a ${step.trace.pressedKind} with the ${step.tool} tool opened one`);
+}
+
+// An object's editor stands for the one thing selected: with several selected, or nothing, its
+// fields and its Delete would act on something other than the selection.
+function editorLeftOpenOnPartOfASelection(step: SessionStep): Violation[] {
+  const open = step.editor.objectEditor();
+  if (!open || step.editor.core.view.selected.size === 1) return [];
+  return violation('an object editor is open only on the one thing selected', `after ${step.action.type} the ${open} editor is open with ${step.selectionAfter.size} thing(s) selected`);
+}
+
+// A click with the node tool on bare canvas makes one node of the usual size around the click,
+// selected and open for its name to be typed.
+function nodeToolClickThatMadeNoNode(step: SessionStep, was: GraphState, now: GraphState): Violation[] {
+  const { action, trace } = step;
+  if (action.type !== 'click' || action.shift || step.tool !== 'node' || trace.pressedKind !== 'canvas') return [];
+  const nodesIn = (snapshot: FileSnapshot) => new Set([...flowDocumentsOf(snapshot).values()].flatMap((doc) => allNodes(doc).map((node) => node.id)));
+  const before = nodesIn(step.before);
+  const made = [...nodesIn(step.after)].filter((id) => !before.has(id));
+  if (made.length !== 1 || step.editorsOpened !== 1 || !step.selectionAfter.has(`node:${made[0]}`)) {
+    return violation('a node-tool click makes a node to name', `it made ${made.length} node(s), opened ${step.editorsOpened} editor(s) and left ${[...step.selectionAfter].join(', ') || 'nothing'} selected`);
+  }
+  const pos = step.graphBefore === `${step.flowPath} ` && !was.nodeIds.has(made[0]!) ? now.topNodes.get(made[0]!)?.pos : null;
+  if (!pos) return [];
+  const [at] = trace.path!;
+  const { model } = step.editor.core.view;
+  if (model.display?.warp) {
+    const node = model.nodes.find(({ id }) => id === made[0])!;
+    const miss = distanceBetween(rectCenter(step.shownAfter.get(`node:${node.id}`)!), at);
+    if (!couldBeShownNearer(step, was, new Set([node]), node, at, miss)) return [];
+    return violation('a node-tool click makes a node as near around it as anything could be shown', `clicked at ${at.x},${at.y}, it made one shown ${Math.round(miss)} away`);
+  }
+  const isCentred = Math.abs(pos.x + pos.w / 2 - at.x) <= PASTE_TOLERANCE && Math.abs(pos.y + pos.h / 2 - at.y) <= PASTE_TOLERANCE;
+  const isDefaultSize = pos.w === DEFAULT_NODE_SIZE.w && pos.h === DEFAULT_NODE_SIZE.h;
+  if (isCentred && isDefaultSize) return [];
+  return violation('a node-tool click makes a node around it', `clicked at ${at.x},${at.y}, it made one at ${JSON.stringify(pos)}`);
+}
+
+// Escape lets go of one thing at a time: the tool in hand, the selection, or the level dived into.
+function escapeThatDidTwoThings(step: SessionStep): Violation[] {
+  if (step.action.type !== 'command' || step.action.command !== 'escape') return [];
+  const putDownTheTool = step.tool !== step.toolBefore;
+  const leftTheGraph = graphOnScreen(step.editor) !== step.graphBefore;
+  const droppedTheSelection = step.selectionBefore.size > 0 && step.selectionAfter.size === 0;
+  const done = [putDownTheTool && 'put down the tool', droppedTheSelection && 'dropped the selection', leftTheGraph && 'left the graph'].filter(Boolean);
+  if (step.toolBefore !== 'select' && !putDownTheTool) return violation('escape puts down the tool in hand first', `the ${step.toolBefore} tool stayed in hand`);
+  if (done.length <= 1) return [];
+  return violation('escape does one thing at a time', `one press ${done.join(' and ')}`);
+}
+
+// The arrow keys move everything selected that a drag could, exactly as far as they were pressed,
+// as one step however many presses the run had.
+function nudgeNotOneStepOfEverythingSelected(step: SessionStep, was: GraphState, now: GraphState): Violation[] {
+  const commands = nudgesOf(step.action);
+  if (commands.length === 0) return [];
+  const asked = commands.map((command) => NUDGES[command]).reduce((sum, by) => ({ x: sum.x + by.x, y: sum.y + by.y }));
+  const violations: Violation[] = [];
+  for (const { what, delta } of translationsOf(was, now)) {
+    if (Math.abs(delta.x - asked.x) <= RIGID_MOVE_TOLERANCE && Math.abs(delta.y - asked.y) <= RIGID_MOVE_TOLERANCE) continue;
+    violations.push(...violation('a nudge moves by whole steps', `${what} moved ${delta.x},${delta.y} for ${commands.join(', ')}`));
+  }
+  const movable = [...step.selectionBefore].filter((entry) => !entry.startsWith('edge:'));
+  const movedSomewhere = asked.x !== 0 || asked.y !== 0;
+  if (movable.length > 0 && movedSomewhere && step.stepsAdded !== 1) {
+    violations.push(...violation('a run of nudges is one undo step', `nudging ${movable.join(', ')} added ${step.stepsAdded} undo steps`));
+  }
+  const left = movedSomewhere ? movable.filter((entry) => entry.startsWith('node:') && nodeStayed(entry.slice('node:'.length), was, now)) : [];
+  if (left.length > 0) violations.push(...violation('a nudge moves everything selected', `${left.join(', ')} stayed where it was`));
+  return violations;
+}
+
+function nudgesOf(action: SessionAction): NudgeCommand[] {
+  if (action.type === 'nudge-run') return action.commands;
+  return action.type === 'command' && isNudgeCommand(action.command) ? [action.command] : [];
+}
+
+function nodeStayed(id: string, was: GraphState, now: GraphState): boolean {
+  const before = was.topNodes.get(id)?.pos;
+  const after = now.topNodes.get(id)?.pos;
+  return before != null && after != null && sameRect(before, after);
+}
+
+// Typing waits a moment to be written. A press can move things in place straight away, so the
+// typing has to be on disk, as its own step, before one does.
+function typingSweptUpByAPress(step: SessionStep): Violation[] {
+  if (step.trace.typingWrittenByPress !== false) return [];
+  return violation('typing is its own step', 'what was typed was still unwritten when the canvas was pressed');
+}
+
+// A .flow comes into being only when it is asked for by name. One that turns up at any other step is
+// a deleted file written back by an edit that still held it, or one a broken link quietly filled in.
+function flowFileNobodyAskedFor(step: SessionStep): Violation[] {
+  if (step.action.type === 'menu' && /^(Extract into file|Create )/.test(step.trace.menuItem ?? '')) return [];
+  const appeared = [...step.after.keys()].filter((path) => isFlowPath(path) && !step.before.has(path));
+  return appeared.map((path) => ({ invariant: 'a .flow appears only when asked for', detail: `${path} was written by ${step.action.type}` }));
+}
+
+// Styling is decoration: it is written to a canvas layer and never to a .flow — but for one thing,
+// the size of a node whose new look leaves its text no room.
 function styleEditThatWroteAFlow(step: SessionStep): Violation[] {
   if (!STYLE_ACTIONS.has(step.action.type)) return [];
-  const after = contentOf(step.after);
-  const flowsChanged = differingPaths(contentOf(step.before), after).filter(isFlowPath);
-  if (flowsChanged.length === 0) return [];
-  return violation('a style edit writes no .flow', `${step.action.type} changed ${flowsChanged.join(', ')}`);
+  const flowsChanged = differingPaths(contentOf(step.before), contentOf(step.after)).filter(isFlowPath);
+  const restyledId = step.trace.restyledNode?.id ?? null;
+  return flowsChanged
+    .filter((path) => !onlyGrewNode(parseFlow(step.before.get(path)!), parseFlow(step.after.get(path)!), restyledId))
+    .flatMap((path) => violation('a style edit writes nothing to a .flow but a node grown to fit', `${step.action.type} changed ${path}`));
+}
+
+function onlyGrewNode(before: FlowDocument, after: FlowDocument, nodeId: string | null): boolean {
+  const was = allNodes(before).find((node) => node.id === nodeId);
+  const now = allNodes(after).find((node) => node.id === nodeId);
+  if (!was?.pos || !now?.pos || !rectContainsRect(now.pos, was.pos)) return false;
+  now.pos = { ...was.pos };
+  return serializeFlow(before) === serializeFlow(after);
+}
+
+// Whatever gave a node more to say, or a look with less room for it, the node shows all of its text
+// afterwards: none of it is left out of sight because the node stayed the size it was.
+function editThatHidText(step: SessionStep): Violation[] {
+  const edited = step.trace.editedNode ?? step.trace.restyledNode;
+  const live = edited?.id ? step.editor.core.findNode(edited.id) : null;
+  if (!live || !contentChanged(step.before, step.after) || step.editor.core.nodeShowsAllItsText(live)) return [];
+  return violation('an edit to a node leaves none of its text hidden', `${JSON.stringify(step.action)} left ${live.name} too small for its text at ${JSON.stringify(live.pos)}`);
+}
+
+// Only a hand on a node's own handle makes it smaller; Arrange lays every node out afresh, and a
+// step back through history puts back the size it had.
+function nodeThatShrankByItself(step: SessionStep): Violation[] {
+  const { action, trace } = step;
+  const mayShrink = isHistoryAction(action) || trace.pressedKind === 'node-handle' || trace.grabbedHandle != null
+    || (action.type === 'command' && action.command === 'arrange') || /^Arrange/.test(trace.menuItem ?? '');
+  if (mayShrink) return [];
+  const after = flowDocumentsOf(step.after);
+  return [...flowDocumentsOf(step.before)].flatMap(([path, before]) => {
+    const now = new Map(allNodes(after.get(path) ?? parseFlow('')).map((node) => [node.id, node.pos]));
+    return allNodes(before).flatMap(({ id, name, pos }) => {
+      const later = now.get(id);
+      if (!pos || !later || (later.w >= pos.w && later.h >= pos.h)) return [];
+      return violation('a node never shrinks by itself', `${action.type} took ${name} from ${pos.w}×${pos.h} to ${later.w}×${later.h}`);
+    });
+  });
 }
 
 // A look is filed under a label or a name, and the edit that changes one is painted at once: the
@@ -274,6 +449,13 @@ function relabelledEdgeThatLostItsLook(step: SessionStep): Violation[] {
   return violation('a relabelled edge keeps its look', `relabelling edge ${relabelled.edgeIndex ?? 'on_error'} of ${relabelled.sourceId} to ${JSON.stringify(step.trace.typed)} changed how it is drawn`);
 }
 
+// An edge's look is filed under what both its ends say too, so an edge joined to another node has to
+// take it along — everything but the route, which was between the nodes it joined before.
+function reconnectedEdgeThatLostItsLook(step: SessionStep): Violation[] {
+  if (step.trace.lookHeldThroughReconnecting !== false) return [];
+  return violation('an edge keeps its look when an end of it is dragged', `${JSON.stringify(step.action)} left the edge drawn some other way`);
+}
+
 function edgeLookIn(snapshot: FileSnapshot, { path, sourceId, edgeIndex }: EdgeAddress): unknown {
   const doc = parseFlow(snapshot.get(path) ?? '');
   const source = allNodes(doc).find((node) => node.id === sourceId);
@@ -297,6 +479,38 @@ function renamedRegionThatLostItsLook(step: SessionStep): Violation[] {
   const lookAfter = parseCanvasLayer(step.after.get(canvasLayerPathOf(path)) ?? null).regions[arrived[0]];
   if (sameLook(lookBefore, lookAfter)) return [];
   return violation('a renamed region keeps its look', `renaming ${gone[0]} to ${arrived[0]} changed how it is drawn`);
+}
+
+// A plain click opens the editor of what it lands on, whichever kind that is and whatever part of it
+// was clicked, and never takes the caret into a label. A badge is a button of its own, and a click
+// that dives leaves the graph the editor would be for.
+function clickThatOpenedTheWrongEditor(step: SessionStep): Violation[] {
+  const { pressedKind, inspected } = step.trace;
+  if (step.action.type !== 'click' || step.action.shift || !pressedKind || isInkingTool(step.tool)) return [];
+  if (step.trace.pressedBadge || graphOnScreen(step.editor) !== step.graphBefore) return [];
+  const clicked = SELECTED_BY_A_RIGHT_CLICK_ON[pressedKind];
+  const expected = clicked === 'drawing' || clicked === null ? [] : [{ kind: clicked, focusLabel: false }];
+  if (JSON.stringify(inspected) === JSON.stringify(expected)) return [];
+  return violation('a click opens the editor of what it lands on', `clicking a ${pressedKind} opened ${describedEditors(inspected)}`);
+}
+
+// A drag is never a click, so the one editor it opens is that of an edge it drew, ready to be labelled.
+function dragThatOpenedAnEditor(step: SessionStep): Violation[] {
+  const { action } = step;
+  if (action.type !== 'drag' && action.type !== 'nudge' && action.type !== 'wiggle') return [];
+  if (!step.trace.path || !travelledPastAnyClick(step.trace.path, step.editor.core.view.view.scale)) return [];
+  const opened = step.trace.inspected.filter(({ kind, focusLabel }) => kind !== 'edge' || !focusLabel);
+  if (opened.length === 0) return [];
+  return violation('a drag opens no editor', `${action.type} from a ${action.from.kind} opened ${describedEditors(opened)}`);
+}
+
+function describedEditors(opened: readonly { kind: string }[]): string {
+  return opened.map(({ kind }) => `the ${kind} editor`).join(', ') || 'none';
+}
+
+// Twice the threshold, so a drag the canvas could have read as a click is never judged.
+function travelledPastAnyClick(path: readonly Point[], scale: number): boolean {
+  return path.some((point) => distanceBetween(path[0], point) * scale > 2 * DRAG_THRESHOLD_PX);
 }
 
 // Every press target answers a right-click: an affordance with its owner's menu, bare canvas with
@@ -430,18 +644,30 @@ function arrowToolDragNotOneArrowOrEdge(step: SessionStep): Violation[] {
   return violation('the arrow tool draws one arrow or one edge', `edges ${was.edges} -> ${now.edges}, arrows ${was.arrows} -> ${now.arrows}, .flow ${now.flowText === was.flowText ? 'unchanged' : 'changed'}`);
 }
 
-// An edge's end dot either pins the end, which only its canvas layer hears of, or pulls the edge
-// off into a free arrow: one edge out of the .flow, one arrow into a layer.
-function edgeEndDragNotPinOrDetach(step: SessionStep): Violation[] {
+// An edge's end dot either pins the end, which only its canvas layer hears of, or joins it to another
+// node: as many edges as before, no arrow, and every edge saying what it said. Let go anywhere else
+// it changes nothing.
+function edgeEndDragNotPinOrReconnect(step: SessionStep): Violation[] {
   if (!DRAGGING_ACTIONS.has(step.action.type) || step.trace.pressedKind !== 'edge-end-handle') return [];
   if (step.tool === 'draw' || step.tool === 'arrow') return [];
   if (!contentChanged(step.before, step.after)) return [];
   const was = arrowCensusOf(step.before);
   const now = arrowCensusOf(step.after);
   const pinned = now.flowText === was.flowText && now.arrows === was.arrows;
-  const detached = now.edges === was.edges - 1 && now.arrows === was.arrows + 1;
-  if (pinned || detached) return [];
-  return violation('an edge end is pinned or pulled off into an arrow', `edges ${was.edges} -> ${now.edges}, arrows ${was.arrows} -> ${now.arrows}, .flow ${now.flowText === was.flowText ? 'unchanged' : 'changed'}`);
+  const reconnected = now.edges === was.edges && now.arrows === was.arrows && sameItems(edgeWordsIn(step.before), edgeWordsIn(step.after));
+  if (pinned || reconnected) return [];
+  return violation('an edge end is pinned or joined to another node', `edges ${was.edges} -> ${now.edges}, arrows ${was.arrows} -> ${now.arrows}, .flow ${now.flowText === was.flowText ? 'unchanged' : 'changed'}`);
+}
+
+// What every edge in the workspace says besides where it runs: its label and its data fields.
+function edgeWordsIn(snapshot: FileSnapshot): string[] {
+  return [...flowDocumentsOf(snapshot).values()]
+    .flatMap((doc) => allNodes(doc).flatMap((node) => node.edges.map((spec) => JSON.stringify([spec.label, spec.data]))))
+    .sort();
+}
+
+function sameItems(first: readonly string[], second: readonly string[]): boolean {
+  return first.length === second.length && first.every((item, index) => item === second[index]);
 }
 
 const DRAGGING_ACTIONS: ReadonlySet<SessionAction['type']> = new Set<SessionAction['type']>([
@@ -450,6 +676,7 @@ const DRAGGING_ACTIONS: ReadonlySet<SessionAction['type']> = new Set<SessionActi
   'wiggle',
   'grab-affordance',
   'drag-through-external-write',
+  'reconnect-edge',
 ]);
 
 function violation(invariant: string, detail: string): Violation[] {
@@ -463,12 +690,14 @@ function undoStepWithoutChange(step: SessionStep): Violation[] {
   return violation('every undo step undoes something', `${step.action.type} added ${step.stepsAdded} undo step(s) but changed no file`);
 }
 
-// A click selects, opens or toggles; it never edits. Two clicks are deliberate exceptions: the
-// pen's, which draws a dot, and one on a ghost, which is how a ghost is made real.
+// A click selects, opens or toggles; it never edits. Three clicks are deliberate exceptions: the
+// pen's, which draws a dot, the node tool's on bare canvas, which makes a node there, and one on a
+// ghost, which is how a ghost is made real.
 function clickThatChangedFiles(step: SessionStep, was: GraphState, now: GraphState): Violation[] {
   if (step.action.type !== 'click' || !isClickThatRan(step) || step.tool === 'draw' || !contentChanged(step.before, step.after)) return [];
   const materializedGhost = [...now.topNodes.values()].some((node) => was.model.ghosts.some((ghost) => ghost.name === node.name));
-  if (materializedGhost) return [];
+  const madeANode = step.tool === 'node' && step.trace.pressedKind === 'canvas' && !step.action.shift;
+  if (materializedGhost || madeANode) return [];
   return violation('a click changes no file', `clicking a ${step.action.target.kind} changed ${differingPaths(contentOf(step.before), contentOf(step.after)).join(', ')}`);
 }
 
@@ -496,9 +725,91 @@ function draggedThingsOffThePointer(step: SessionStep, was: GraphState, now: Gra
   if (!isDrag || step.tool !== 'select' || !step.trace.path || !contentChanged(step.before, step.after)) return [];
   if (createdAnything(was, now) || reshapedAnything(was, now)) return [];
   const pointer = travelOf(step.trace.path);
+  if (step.editor.core.view.model.display?.warp) return draggedOffThePointerWhileUnfolded(step, was, now, pointer);
   return translationsOf(was, now)
     .filter(({ delta }) => Math.abs(delta.x - pointer.x) > SNAP || Math.abs(delta.y - pointer.y) > SNAP)
     .flatMap(({ what, delta }) => violation('a dragged thing follows the pointer', `${what} moved ${Math.round(delta.x)},${Math.round(delta.y)} for a pointer move of ${Math.round(pointer.x)},${Math.round(pointer.y)}`));
+}
+
+// While a subgraph is unfolded a distance on screen is not the same distance in the file, so the
+// pointer is followed on screen, by what it holds; everything carried with that moves in the file
+// exactly as far as it does.
+function draggedOffThePointerWhileUnfolded(step: SessionStep, was: GraphState, now: GraphState, pointer: Point): Violation[] {
+  const moves = translationsOf(was, now);
+  const [first] = moves;
+  if (!first) return [];
+  const drawingsAlone = moves.every(({ what }) => /^(stroke|text|image) /.test(what));
+  const strays = drawingsAlone ? [] : moves.filter(({ delta }) =>
+    Math.abs(delta.x - first.delta.x) > PASTE_TOLERANCE || Math.abs(delta.y - first.delta.y) > PASTE_TOLERANCE);
+  if (strays.length > 0) {
+    return violation('things dragged together move together', `${first.what} moved ${JSON.stringify(first.delta)} and ${strays.map(({ what, delta }) => `${what} ${JSON.stringify(delta)}`).join(', ')}`);
+  }
+  if (step.trace.pressedKind !== 'node' && step.trace.pressedKind !== 'drawing') return [];
+  const travelled = [...step.selectionAfter].flatMap((entry) => {
+    const before = step.shownBefore.get(entry);
+    const after = step.shownAfter.get(entry);
+    if (!before || !after) return [];
+    // By their centres: a frame may grow about its own as what is inside it is dragged with it.
+    const [from, to] = [rectCenter(before), rectCenter(after)];
+    return [{ entry, x: to.x - from.x, y: to.y - from.y }];
+  });
+  const missOf = ({ x, y }: Point) => Math.hypot(x - pointer.x, y - pointer.y);
+  if (travelled.length === 0) return [];
+  const held = travelled.reduce((nearest, other) => (missOf(other) < missOf(nearest) ? other : nearest));
+  if (step.trace.pressedKind === 'drawing' ? missOf(held) <= PASTE_TOLERANCE * 2 : !heldNodeCouldBeNearer(step, was, held.entry, pointer, missOf(held))) return [];
+  return violation('a dragged thing is shown as near the pointer as anything set down could be', `for a pointer move of ${Math.round(pointer.x)},${Math.round(pointer.y)}: ${travelled.map(({ entry, x, y }) => `${entry} ${Math.round(x)},${Math.round(y)}`).join('; ')}`);
+}
+
+// Whether some other place on the grid would have shown the dragged node nearer the pointer than
+// where it was set down. Found by trying them all, every node dragged with it moving alike: a step
+// of the grid can span several on screen, and no place in the file is shown just inside a region's
+// border that a frame has stretched, so how near is near enough is only what the picture allows.
+function heldNodeCouldBeNearer(step: SessionStep, was: GraphState, heldEntry: string, pointer: Point, miss: number): boolean {
+  if (!heldEntry.startsWith('node:')) return false;
+  // Regions dragged along sweep up what they come to rest over, which is judged by rules of its own.
+  if ([...step.selectionAfter].some((entry) => entry.startsWith('region:'))) return miss > STRETCHED_SNAP;
+  const { model } = step.editor.core.view;
+  const isMoved = (node: FlowNode) => {
+    const before = was.topNodes.get(node.id ?? node.name)?.pos;
+    return before != null && (before.x !== node.pos!.x || before.y !== node.pos!.y);
+  };
+  const moved = new Set(model.nodes.filter(isMoved));
+  const heldNode = model.nodes.find((node) => `node:${node.id ?? node.name}` === heldEntry)!;
+  const pickedUpAt = rectCenter(step.shownBefore.get(heldEntry)!);
+  return couldBeShownNearer(step, was, moved, heldNode, { x: pickedUpAt.x + pointer.x, y: pickedUpAt.y + pointer.y }, miss);
+}
+
+function couldBeShownNearer(step: SessionStep, was: GraphState, moved: ReadonlySet<FlowNode>, held: FlowNode, mark: Point, miss: number): boolean {
+  if (miss <= SNAP / 2) return false;
+  const { model } = step.editor.core.view;
+  const frames = new Map([...model.display!.expansions].map(([host, { frame }]) => [host, { w: frame.w, h: frame.h }]));
+  const reach = Math.ceil((miss + 2 * SNAP) / SNAP) * SNAP;
+  for (let dx = -reach; dx <= reach; dx += SNAP) {
+    for (let dy = -reach; dy <= reach; dy += SNAP) {
+      const nodes = new Map(model.nodes.map((node) => [node, moved.has(node) ? { ...node.pos!, x: node.pos!.x + dx, y: node.pos!.y + dy } : node.pos!]));
+      const regions = model.contexts.flatMap(({ block }) => {
+        const before = was.regions.get(block.name)!;
+        const members = model.nodes.filter((node) =>
+          (moved.has(node) ? before.frame != null && rectContainsRect(before.frame, nodes.get(node)!) : before.members.includes(node.name)));
+        const frame = regionRectFrom(before.pos ?? (members.length === 0 ? before.frame : null), members.map((member) => nodes.get(member)!));
+        return frame ? [{ block, members, frame }] : [];
+      });
+      const shown = rectCenter(layOutStretched({ nodes, frames, regions }).rects.get(held)!);
+      if (distanceBetween(shown, mark) < miss - 1) return true;
+    }
+  }
+  return false;
+}
+
+// What a drag shows is what letting go leaves: no node moves on release, the one held or any other.
+function dropThatJumped(step: SessionStep, was: GraphState, now: GraphState): Violation[] {
+  const { nodesAsHeld } = step.trace;
+  if (!nodesAsHeld || step.tool !== 'select' || createdAnything(was, now) || translationsOf(was, now).length === 0) return [];
+  return [...nodesAsHeld].flatMap(([id, held]) => {
+    const dropped = step.shownAfter.get(`node:${id}`);
+    if (!dropped || Math.max(Math.abs(dropped.x - held.x), Math.abs(dropped.y - held.y)) <= EXACT_SIDE_TOLERANCE) return [];
+    return violation('letting go moves nothing', `node ${id} was shown at ${Math.round(held.x)},${Math.round(held.y)} while held and at ${Math.round(dropped.x)},${Math.round(dropped.y)} once let go`);
+  });
 }
 
 // R28b: a dragged region takes along the drawings lying wholly inside its frame — the frame the user
@@ -514,7 +825,7 @@ function regionDragThatLeftDrawings(step: SessionStep, was: GraphState, now: Gra
     const frame = step.regionFramesBefore.get(name);
     if (!delta || !frame || (delta.x === 0 && delta.y === 0)) continue;
     for (const id of [...was.strokes.keys(), ...was.boxes.keys()]) {
-      if (!drawingAndGroupInside(id, frame, was)) continue;
+      if (!drawingAndGroupInside(id, frame, was, step.shownBefore)) continue;
       const travel = drawingTravel(id, was, now);
       if (!travel) continue;
       if (Math.abs(travel.x - delta.x) > PASTE_TOLERANCE || Math.abs(travel.y - delta.y) > PASTE_TOLERANCE) {
@@ -575,11 +886,18 @@ function edgesDuplicated(step: SessionStep, was: GraphState, now: GraphState): V
 // "Paste" from the canvas menu puts the top-left corner of what was copied where the menu opened.
 function pasteAwayFromThePointer(step: SessionStep, was: GraphState, now: GraphState): Violation[] {
   if (step.trace.menuItem !== 'Paste' || !step.trace.menuAt) return [];
-  const pasted = boundsOfAdded(was, now);
+  const pasted = step.editor.core.view.model.display?.warp ? shownCornerOfLoneNodeAdded(step) : boundsOfAdded(was, now);
   if (!pasted) return [];
   const at = step.trace.menuAt;
   if (Math.abs(pasted.x - at.x) <= PASTE_TOLERANCE && Math.abs(pasted.y - at.y) <= PASTE_TOLERANCE) return [];
   return violation('paste here lands at the pointer', `asked to paste at ${Math.round(at.x)},${Math.round(at.y)}; the copy's top-left landed at ${Math.round(pasted.x)},${Math.round(pasted.y)}`);
+}
+
+// While a subgraph is unfolded several things pasted together are carried apart, so only one pasted
+// by itself has a corner to compare.
+function shownCornerOfLoneNodeAdded(step: SessionStep): Point | null {
+  const added = [...step.shownAfter].filter(([entry]) => !step.shownBefore.has(entry));
+  return added.length === 1 && added[0][0].startsWith('node:') ? added[0][1] : null;
 }
 
 // A paste lands in the graph it was asked into — the one under the pointer, an unfolded frame's
@@ -724,6 +1042,25 @@ function arrangeThatLeftItUntidy(step: SessionStep, was: GraphState, now: GraphS
   return crowded.length === 0 ? [] : violation('arrange tidies the graph', crowded.join('; '));
 }
 
+// An angle an end is pinned to was picked for where its nodes stood, so an edge whose node an
+// arrange moved is pinned nowhere afterwards.
+function arrangeThatKeptOldPins(step: SessionStep, was: GraphState, now: GraphState): Violation[] {
+  if (step.action.type !== 'command' || step.action.command !== 'arrange') return [];
+  const doc = parseFlow(step.after.get(step.flowPath) ?? '');
+  const pinnedEndsOf = layerReadingOf(doc, parseCanvasLayer(step.after.get(canvasLayerPathOf(step.flowPath)) ?? null)).pinnedEndsOf;
+  const hasMoved = (name: string) => [...now.topNodes].some(([id, node]) => {
+    const before = was.topNodes.get(id)?.pos;
+    return node.name === name && before && node.pos && !sameRect(before, node.pos);
+  });
+  return buildModel(doc, null).edges
+    .filter((edge) => hasMoved(edge.from.name) || hasMoved(edge.spec.target))
+    .filter((edge) => {
+      const { startAngle, endAngle } = pinnedEndsOf({ node: edge.from, spec: edge.kind === 'error' ? null : edge.spec });
+      return startAngle != null || endAngle != null;
+    })
+    .flatMap((edge) => violation('arrange releases the pins of the edges it moves', `${edge.from.name} -> ${edge.spec.target} is still pinned`));
+}
+
 function rectsOverlap(first: Rect, second: Rect): boolean {
   return first.x < second.x + second.w && second.x < first.x + first.w
     && first.y < second.y + second.h && second.y < first.y + first.h;
@@ -791,9 +1128,10 @@ function newTextNotAsTyped(step: SessionStep, was: GraphState, now: GraphState):
   const landedOnScreen = request.frameHost == null && step.editor.core.openFlow()?.scope == null;
   const landed = now.texts.get(added[0].id);
   if (!landedOnScreen || !landed || was.texts.has(landed.id)) return [];
-  const offBy = Math.max(Math.abs(landed.box.x - request.topLeft.x), Math.abs(landed.box.y - request.topLeft.y));
+  const shown = step.shownAfter.get(`drawing:${landed.id}`) ?? landed.box;
+  const offBy = Math.max(Math.abs(shown.x - request.topLeft.x), Math.abs(shown.y - request.topLeft.y));
   if (offBy <= RIGID_MOVE_TOLERANCE) return [];
-  return violation('a text lands where it was placed', `placed at ${request.topLeft.x},${request.topLeft.y}, its box starts at ${landed.box.x},${landed.box.y}`);
+  return violation('a text lands where it was placed', `placed at ${request.topLeft.x},${request.topLeft.y}, its box starts at ${shown.x},${shown.y}`);
 }
 
 // Typing into an existing text changes its words and nothing else of it: it stays where it starts
@@ -875,7 +1213,8 @@ function imagePasteNotAsAsked(step: SessionStep): Violation[] {
   if (path !== canvasLayerPathOf(pastedInto.path) || image.graph !== pastedInto.scope) {
     violations.push({ invariant: 'a paste lands in the graph it was pasted into', detail: `image asked into ${pastedInto.path} ${pastedInto.scope ?? '(top level)'} landed in ${path} ${image.graph ?? '(top level)'}` });
   }
-  const center = { x: image.box.x + image.box.w / 2, y: image.box.y + image.box.h / 2 };
+  const box = step.shownAfter.get(`drawing:${id}`) ?? image.box;
+  const center = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
   if (Math.abs(center.x - pastedImageAt.x) > PASTE_TOLERANCE || Math.abs(center.y - pastedImageAt.y) > PASTE_TOLERANCE) {
     violations.push({ invariant: 'a pasted image lands centred on the pointer', detail: `pasted at ${Math.round(pastedImageAt.x)},${Math.round(pastedImageAt.y)}; centred at ${Math.round(center.x)},${Math.round(center.y)}` });
   }
@@ -1096,18 +1435,12 @@ function regionTravel(name: string, was: GraphState, now: GraphState): Point | n
   return start && end ? { x: end.x - start.x, y: end.y - start.y } : null;
 }
 
-function drawingAndGroupInside(id: string, frame: Rect, state: GraphState): boolean {
+function drawingAndGroupInside(id: string, frame: Rect, state: GraphState, shown: ReadonlyMap<string, Rect>): boolean {
   const members = state.groups.find((group) => group.includes(id)) ?? [id];
   return members.every((member) => {
-    const bounds = boundsOfDrawing(member, state);
+    const bounds = shown.get(`drawing:${member}`);
     return bounds != null && rectContainsRect(frame, bounds);
   });
-}
-
-function boundsOfDrawing(id: string, state: GraphState): Rect | null {
-  const stroke = state.strokes.get(id);
-  if (stroke) return strokeBounds(stroke);
-  return state.boxes.get(id) ?? null;
 }
 
 // How far a drawing moved when it only moved: every point of a stroke alike, a text's or an

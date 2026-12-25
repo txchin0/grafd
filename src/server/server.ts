@@ -8,8 +8,9 @@ import express from 'express';
 import chokidar from 'chokidar';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { isPictureNamedBy, mimeTypeOfImageFile } from '../shared/canvas-image.js';
-import { canvasLayerPathOf, companionLayerOf, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
-import { contentHash, listFlowFiles, resolveImagePath, resolveWorkspacePath, toPortablePath } from './flow-files.js';
+import { canvasLayerPathOf, companionLayerOf, flowPathOfCanvasLayer, isCanvasLayerPath, isFlowPath } from '../shared/canvas-layer.js';
+import { flowPathProblem } from '../shared/flow-path-rules.js';
+import { contentHash, listFlowFiles, reasonNotToTouch, resolveImagePath, resolveWorkspacePath, toPortablePath } from './flow-files.js';
 
 export const DEFAULT_WORKSPACE = '.grafd';
 export const DEFAULT_PORT = 3103;
@@ -69,6 +70,25 @@ async function storePicture(absolute: string, imagePath: string, bytes: Buffer):
     await rm(staging, { force: true });
     throw error;
   }
+}
+
+const OUTSIDE_WORKSPACE = 'The path is not a .flow file inside the workspace.';
+
+const FAILURE_REASONS: Readonly<Record<string, string>> = {
+  EACCES: 'The file or its folder cannot be written to (permission denied).',
+  EPERM: 'The file or its folder cannot be written to (permission denied).',
+  EROFS: 'The disk is read-only.',
+  EBUSY: 'Another program is using the file.',
+  ENOSPC: 'The disk is full.',
+  ENAMETOOLONG: 'The path is too long.',
+  EISDIR: 'A folder already has that name.',
+  EEXIST: 'A file is where the path needs a folder.',
+  ENOTDIR: 'A file is where the path needs a folder.',
+};
+
+function reasonOfFailure(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code ?? '';
+  return FAILURE_REASONS[code] ?? `The server could not write the file${code ? ` (${code})` : ''}.`;
 }
 
 function normalizePort(value: number): number {
@@ -133,6 +153,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       response.status(400).json({ error: 'invalid path' });
       return;
     }
+    // A file just created, or restored, is answered for once it is on disk rather than as missing.
+    await fileOperations.get(absolute);
     try {
       response.json({ path: request.query.path, text: await readFile(absolute, 'utf8') });
     } catch {
@@ -179,15 +201,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   let pendingReload: NodeJS.Timeout | null = null;
   let closed = false;
 
+  // A write or delete is answered with `settled` once it is done or refused, carrying its `id`: the
+  // client keeps whatever has not been answered, to send again when a connection is lost.
   interface WriteMessage {
     type: 'write';
     path: string;
     text: string;
+    id?: number;
+    // The client is saving a .flow it believes is there (or the canvas layer of one). If another
+    // tool has deleted it since, the write is dropped rather than bringing the file back.
+    onlyIfPresent?: boolean;
   }
 
   interface DeleteMessage {
     type: 'delete';
     path: string;
+    id?: number;
+  }
+
+  interface FilesRequestMessage {
+    type: 'files-request';
   }
 
   interface RenameMessage {
@@ -197,7 +230,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     id?: number;
   }
 
-  type ClientMessage = WriteMessage | DeleteMessage | RenameMessage;
+  type ClientMessage = WriteMessage | DeleteMessage | RenameMessage | FilesRequestMessage;
 
   function broadcast(message: object, { except }: { except?: WebSocket } = {}): void {
     const payload = JSON.stringify(message);
@@ -213,6 +246,32 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   function sendRenameResult(socket: WebSocket, ok: boolean, id?: number): void {
     if (socket.readyState === socket.OPEN) {
       socket.send(JSON.stringify({ type: 'rename-result', ok, id }));
+    }
+  }
+
+  // `refused` is why the file was not written or deleted, in words for the user.
+  function sendSettled(socket: WebSocket, message: WriteMessage | DeleteMessage, refused: string | null = null): void {
+    if (socket.readyState !== socket.OPEN) return;
+    socket.send(JSON.stringify({ type: 'settled', id: message.id, path: message.path, ...(refused == null ? {} : { refused }) }));
+  }
+
+  async function answeringWhenSettled(
+    socket: WebSocket,
+    message: WriteMessage | DeleteMessage,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    const refused = await reasonNotToTouch(workspaceRoot, message.path);
+    if (refused) {
+      sendSettled(socket, message, refused);
+      return;
+    }
+    try {
+      await operation();
+      sendSettled(socket, message);
+    } catch (error) {
+      sendSettled(socket, message, reasonOfFailure(error));
+      await sendFileList(socket);
+      throw error;
     }
   }
 
@@ -256,33 +315,54 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       }
       if (message.type === 'write') {
         const { path: portablePath, text } = message;
-        if (typeof text !== 'string') return;
         const absolute = resolveWorkspacePath(workspaceRoot, portablePath);
-        if (!absolute) return;
-        void queueFileOperation([absolute], async () => {
+        if (!absolute || typeof text !== 'string') {
+          sendSettled(socket, message, OUTSIDE_WORKSPACE);
+          return;
+        }
+        // A layer is written after whatever is queued for its .flow, which has to be there first.
+        const flowAbsolute = isCanvasLayerPath(portablePath)
+          ? resolveWorkspacePath(workspaceRoot, flowPathOfCanvasLayer(portablePath))!
+          : absolute;
+        const paths = [...new Set([absolute, flowAbsolute])];
+        void queueFileOperation(paths, () => answeringWhenSettled(socket, message, async () => {
+          if (message.onlyIfPresent && !(await isFile(flowAbsolute))) {
+            await sendFileList(socket);
+            return;
+          }
           // Recorded here rather than on receipt so the watcher's echo suppression follows the
           // order the writes land in, not the order they were queued.
           lastWrittenHashes.set(absolute, contentHash(text));
-          await mkdir(path.dirname(absolute), { recursive: true });
-          await writeFile(absolute, text, 'utf8');
+          try {
+            await mkdir(path.dirname(absolute), { recursive: true });
+            await writeFile(absolute, text, 'utf8');
+          } catch (error) {
+            lastWrittenHashes.delete(absolute);
+            throw error;
+          }
           broadcast({ type: 'file', path: portablePath, text }, { except: socket });
-        });
+        }));
       } else if (message.type === 'delete') {
         const { path: portablePath } = message;
         const absolute = resolveWorkspacePath(workspaceRoot, portablePath);
-        if (!absolute) return;
+        if (!absolute) {
+          sendSettled(socket, message, OUTSIDE_WORKSPACE);
+          return;
+        }
         const companion = companionLayerOf(portablePath);
         const companionAbsolute = companion ? resolveWorkspacePath(workspaceRoot, companion) : null;
-        void queueFileOperation(companionAbsolute ? [absolute, companionAbsolute] : [absolute], async () => {
+        void queueFileOperation(companionAbsolute ? [absolute, companionAbsolute] : [absolute], () => answeringWhenSettled(socket, message, async () => {
           await removeWorkspaceFile(absolute);
           const companionExisted = companionAbsolute != null && (await isFile(companionAbsolute));
           if (companionAbsolute) await removeWorkspaceFile(companionAbsolute);
           await removeEmptyParentDirectories(path.dirname(absolute));
           // A canvas layer is never listed, so its removal is announced on its own.
           if (isCanvasLayerPath(portablePath)) broadcast({ type: 'deleted', path: portablePath }, { except: socket });
-          if (companion && companionExisted) broadcast({ type: 'deleted', path: companion });
+          if (companion && companionExisted) broadcast({ type: 'deleted', path: companion }, { except: socket });
           await broadcastFileList();
-        });
+        }));
+      } else if (message.type === 'files-request') {
+        void Promise.allSettled([...fileOperations.values()]).then(() => sendFileList(socket));
       } else if (message.type === 'rename') {
         const { from, to, id } = message;
         // Renames move .flow files only — the manifest is client-owned UI state and must not
@@ -291,7 +371,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         // enforced here rather than by that helper.
         const absolute = resolveWorkspacePath(workspaceRoot, from);
         const toAbsolute = resolveWorkspacePath(workspaceRoot, to);
-        if (!absolute || !toAbsolute || !isFlowPath(from) || !isFlowPath(to)) {
+        if (!absolute || !toAbsolute || !isFlowPath(from) || !isFlowPath(to) || flowPathProblem(to)) {
           sendRenameResult(socket, false, id);
           return;
         }
@@ -319,18 +399,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     portableTo: string,
     except: WebSocket,
   ): Promise<boolean> {
-    if (!(await isFile(absolute))) return false;
+    if (!(await isFile(absolute)) || (await reasonNotToTouch(workspaceRoot, portableFrom))) return false;
     // Never let a rename overwrite an existing file; a case-only rename is the same file on
     // a case-insensitive filesystem and is the one exception.
     if ((await pathExists(toAbsolute)) && !(await sameFilePath(absolute, toAbsolute))) return false;
     try {
+      await mkdir(path.dirname(toAbsolute), { recursive: true });
       await rename(absolute, toAbsolute);
     } catch (error) {
       console.error('Failed to rename', absolute, 'to', toAbsolute, error);
+      await removeEmptyParentDirectories(path.dirname(toAbsolute));
       return false;
     }
     carryWrittenHash(absolute, toAbsolute);
     await moveCanvasLayer(portableFrom, portableTo);
+    await removeEmptyParentDirectories(path.dirname(absolute));
     // Other clients retarget their open flow and cached documents from this message; it goes
     // out before the file list so the old path is never mistaken for a deletion.
     broadcast({ type: 'rename', from: portableFrom, to: portableTo }, { except });
@@ -425,8 +508,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     }
   }
 
-  async function handleFileChangedOnDisk(relativePath: string): Promise<void> {
+  // In turn with the writes to the same file. Read while one is landing, the file holds the text
+  // before it, or part of it, under a hash already moved on to the new text — and would go back to
+  // the client that is writing as another tool's edit, undoing what it just wrote.
+  function handleFileChangedOnDisk(relativePath: string): Promise<void> {
     const absolute = path.resolve(workspaceRoot, relativePath);
+    return queueFileOperation([absolute], () => broadcastUnlessOwnWrite(absolute));
+  }
+
+  async function broadcastUnlessOwnWrite(absolute: string): Promise<void> {
     let text: string;
     try {
       text = await readFile(absolute, 'utf8');
@@ -436,6 +526,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     const isOwnWrite = lastWrittenHashes.get(absolute) === contentHash(text);
     if (isOwnWrite) return;
     broadcast({ type: 'file', path: toPortablePath(workspaceRoot, absolute), text });
+  }
+
+  async function sendFileList(socket: WebSocket): Promise<void> {
+    if (socket.readyState !== socket.OPEN) return;
+    socket.send(JSON.stringify({ type: 'files', files: await listFlowFiles(workspaceRoot) }));
   }
 
   async function broadcastFileList(): Promise<void> {
@@ -448,6 +543,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     ignoreInitial: true,
     awaitWriteFinish: { stabilityThreshold: 80, pollInterval: 20 },
   });
+  // Windows refuses to watch a file or folder that is just being deleted. Without a listener that
+  // would end the server, over something that no longer needs watching.
+  watcher.on('error', (error) => console.error('Watching the workspace failed for one path', error));
   watcher.on('change', handleFileChangedOnDisk);
   watcher.on('add', async (relativePath) => {
     await handleFileChangedOnDisk(relativePath);

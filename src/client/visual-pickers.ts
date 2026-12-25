@@ -16,11 +16,16 @@ import type { Rect } from '../shared/flow-format.js';
 import { STROKE_LINE_WIDTHS, STROKE_WIDTHS, type StrokeWidth } from '../shared/canvas-drawings.js';
 import { arrowheadIsFilled, arrowheadOutline, arrowheadPathData } from './canvas/arrowheads.js';
 import { outlinePathData, shapeOutline } from './canvas/node-shapes.js';
-import { NODE_TEXT_SCALES } from './canvas/node-metrics.js';
-import { layerColorSlotToken } from './theme.js';
+import { NODE_TEXT_SCALES } from '../shared/node-text-metrics.js';
+import { CANVAS_COLOR_TOKENS, layerColorSlotToken, type CanvasColorField } from './theme.js';
 
 export interface ChoiceRow<Choice> {
   fill(current: Choice): void;
+}
+
+export interface ColorChoiceRow extends ChoiceRow<string | null> {
+  // The theme's colour the default swatch stands for, where that depends on what is being styled.
+  showDefaultAs(field: CanvasColorField): void;
 }
 
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
@@ -115,7 +120,7 @@ export function createColorSwatches(
   container: HTMLElement,
   pick: (color: string | null) => void,
   defaultLabel = 'Default colour',
-): ChoiceRow<string | null> {
+): ColorChoiceRow {
   const defaultSwatch = choiceButton(defaultLabel, () => pick(null));
   defaultSwatch.classList.add('swatch', 'swatch-default');
   const slotSwatches = LAYER_COLOR_SLOTS.map((slot) => {
@@ -130,6 +135,9 @@ export function createColorSwatches(
   customSwatch.hidden = true;
   container.replaceChildren(defaultSwatch, ...slotSwatches, customSwatch);
   return {
+    showDefaultAs(field) {
+      defaultSwatch.style.setProperty('--swatch-color', `var(${CANVAS_COLOR_TOKENS[field]})`);
+    },
     fill(current) {
       markChosen(defaultSwatch, current == null);
       for (const swatch of slotSwatches) markChosen(swatch, swatch.dataset.choice === current);

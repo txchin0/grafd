@@ -16,14 +16,15 @@ import type { DrawStyle, Tool } from './canvas/canvas-view.js';
 import type { Point } from './geometry.js';
 import type { DrawingStylePatch } from '../shared/canvas-drawings.js';
 import { createArrowheadPicker, createColorSwatches, createLineStylePicker, createStrokeWidthPicker } from './visual-pickers.js';
-import { styleFieldsOffered, styleShown } from './draw-style-panel.js';
+import { defaultColorShown, styleFieldsOffered, styleShown } from './draw-style-panel.js';
 import { createContextMenu, type MenuItem } from './context-menu.js';
-import type { Modal } from './modal.js';
+import { createModal, type Modal } from './modal.js';
+import { finishesMultilineText, isTextField } from './text-field-keys.js';
 import { createPreferencesDialog } from './preferences-dialog.js';
 import { applyCanvasFont } from './canvas-font.js';
 import { loadPreferences, savePreferences, type Preferences } from './preferences.js';
 import type { LinkContext } from './reference-link.js';
-import { applyTheme } from './theme.js';
+import { applyTheme, type CanvasColorField } from './theme.js';
 import type { TrailEntry } from './canvas/dive-navigation.js';
 import { createEditors, type Editors } from './editors.js';
 import type { Workspace } from './workspace.js';
@@ -35,9 +36,12 @@ import { safeFileStem } from './download.js';
 import { createScreenshotDialog } from './screenshot.js';
 import { createSidebarFiles } from './sidebar-files.js';
 import { createGraphPanel } from './graph-panel.js';
+import { createNoticeBar } from './notice-bar.js';
+import { showConnection } from './connection-status.js';
+import { createFlowAddress } from './flow-address.js';
 import { getBlockProp, setBlockProp } from './context/index.js';
 import { createEditorCore } from './editor-core.js';
-import { CLIPBOARD_EVENT_COMMANDS, commandForKey } from './editor-commands.js';
+import { CLIPBOARD_EVENT_COMMANDS, COMMANDS_LEFT_TO_CONTROLS, commandForKey } from './editor-commands.js';
 import { imageFileOf, preparePastedImage } from './pasted-image.js';
 
 let currentPreferences: Preferences = loadPreferences();
@@ -57,13 +61,15 @@ const elements = {
   emptyState: elementById<HTMLDivElement>('empty-state'),
   emptyStateHint: elementById<HTMLParagraphElement>('empty-state-hint'),
   connectionDot: elementById<HTMLSpanElement>('connection-dot'),
+  connectionBanner: elementById<HTMLDivElement>('connection-banner'),
+  noticeBar: elementById<HTMLDivElement>('notice-bar'),
   workspaceName: elementById<HTMLSpanElement>('workspace-name'),
   workspaceMenuButton: elementById<HTMLButtonElement>('workspace-menu-button'),
   sidebarToggle: elementById<HTMLButtonElement>('sidebar-toggle'),
   sidebarReveal: elementById<HTMLButtonElement>('sidebar-reveal'),
   helpToggle: elementById<HTMLButtonElement>('help-toggle'),
-  helpOverlay: elementById<HTMLDivElement>('help-overlay'),
   helpClose: elementById<HTMLButtonElement>('help-close'),
+  emptyGraphHint: elementById<HTMLDivElement>('empty-graph-hint'),
   toolSelectButton: elementById<HTMLButtonElement>('tool-select-button'),
   toolNodeButton: elementById<HTMLButtonElement>('tool-node-button'),
   toolContextButton: elementById<HTMLButtonElement>('tool-context-button'),
@@ -92,6 +98,16 @@ const elements = {
 };
 
 const contextMenu = createContextMenu();
+const noticeBar = createNoticeBar(elements.noticeBar);
+
+const flowAddress = createFlowAddress({
+  location,
+  history,
+  onMovedThroughHistory: (listener) => window.addEventListener('popstate', listener),
+  fileExists: (path) => core.workspaceFiles().includes(path),
+  openPath: () => core.openFlow()?.path ?? null,
+  openFlow: (path) => core.openFlowFromAddress(path),
+});
 
 // The shell callbacks below reach the editors, the graph panel and the sidebar, which are built
 // from the core and so exist only after it. The core calls them in response to edits and
@@ -101,22 +117,23 @@ const core = createEditorCore({
   shell: {
     editors: {
       openNodeEditor: (node, options) => editors.openNodeEditor(node, options),
-      openEdgeEditor: (edge) => editors.openEdgeEditor(edge),
+      openEdgeEditor: (edge, options) => editors.openEdgeEditor(edge, options),
       openRegionEditor: (region) => editors.openRegionEditor(region),
       openTitleEditor: (node) => editors.openTitleEditor(node),
       openDescriptionEditor: (node) => editors.openDescriptionEditor(node),
       openRegionNameEditor: (region, rename) => editors.openRegionNameEditor(region, rename),
       openTextEditor: (request) => editors.openTextEditor(request),
       closeAll: () => editors.closeAll(),
+      closeObjectEditors: () => editors.closeObjectEditors(),
       reposition: () => editors.reposition(),
       refreshFromDoc: () => editors.refreshFromDoc(),
     },
     openMenu: (items, at) => contextMenu.open(items, at),
-    closePopups: () => {
-      contextMenu.close();
-      const helpWasOpen = !elements.helpOverlay.classList.contains('hidden');
-      elements.helpOverlay.classList.add('hidden');
-      return helpWasOpen;
+    closePopups: () => contextMenu.close(),
+    putDownTool: () => {
+      if (currentTool === 'select') return false;
+      setTool('select');
+      return true;
     },
     openFlowChanged: (flow) => {
       renderBreadcrumb();
@@ -126,16 +143,19 @@ const core = createEditorCore({
     fileListChanged: () => renderFileList(),
     workspaceChanged: () => renderWorkspaceBar(),
     connectionChanged: (connected) => {
-      elements.connectionDot.classList.toggle('connected', connected);
+      const kind = core.workspace()?.kind ?? defaultWorkspaceKind;
+      showConnection({ dot: elements.connectionDot, banner: elements.connectionBanner }, kind, connected);
     },
+    showNotice: (notice) => noticeBar.show(notice),
     flowShown: (path) => {
       elements.emptyState.classList.add('hidden');
-      location.hash = path;
+      flowAddress.show(path);
     },
     workspaceEmpty: () => showEmptyWorkspace(),
     canvasRendered: () => {
       editors.reposition();
       refreshDrawStylePanel();
+      elements.emptyGraphHint.classList.toggle('hidden', !core.graphOnScreenIsEmpty());
       elements.zoomLevel.textContent = `${Math.round(view.view.scale * 100)}%`;
     },
     applyWorkspaceDisplay: () => applyWorkspaceDisplay(),
@@ -174,7 +194,9 @@ const sidebarFiles = createSidebarFiles({
   files: () => core.workspaceFiles(),
   activePath: () => core.openFlow()?.path ?? null,
   openFile: (path) => core.openFlowFromSidebar(path),
-  deleteFile: core.deleteFlowFile,
+  flowsLinkingTo: core.flowsLinkingTo,
+  deleteFile: (path) => void core.deleteFlowFile(path),
+  moveFile: (path, folder) => void core.moveFlowFile(path, folder),
   duplicateFile: (path) => void core.duplicateFlowFile(path),
   renameFile: core.renameFlowFile,
   createFile: core.createFlowFile,
@@ -207,6 +229,9 @@ const editors: Editors = createEditors({
   expandOptions: (node) => FlowDoc.graphBlockNames(core.ownerOf(node).doc),
   descriptionOf: core.descriptionOf,
   applyDescriptionEdit: core.applyDescriptionEdit,
+  previewDescription: core.previewDescription,
+  applyDescriptionEditInPlace: core.applyDescriptionEditInPlace,
+  describedFileOf: core.describedFileOf,
   referencesOf: core.referencesOf,
   applyReferencesEdit: core.applyReferencesEdit,
   linkContext,
@@ -252,6 +277,7 @@ function renderBreadcrumb(): void {
   const current = document.createElement('span');
   current.className = 'crumb current';
   current.textContent = flow ? (flow.scope ? `${flow.path} › ${flow.scope}` : flow.path) : '';
+  current.title = current.textContent;
   crumbs.push(current);
   elements.breadcrumb.replaceChildren(...crumbs);
 }
@@ -276,7 +302,7 @@ function screenshotFileStem(): string {
   return safeFileStem(scoped) || 'grafd';
 }
 
-const screenshot = createScreenshotDialog({ view, fileStem: screenshotFileStem });
+const screenshot = createScreenshotDialog({ view, fileStem: screenshotFileStem, inlineImage: core.inlineImageDrawn });
 
 function applyPreferences(preferences: Preferences): void {
   currentPreferences = preferences;
@@ -319,8 +345,10 @@ const preferencesDialog = createPreferencesDialog(applyPreferences, {
   },
 });
 
+const help = createModal('help-modal', 'help-panel');
+
 // Only one modal is ever up at a time; Escape closes whichever it is.
-const modals: Modal[] = [screenshot, preferencesDialog];
+const modals: Modal[] = [screenshot, preferencesDialog, help];
 
 function openModal(): Modal | null {
   return modals.find((modal) => modal.isOpen()) ?? null;
@@ -328,22 +356,29 @@ function openModal(): Modal | null {
 
 let currentTool: Tool = 'select';
 
+const toolButtons: Record<Tool, HTMLButtonElement> = {
+  select: elements.toolSelectButton,
+  node: elements.toolNodeButton,
+  context: elements.toolContextButton,
+  draw: elements.toolDrawButton,
+  text: elements.toolTextButton,
+  arrow: elements.toolArrowButton,
+};
+
 function setTool(tool: Tool): void {
   currentTool = tool;
   view.setTool(tool);
-  elements.toolSelectButton.classList.toggle('active', tool === 'select');
-  elements.toolNodeButton.classList.toggle('active', tool === 'node');
-  elements.toolContextButton.classList.toggle('active', tool === 'context');
-  elements.toolDrawButton.classList.toggle('active', tool === 'draw');
-  elements.toolTextButton.classList.toggle('active', tool === 'text');
-  elements.toolArrowButton.classList.toggle('active', tool === 'arrow');
+  for (const [name, button] of Object.entries(toolButtons)) {
+    button.classList.toggle('active', name === tool);
+    button.setAttribute('aria-pressed', String(name === tool));
+  }
   refreshDrawStylePanel();
 }
 
 // The pen's style rows show whatever there is something to choose for (draw-style-panel.ts): the
 // fields of what the tool in hand draws, and those of the drawings a pick would restyle. A pick
-// sets the pen, and restyles those drawings with it. An arrow's line and heads hang in a strip of
-// their own, and a selection of images alone, which have nothing to choose, shows no rows at all.
+// sets the pen, and restyles those drawings with it. A selection of images alone, which have
+// nothing to choose, shows no rows at all.
 function refreshDrawStylePanel(): void {
   const selected = core.selectedCanvasDrawings();
   const offered = styleFieldsOffered(currentTool, selected);
@@ -351,7 +386,7 @@ function refreshDrawStylePanel(): void {
   showOnlyWhen(elements.drawColor, offered.has('color'));
   showOnlyWhen(elements.drawWidth, offered.has('width'));
   showOnlyWhen(elements.drawArrowStyle, offered.has('line'));
-  fillDrawStyleRows(styleShown(view.drawStyle, currentTool, selected));
+  fillDrawStyleRows(styleShown(view.drawStyle, currentTool, selected), defaultColorShown(currentTool, selected));
 }
 
 function showOnlyWhen(element: HTMLElement, shown: boolean): void {
@@ -367,10 +402,11 @@ const drawEndHeadPicker = createArrowheadPicker(elements.drawEndHead, 'end', (en
 // The rows are refilled on every render, so they are left alone while they already say this.
 let drawStyleRowsShow = '';
 
-function fillDrawStyleRows(style: DrawStyle): void {
-  const shown = JSON.stringify(style);
+function fillDrawStyleRows(style: DrawStyle, defaultColor: CanvasColorField): void {
+  const shown = JSON.stringify([style, defaultColor]);
   if (shown === drawStyleRowsShow) return;
   drawStyleRowsShow = shown;
+  drawColorPicker.showDefaultAs(defaultColor);
   drawColorPicker.fill(style.color);
   drawWidthPicker.fill(style.width);
   drawLinePicker.fill(style.line);
@@ -409,12 +445,9 @@ function penFrom(preferences: Preferences): DrawStyle {
 }
 
 function wireViewControls(): void {
-  elements.toolSelectButton.addEventListener('click', () => setTool('select'));
-  elements.toolNodeButton.addEventListener('click', () => setTool('node'));
-  elements.toolContextButton.addEventListener('click', () => setTool('context'));
-  elements.toolDrawButton.addEventListener('click', () => setTool('draw'));
-  elements.toolTextButton.addEventListener('click', () => setTool('text'));
-  elements.toolArrowButton.addEventListener('click', () => setTool('arrow'));
+  for (const [tool, button] of Object.entries(toolButtons)) {
+    button.addEventListener('click', () => setTool(tool as Tool));
+  }
   elements.zoomIn.addEventListener('click', () => view.stepZoom(1));
   elements.zoomOut.addEventListener('click', () => view.stepZoom(-1));
   elements.zoomLevel.addEventListener('click', () => view.setZoom(1));
@@ -442,27 +475,14 @@ function wireSidebarToggle(): void {
 }
 
 function wireHelp(): void {
-  const toggleHelp = () => elements.helpOverlay.classList.toggle('hidden');
-  const closeHelp = () => elements.helpOverlay.classList.add('hidden');
-  elements.helpToggle.addEventListener('click', toggleHelp);
-  elements.helpClose.addEventListener('click', closeHelp);
-  document.addEventListener('pointerdown', (event) => {
-    if (isOutsideHelp(event.target)) closeHelp();
-  }, true);
+  elements.helpToggle.addEventListener('click', help.open);
+  elements.helpClose.addEventListener('click', help.close);
 }
 
-// The toggle is excluded so its own click, which follows this pointerdown, can still close it.
-function isOutsideHelp(target: EventTarget | null): boolean {
-  if (!(target instanceof Node)) return false;
-  return !elements.helpOverlay.contains(target) && !elements.helpToggle.contains(target);
-}
+const CONTROLS = 'input, select, textarea, button, summary, a[href], [contenteditable="true"]';
 
-// A checkbox or slider with focus types nothing, so keys pressed there are still the app's.
-const TEXT_ENTRY_INPUT_TYPES: ReadonlySet<string> = new Set(['text', 'search', 'url', 'tel', 'email', 'password', 'number']);
-
-function isTypingTarget(element: EventTarget | null): element is HTMLInputElement | HTMLTextAreaElement {
-  if (element instanceof HTMLTextAreaElement) return true;
-  return element instanceof HTMLInputElement && TEXT_ENTRY_INPUT_TYPES.has(element.type);
+function isOnControl(element: EventTarget | null): boolean {
+  return element instanceof Element && element.closest(CONTROLS) != null;
 }
 
 // The browser's own select-all highlights every word of the page chrome, which Ctrl+A never means
@@ -470,7 +490,7 @@ function isTypingTarget(element: EventTarget | null): element is HTMLInputElemen
 // before it bubbles to the app.
 function preventPageSelectAll(): void {
   window.addEventListener('keydown', (event) => {
-    if (commandForKey(event) === 'select-all' && !isTypingTarget(event.target)) event.preventDefault();
+    if (commandForKey(event) === 'select-all' && !isTextField(event.target)) event.preventDefault();
   }, true);
 }
 
@@ -500,7 +520,7 @@ function copyToSystemClipboard(event: ClipboardEvent, command: 'copy' | 'cut'): 
 
 // A text field keeps the browser's own clipboard, and a modal keeps the canvas out of reach.
 function clipboardEventIsTheCanvas(event: ClipboardEvent): boolean {
-  return !isTypingTarget(event.target) && !openModal();
+  return !isTextField(event.target) && !openModal();
 }
 
 async function pasteImageFile(file: File, world: Point): Promise<void> {
@@ -516,20 +536,20 @@ function wireKeyboard(): void {
   window.addEventListener('keydown', (event) => {
     const modal = openModal();
 
-    if (isTypingTarget(event.target)) {
-      if (event.key === 'Escape') {
-        if (modal) modal.close();
-        else event.target.blur();
-      }
+    if (isTextField(event.target)) {
+      if (event.key === 'Escape' && modal) modal.close();
+      else if (event.key === 'Escape' || finishesMultilineText(event)) event.target.blur();
       return;
     }
 
     if (modal) {
-      if (event.key === 'Escape') modal.close();
+      const togglesHelpOff = modal === help && event.key === '?';
+      if (event.key === 'Escape' || togglesHelpOff) modal.close();
       return;
     }
 
     const command = commandForKey(event);
+    if (command && COMMANDS_LEFT_TO_CONTROLS.has(command) && isOnControl(event.target)) return;
     if (command) {
       if (!CLIPBOARD_EVENT_COMMANDS.has(command) && core.runCommand(command)) event.preventDefault();
       return;
@@ -552,7 +572,7 @@ function wireKeyboard(): void {
     } else if (!ctrl && (event.key.toLowerCase() === 'a' || event.key === '6')) {
       setTool('arrow');
     } else if (event.key === '?') {
-      elements.helpOverlay.classList.toggle('hidden');
+      help.open();
     }
   });
 }
@@ -564,9 +584,10 @@ function createDefaultWorkspace(): Workspace {
 }
 
 function showEmptyWorkspace(): void {
-  location.hash = '';
+  flowAddress.show(null);
   elements.graphPanel.classList.add('collapsed');
   elements.graphToggle.textContent = '☰ graph';
+  elements.graphToggle.setAttribute('aria-expanded', 'false');
   elements.emptyState.classList.remove('hidden');
   elements.emptyStateHint.textContent =
     core.workspace()?.kind === 'browser'
@@ -646,6 +667,17 @@ function wireWorkspaceControls(): void {
   });
 }
 
+// Closing the page is the one way left to lose an edit that has not reached its file. What is still
+// waiting out its debounce is sent on its way whatever the answer.
+function wireLeavingPage(): void {
+  window.addEventListener('beforeunload', (event) => {
+    if (!core.hasUnsavedChanges()) return;
+    core.session.flush();
+    event.preventDefault();
+    event.returnValue = '';
+  });
+}
+
 async function boot(): Promise<void> {
   wireViewControls();
   wireSidebarToggle();
@@ -653,12 +685,13 @@ async function boot(): Promise<void> {
   wireKeyboard();
   wireClipboard();
   wireWorkspaceControls();
+  wireLeavingPage();
   applyPreferences(loadPreferences());
   setTool('select');
 
   defaultWorkspaceKind = (await serverIsAvailable()) ? 'server' : 'browser';
   // A reload lands back on the flow it was showing, which the location hash recorded.
-  await core.switchWorkspace(createDefaultWorkspace(), { preferredPath: decodeURIComponent(location.hash.slice(1)) });
+  await core.switchWorkspace(createDefaultWorkspace(), { preferredPath: flowAddress.path() });
 }
 
 boot();

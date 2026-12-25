@@ -11,6 +11,7 @@ import rough from 'roughjs';
 import type { Options as RoughOptions } from 'roughjs/bin/core';
 import type { ContextBlock, EdgeDataField, FlowNode, Rect } from '../../shared/flow-format.js';
 import {
+  displayGhostRectOf,
   displayRectOf,
   regionRectOf,
   type FlowModel,
@@ -25,7 +26,8 @@ import type { HiddenCanvasTitles } from './canvas-view.js';
 import { shownEdgeLabel, type Arrowhead, type EdgeStyle, type LineStyle } from '../../shared/canvas-edge-style.js';
 import { EDGE_LABEL_FONT_PX, EDGE_LABEL_HEIGHT, EDGE_LABEL_PADDING_X } from '../../shared/node-text-metrics.js';
 import { regionFillColorOf, type RegionFillPattern, type RegionStyle } from '../../shared/canvas-region-style.js';
-import { edgeStyleIn, nodeTextSizeIn, regionStyleIn } from '../model-visuals.js';
+import { edgeStyleIn, regionStyleIn } from '../model-visuals.js';
+import { DEFAULT_EDGE_COLORS } from './default-colors.js';
 import { arrowheadIsFilled, arrowheadOutline, type ArrowheadOutline } from './arrowheads.js';
 import { edgeEnd, edgePathApproach, edgePathDeparture, edgeStart, type EdgeGeometry } from './edge-path.js';
 import {
@@ -40,14 +42,16 @@ import { IMAGE_KIND } from '../../shared/canvas-image.js';
 import { ARROW_KIND, type ArrowDrawing } from '../../shared/canvas-arrow.js';
 import { TEXT_KIND } from '../../shared/canvas-text.js';
 import type { DrawingTransform } from '../../shared/drawing-geometry.js';
+import { shownDrawingsOf } from './drawing-displacement.js';
 import { storedDrawingKey } from './drawing-selection.js';
 import type { ExpansionLayer, FrameExpansion } from './expansion.js';
 import { arrowInkColor, drawingInkColor, inkStroke } from './stroke-painter.js';
 import { inkText } from './text-painter.js';
 import { inkImage } from './image-painter.js';
 import { canvasLineMeasurer, drawingAsCarried } from './text-drawing-layout.js';
-import { BADGE_DIAMETER, BADGE_SYMBOLS, nodeBadges } from './node-badges.js';
-import { outlinePathData, shapeOutline, shapeTextBox, type ShapeOutline } from './node-shapes.js';
+import { BADGE_DIAMETER, BADGE_SYMBOLS, nodeBadges, subgraphMarkSquares } from './node-badges.js';
+import { layOutNodeFace, type NodeFace, type NodeMark, type NodeMarkKind } from './node-face.js';
+import { outlinePathData, shapeOutline, type ShapeOutline } from './node-shapes.js';
 import {
   FRAME_TITLE_LEFT,
   FRAME_TITLE_MIDDLE_Y,
@@ -56,8 +60,7 @@ import {
   descriptionFont,
   frameTitleFont,
   handFontAt,
-  layOutNodeText,
-  nodeTypography,
+  HIDDEN_TEXT_MARK,
   regionLabelBand,
   titleFont,
 } from './node-metrics.js';
@@ -108,9 +111,14 @@ interface RegionPaint {
   fill: RegionFill | null;
 }
 
-function regionPaintOf(style: RegionStyle): RegionPaint {
-  const stroke = style.color != null ? resolveLayerColor(style.color) : canvasPalette.regionStroke;
-  return { stroke, fill: regionFillOf(style) };
+function regionPaintOf(model: FlowModel, block: ContextBlock): RegionPaint {
+  return { stroke: regionInkOf(model, block), fill: regionFillOf(regionStyleIn(model, block)) };
+}
+
+// The colour of everything that names a region: its outline, its label, and the mark on each member.
+export function regionInkOf(model: FlowModel, block: ContextBlock): string {
+  const { color } = regionStyleIn(model, block);
+  return color != null ? resolveLayerColor(color) : canvasPalette.regionStroke;
 }
 
 function regionFillOf(style: RegionStyle): RegionFill | null {
@@ -162,6 +170,17 @@ const EDGE_DATA_GAP = 2;
 // than the frame shows.
 const MIN_SUBGRAPH_ALPHA = 0.02;
 
+const SUBGRAPH_MARK_LINE_WIDTH = 1.2;
+
+function markColorOf(kind: NodeMarkKind): string {
+  switch (kind) {
+    case 'entry': return canvasPalette.entryStroke;
+    case 'error-handler': return canvasPalette.error;
+    case 'updates': return canvasPalette.updates;
+    case 'regions': return canvasPalette.regionStroke;
+  }
+}
+
 export interface ScenePainterOptions {
   ctx: CanvasRenderingContext2D;
   rough: RoughCanvas;
@@ -171,6 +190,9 @@ export interface ScenePainterOptions {
   hiddenTitles: HiddenCanvasTitles;
   edgeGeometry: EdgeGeometryMap;
   expansions: ExpansionLayer;
+  // Whether the buttons that open and unfold a subgraph are drawn. A picture has nobody to press
+  // them, or a placeholder, so a node holding a subgraph carries a quiet mark there instead.
+  drawsButtons?: boolean;
   // Where each region draws, when the caller has settled that itself. A node drag freezes every
   // region's frame at its start so dragging a member does not stretch the frame under the cursor
   // (R18); a resize in progress paints the drawn rectangle being dragged, not the union with
@@ -205,6 +227,7 @@ export class ScenePainter {
   private readonly hiddenTitles: HiddenCanvasTitles;
   private readonly edgeGeometry: EdgeGeometryMap;
   private readonly expansions: ExpansionLayer;
+  private readonly drawsButtons: boolean;
   private readonly regionRects: ReadonlyMap<ContextBlock, Rect> | null;
   private readonly drawingTransforms: ReadonlyMap<string, DrawingTransform> | null;
   private readonly drawingReplacements: ReadonlyMap<string, CanvasDrawing> | null;
@@ -219,6 +242,7 @@ export class ScenePainter {
     this.hiddenTitles = options.hiddenTitles;
     this.edgeGeometry = options.edgeGeometry;
     this.expansions = options.expansions;
+    this.drawsButtons = options.drawsButtons ?? true;
     this.regionRects = options.regionRects ?? null;
     this.drawingTransforms = options.drawingTransforms ?? null;
     this.drawingReplacements = options.drawingReplacements ?? null;
@@ -243,14 +267,14 @@ export class ScenePainter {
     for (const node of model.nodes) this.drawNode(model, node);
     for (const edge of redirected) this.drawEdge(model, edge);
     for (const edge of model.edges) this.drawEdgeLabel(edge);
-    for (const ghost of model.ghosts) this.drawGhost(ghost, { clickable: !model.embedded });
+    for (const ghost of model.ghosts) this.drawGhost(model, ghost, { clickable: this.drawsButtons && !model.embedded });
     // Last, over the solid node fills: a circle or underline drawn around a node must stay as
     // visible once committed as it was under the pen.
     this.drawDrawings(model);
   }
 
   private drawDrawings(model: FlowModel): void {
-    for (const stored of model.visuals?.drawings() ?? []) {
+    for (const stored of shownDrawingsOf(model)) {
       const key = storedDrawingKey(model, stored.id);
       const transform = this.drawingTransforms?.get(key);
       const replaced = this.drawingReplacements?.get(key);
@@ -311,7 +335,7 @@ export class ScenePainter {
       // A block with neither an area nor members has no geometry, and the editor invents none (R23).
       if (!rect) continue;
       const seed = seedFrom(context.block.name);
-      const paint = regionPaintOf(regionStyleIn(model, context.block));
+      const paint = regionPaintOf(model, context.block);
       const shared = { seed, roughness: this.roughnessFor(REGION_ROUGHNESS), bowing: 0.6 };
       if (paint.fill) this.drawRegionFill(rect, paint.fill, shared);
       this.rough.rectangle(rect.x, rect.y, rect.w, rect.h, {
@@ -407,7 +431,7 @@ export class ScenePainter {
   // The canvas layer's colour outranks the edge kind's default.
   private edgeColor(edge: ModelEdge, style: EdgeStyle): string {
     if (style.color) return resolveLayerColor(style.color);
-    return edge.kind === 'error' ? canvasPalette.error : canvasPalette.edge;
+    return canvasPalette[DEFAULT_EDGE_COLORS[edge.kind]];
   }
 
   private drawEdge(model: FlowModel, edge: ModelEdge): void {
@@ -562,10 +586,11 @@ export class ScenePainter {
       fillStyle: 'solid',
     });
 
-    const textBox = shapeTextBox(shape, rect);
-    this.drawNodeText(model, node, textBox);
-    this.drawTraitBadges(traits, textBox);
-    this.drawExpandBadges(model, node);
+    const face = layOutNodeFace(this.ctx, model, node, this.expansions);
+    this.drawNodeText(node, face);
+    for (const mark of face.marks) this.drawMark(model, mark);
+    if (this.drawsButtons) this.drawExpandBadges(model, node);
+    else this.drawSubgraphMark(model, node);
   }
 
   // rough.js's own primitives where it has one; the rounded rectangle and the cylinder go
@@ -616,7 +641,7 @@ export class ScenePainter {
       else this.drawScene(subModel);
       ctx.restore();
     }
-    this.drawExpandBadges(model, node);
+    if (this.drawsButtons) this.drawExpandBadges(model, node);
   }
 
   private drawEmptySubgraphHint(): void {
@@ -628,10 +653,9 @@ export class ScenePainter {
     ctx.fillText('empty subgraph', 160, 90);
   }
 
-  private drawNodeText(model: FlowModel, node: FlowNode, rect: Rect): void {
+  private drawNodeText(node: FlowNode, { textBox: rect, text: layout }: NodeFace): void {
     const { ctx } = this;
-    const typography = nodeTypography(nodeTextSizeIn(model, node));
-    const layout = layOutNodeText(ctx, node, rect, this.expansions.descriptionFor(node, model.sourcePath), typography);
+    const { typography } = layout;
     const centerX = rect.x + rect.w / 2;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -651,74 +675,57 @@ export class ScenePainter {
       layout.descriptionLines.forEach((line, index) => {
         ctx.fillText(line, centerX, firstLineMiddleY + index * typography.descriptionLineHeight, layout.maxWidth);
       });
+      if (layout.hiddenDescriptionMiddleY !== null) ctx.fillText(HIDDEN_TEXT_MARK, centerX, layout.hiddenDescriptionMiddleY);
     }
   }
 
-  private drawTraitBadges(traits: NodeTraits | undefined, rect: Rect): void {
+  private drawMark(model: FlowModel, mark: NodeMark): void {
     const { ctx } = this;
-    const { x, y, w, h } = rect;
+    ctx.font = handFontAt(mark.fontPx);
+    ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-
-    if (traits?.entry) {
-      ctx.font = handFontAt(11);
-      ctx.fillStyle = canvasPalette.entryStroke;
-      ctx.textAlign = 'left';
-      ctx.fillText('▶', x + 8, y + 14);
+    for (const run of mark.runs) {
+      ctx.fillStyle = run.region ? regionInkOf(model, run.region) : markColorOf(mark.kind);
+      ctx.fillText(run.text, run.x, mark.rect.y + mark.rect.h / 2);
     }
-    if (traits?.hasErrorHandler) {
-      ctx.font = handFontAt(12);
-      ctx.fillStyle = canvasPalette.error;
-      ctx.textAlign = 'right';
-      ctx.fillText('⚠', x + w - 8, y + h - 12);
-    }
-    if (traits?.updates.length) {
-      ctx.font = handFontAt(10.5);
-      ctx.fillStyle = canvasPalette.updates;
-      ctx.textAlign = 'left';
-      ctx.fillText(`↺ ${traits.updates.join(', ')}`, x + 8, y + h - 12, w - 30);
-    }
-    this.drawContextMark(traits, rect);
   }
 
-  // Membership is carried by the node itself, because containment cannot say it: a non-member may
-  // overlap a region and a member of two regions can only sit inside one of them (R21, R24). The
-  // suffix marks a member whose expansion inherits what it reads, which is otherwise invisible (R39).
-  private drawContextMark(traits: NodeTraits | undefined, rect: Rect): void {
-    if (!traits?.contexts.length) return;
+  private drawSubgraphMark(model: FlowModel, node: FlowNode): void {
     const { ctx } = this;
-    const passesDown = traits.expand != null;
-    ctx.font = handFontAt(10.5);
-    ctx.fillStyle = canvasPalette.regionStroke;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(
-      `${traits.contexts.join(', ')} ◇${passesDown ? '↓' : ''}`,
-      rect.x + rect.w - 8,
-      rect.y + 14,
-      rect.w - 30,
-    );
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = canvasPalette.expandStroke;
+    ctx.fillStyle = canvasPalette.nodeFill;
+    ctx.lineWidth = SUBGRAPH_MARK_LINE_WIDTH;
+    for (const { x, y, w, h } of subgraphMarkSquares(model, node, this.expansions.linkIsBroken(node, model))) {
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+    }
+    ctx.restore();
   }
 
   private drawExpandBadges(model: FlowModel, node: FlowNode): void {
     const { ctx } = this;
-    for (const badge of nodeBadges(model, node, this.expansions.isOpen(node.id))) {
+    const isBroken = this.expansions.linkIsBroken(node, model);
+    for (const badge of nodeBadges(model, node, this.expansions.isOpen(node.id), isBroken)) {
+      const color = badge.kind === 'broken' ? canvasPalette.error : canvasPalette.expandStroke;
       this.rough.circle(badge.x, badge.y, BADGE_DIAMETER, {
         seed: seedFrom(`${node.id}-${badge.kind}`),
-        stroke: canvasPalette.expandStroke,
+        stroke: color,
         strokeWidth: 1.3,
         roughness: this.roughnessFor(BADGE_ROUGHNESS),
       });
       ctx.font = handFontAt(12);
-      ctx.fillStyle = canvasPalette.expandStroke;
+      ctx.fillStyle = color;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(BADGE_SYMBOLS[badge.kind], badge.x, badge.y + 1);
     }
   }
 
-  private drawGhost(ghost: GhostNode, { clickable = true }: { clickable?: boolean } = {}): void {
+  private drawGhost(model: FlowModel, ghost: GhostNode, { clickable = true }: { clickable?: boolean } = {}): void {
     const { ctx } = this;
-    const { x, y, w, h } = ghost.pos;
+    const { x, y, w, h } = displayGhostRectOf(model, ghost);
     ctx.save();
     ctx.strokeStyle = canvasPalette.ghost;
     ctx.setLineDash([6, 6]);

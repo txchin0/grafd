@@ -10,9 +10,6 @@ import {
   ExpansionLayer,
   inverseTransformPoint,
   inverseTransformRect,
-  pairMobility,
-  ripplePush,
-  separationVector,
   subModelBounds,
   TOGGLE_DURATION_MS,
   transformRect,
@@ -62,49 +59,6 @@ describe('transformRect', () => {
       w: 50,
       h: 25,
     });
-  });
-});
-
-describe('separationVector', () => {
-  it('returns null when rects are clear of each other', () => {
-    expect(separationVector({ x: 0, y: 0, w: 100, h: 100 }, { x: 300, y: 0, w: 100, h: 100 }, 0)).toBeNull();
-  });
-
-  it('pushes along the axis of least penetration', () => {
-    const push = separationVector({ x: 0, y: 0, w: 100, h: 100 }, { x: 50, y: 0, w: 100, h: 100 }, 0)!;
-    expect(push).toEqual({ dx: 50, dy: 0 });
-  });
-
-  it('honors the margin', () => {
-    const push = separationVector({ x: 0, y: 0, w: 100, h: 100 }, { x: 120, y: 0, w: 100, h: 100 }, 40);
-    expect(push).toEqual({ dx: 20, dy: 0 });
-  });
-});
-
-describe('pairMobility', () => {
-  it('frames are immovable against plain nodes and split evenly otherwise', () => {
-    expect(pairMobility(false, false)).toEqual([0.5, 0.5]);
-    expect(pairMobility(true, true)).toEqual([0.5, 0.5]);
-    expect(pairMobility(true, false)).toEqual([0, 1]);
-    expect(pairMobility(false, true)).toEqual([1, 0]);
-  });
-});
-
-describe('ripplePush', () => {
-  it('does not push while the frame is at its resting size', () => {
-    const rect = { x: 0, y: 0, w: 100, h: 100 };
-    expect(ripplePush(rect, rect, { x: 300, y: 0, w: 100, h: 100 })).toEqual({ dx: 0, dy: 0 });
-  });
-
-  it('pushes a neighbor away from a grown frame, decaying with distance', () => {
-    const hostBase = { x: 0, y: 0, w: 100, h: 100 };
-    const frame = { x: -50, y: -50, w: 200, h: 200 };
-    const near = ripplePush(hostBase, frame, { x: 200, y: 0, w: 100, h: 100 });
-    const far = ripplePush(hostBase, frame, { x: 600, y: 0, w: 100, h: 100 });
-    expect(near.dx).toBeGreaterThan(0);
-    expect(near.dy).toBeCloseTo(0);
-    expect(far.dx).toBeGreaterThan(0);
-    expect(far.dx).toBeLessThan(near.dx);
   });
 });
 

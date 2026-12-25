@@ -318,6 +318,59 @@ describe('the bends Arrange lays', () => {
   });
 });
 
+describe('the pins Arrange releases', () => {
+  afterEach(() => disposeHeadlessEditor());
+
+  const PINNED = { startAngle: 0, endAngle: 180, color: 'red' };
+  const PINNED_LAYER = JSON.stringify({
+    format: 'grafd-canvas/1',
+    edges: { 'a-1 -> #b-1': PINNED, 'b-1 -> #c-1': PINNED, 'c-1 -> #d-1': PINNED },
+  });
+  const LAYER_PATH = canvasLayerPathOf(FLOW_PATH);
+
+  function pinsIn(layerText: string | null): string[] {
+    return Object.entries(parseCanvasLayer(layerText).edges).flatMap(([key, look]) => ('startAngle' in look || 'endAngle' in look ? [key] : []));
+  }
+
+  it('are those of every edge whose nodes it moves, in the same undo step, the rest of the look kept', async () => {
+    const editor = await createHeadlessEditor({ [FLOW_PATH]: SKIPPING_FLOW, [LAYER_PATH]: PINNED_LAYER }, { open: FLOW_PATH });
+    editor.core.runCommand('arrange');
+    await editor.settle();
+    const layerText = editor.workspace.file(LAYER_PATH);
+    expect(pinsIn(layerText)).toEqual([]);
+    expect(parseCanvasLayer(layerText).edges['b-1 -> #c-1']).toEqual({ color: 'red' });
+    expect(editor.core.session.undoDepth).toBe(1);
+
+    editor.core.undo();
+    await editor.settle();
+    expect(pinsIn(editor.workspace.file(LAYER_PATH))).toHaveLength(3);
+  });
+
+  it('are not those between nodes left where they were', async () => {
+    const editor = await createHeadlessEditor({ [FLOW_PATH]: SKIPPING_FLOW, [LAYER_PATH]: PINNED_LAYER }, { open: FLOW_PATH });
+    const nodeC = editor.core.view.model.nodes.find((node) => node.name === 'C')!;
+    editor.core.view.setSelection([nodeC], [], []);
+    editor.core.runCommand('arrange');
+    await editor.settle();
+    expect(posOf(editor.workspace.file(FLOW_PATH)!, 'C')).not.toEqual({ x: 600, y: 600, w: 200, h: 88 });
+    expect(pinsIn(editor.workspace.file(LAYER_PATH))).toEqual(['a-1 -> #b-1']);
+  });
+
+  it('are released by grafd layout --all too', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'grafd-layout-pins-'));
+    await writeFile(path.join(root, FLOW_PATH), SKIPPING_FLOW);
+    await writeFile(path.join(root, LAYER_PATH), PINNED_LAYER);
+    await runFlowLayout([root, '--all']);
+    expect(pinsIn(await readFile(path.join(root, LAYER_PATH), 'utf8'))).toEqual([]);
+  });
+
+  it('do not count against what arranging would score', () => {
+    const pinned = scoreDocumentText(SKIPPING_FLOW, parseCanvasLayer(PINNED_LAYER));
+    const unpinned = scoreDocumentText(SKIPPING_FLOW, null);
+    expect(pinned[0].arranged).toBe(unpinned[0].arranged);
+  });
+});
+
 describe('the Arrange command', () => {
   afterEach(() => disposeHeadlessEditor());
 

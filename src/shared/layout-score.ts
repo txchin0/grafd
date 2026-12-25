@@ -9,7 +9,7 @@
 import { shownEdgeLabel, type EdgeBend, type EdgeKind } from './canvas-edge-style.js';
 import { sketchEdge, type EdgeSketch } from './edge-sketch.js';
 import { shapeContainsPoint } from './shape-text-box.js';
-import type { NodeShape } from './canvas-layer.js';
+import type { NodeShape, NodeTextSize } from './canvas-layer.js';
 import type { Rect } from './flow-format.js';
 import { estimateEdgeLabelWidth, estimateNodeSize, textCutOff } from './node-size-estimate.js';
 import { EDGE_LABEL_HEIGHT } from './node-text-metrics.js';
@@ -20,6 +20,7 @@ export interface ScoredNode {
   rect: Rect;
   description: string | null;
   shape: NodeShape;
+  textSize?: NodeTextSize;
 }
 
 export interface ScoredEdge {
@@ -273,8 +274,8 @@ function labelCollisions(graph: ScoredGraph, sketches: (EdgeSketch | null)[]): F
 
 function cutOffText({ nodes }: ScoredGraph): Finding[] {
   return nodes.flatMap((node) => {
-    if (!textCutOff(node.name, node.description, node.rect, node.shape)) return [];
-    const needed = estimateNodeSize(node.name, node.description, node.shape);
+    if (!textCutOff(node.name, node.description, node.rect, node.shape, node.textSize)) return [];
+    const needed = estimateNodeSize(node.name, node.description, node.shape, node.textSize);
     const resize = { node: node.name, w: Math.max(node.rect.w, needed.w), h: Math.max(node.rect.h, needed.h) };
     return [{
       kind: 'text-cut-off' as const,

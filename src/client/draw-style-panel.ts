@@ -15,6 +15,8 @@ import {
 import { ARROW_KIND } from '../shared/canvas-arrow.js';
 import { TEXT_KIND } from '../shared/canvas-text.js';
 import type { Tool } from './canvas/canvas-view.js';
+import { DEFAULT_DRAWING_COLORS } from './canvas/default-colors.js';
+import type { CanvasColorField } from './theme.js';
 
 // The kind of drawing each tool makes, whose look the rows then choose; null for a tool that
 // makes no drawing. A tool added to the canvas does not compile until it says which.
@@ -43,6 +45,13 @@ export function styleFieldsOffered(tool: Tool, selected: readonly CanvasDrawing[
   const drawnWithTool = DRAWN_WITH[tool];
   const kinds = [...(drawnWithTool ? [drawnWithTool] : []), ...drawingsAPickRestyles(tool, selected).map((drawing) => drawing.kind)];
   return new Set(kinds.flatMap(drawingStyleFieldsOf));
+}
+
+// The theme's colour the default swatch stands for: that of the first drawing a pick would restyle,
+// as the rows show how that one is drawn, and otherwise that of what the tool in hand draws.
+export function defaultColorShown(tool: Tool, selected: readonly CanvasDrawing[]): CanvasColorField {
+  const restyled = drawingsAPickRestyles(tool, selected).find((drawing) => drawingStyleFieldsOf(drawing.kind).includes('color'));
+  return DEFAULT_DRAWING_COLORS[restyled?.kind ?? DRAWN_WITH[tool] ?? STROKE_KIND];
 }
 
 // What each row shows as chosen: how the first drawing a pick would restyle is drawn, for each

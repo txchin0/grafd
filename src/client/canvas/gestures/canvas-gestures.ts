@@ -24,7 +24,14 @@ export type CreatingTool = 'node' | 'context' | 'text';
 export class CreateGesture implements CanvasGesture {
   private rect: Rect | null = null;
 
-  constructor(private readonly host: GestureHost, private readonly tool: CreatingTool, private readonly startWorld: Point) {}
+  // `finishesNaming`: the press closed a name being typed on the canvas. Clicking away is how that is
+  // finished, so such a click makes nothing of its own; a drag still means what it draws.
+  constructor(
+    private readonly host: GestureHost,
+    private readonly tool: CreatingTool,
+    private readonly startWorld: Point,
+    private readonly finishesNaming: boolean,
+  ) {}
 
   extend(world: Point): void {
     if (this.tool === 'text') return;
@@ -43,7 +50,10 @@ export class CreateGesture implements CanvasGesture {
       host.actions.placeText(target.point, target.frameHost);
       return;
     }
-    if (!this.rect || !this.isBigEnoughToCreate(this.rect)) return;
+    if (!this.rect || !this.isBigEnoughToCreate(this.rect)) {
+      if (this.tool === 'node' && !this.finishesNaming) this.quickCreateNodeAtPress();
+      return;
+    }
     const startFrame = host.expansionLayer.frameAt(this.startWorld);
     const endFrame = host.expansionLayer.frameAt(world);
     if ((startFrame?.host ?? null) !== (endFrame?.host ?? null)) return;
@@ -57,6 +67,13 @@ export class CreateGesture implements CanvasGesture {
     const model = startFrame?.model ?? host.model;
     const enclosed = model.nodes.filter((node) => rectContainsRect(rect, displayRectOf(model, node)));
     host.actions.createRegion(rect, startFrame?.host ?? null, enclosed.map((node) => node.name));
+  }
+
+  // A click, or a drag too small to have drawn a node, asks for one all the same: of the usual
+  // size, around where the press was — what a double-click makes.
+  private quickCreateNodeAtPress(): void {
+    const target = this.host.creationTargetAt(this.startWorld);
+    this.host.actions.quickCreateNode(target.point, target.frameHost);
   }
 
   abandon(): void {}
